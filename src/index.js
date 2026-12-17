@@ -1,0 +1,44 @@
+'use strict';
+
+const amounts = require('./core/amounts');
+const orderbook = require('./core/orderbook');
+const amm = require('./core/amm');
+const matcher = require('./core/matcher');
+const vaults = require('./core/vaults');
+const superdex = require('./core/superdex');
+const frost = require('./crypto/frost');
+const bitcoinTaproot = require('./chains/bitcoin-taproot');
+const txCodecs = require('./chains/tx-codecs');
+const nplVote = require('./bridge/npl-vote');
+const nplBus = require('./bridge/npl-bus');
+const quorumGuard = require('./bridge/quorum-guard');
+const meshBridge = require('./bridge/mesh-bridge');
+const rpcAdapters = require('./bridge/rpc-adapters');
+const round = require('./round');
+const hpRuntime = require('./hp-runtime');
+
+if (require.main === module) {
+  hpRuntime.startHotPocketContract().catch((err) => {
+    console.error('superdex fatal:', err);
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  amounts,
+  orderbook,
+  amm,
+  matcher,
+  vaults,
+  superdex,
+  frost,
+  bitcoinTaproot,
+  txCodecs,
+  nplVote,
+  nplBus,
+  quorumGuard,
+  meshBridge,
+  rpcAdapters,
+  round,
+  hpRuntime,
+};

@@ -1,0 +1,15 @@
+node_modules/
+dist/
+.local-cluster/
+.testnet-cluster/
+.mainnet-cluster/
+deploy/testnet/out/
+deploy/mainnet/out/
+wallets*.json
+cluster.mainnet.json
+cluster*.backup.json
+*archive*.json
+*.key
+*.tmp
+*.log
+.DS_Store

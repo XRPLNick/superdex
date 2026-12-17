@@ -1,0 +1,66 @@
+# Co-Located Validator L1 Daemon Stack (Testnet / Signet)
+#
+# Every RPC port is bound strictly to 127.0.0.1 so only the co-located HotPocket
+# SuperDex validator process can query its own independent full/pruned L1 daemons.
+# Usage (Podman or Docker Compose):
+#   SUPERDEX_BTC_RPC_PASSWORD=<strong-secret> podman compose -f deploy/testnet/daemons.compose.yml up -d
+
+services:
+  bitcoind:
+    image: docker.io/bitcoin/bitcoin:28.1
+    container_name: superdex-bitcoind-signet
+    restart: unless-stopped
+    entrypoint:
+      - bitcoind
+    command:
+      - -signet=1
+      - -prune=550
+      - -server=1
+      - -txindex=0
+      - -listen=1
+      - -rpcbind=0.0.0.0
+      - -rpcallowip=127.0.0.1
+      - -rpcallowip=10.0.0.0/8
+      - -rpcallowip=172.16.0.0/12
+      - -rpcuser=${SUPERDEX_BTC_RPC_USER:-superdex}
+      - -rpcpassword=${SUPERDEX_BTC_RPC_PASSWORD:-changeme-local-only}
+      - -fallbackfee=0.0001
+    ports:
+      - "127.0.0.1:38332:38332"
+    volumes:
+      - superdex-bitcoind-data:/root/.bitcoin
+
+  xahaud:
+    image: ghcr.io/xahau/xahaud:latest
+    container_name: superdex-xahaud-testnet
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6007:6007"
+    volumes:
+      - superdex-xahaud-data:/var/lib/xahaud
+
+  rippled:
+    image: docker.io/xrpllabsofficial/xrpld:latest
+    container_name: superdex-rippled-testnet
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5005:5005"
+    volumes:
+      - superdex-rippled-data:/var/lib/rippled
+
+  stellar-horizon:
+    image: docker.io/stellar/quickstart:testing
+    container_name: superdex-stellar-testnet
+    restart: unless-stopped
+    command:
+      - --testnet
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - superdex-stellar-data:/opt/stellar
+
+volumes:
+  superdex-bitcoind-data:
+  superdex-xahaud-data:
+  superdex-rippled-data:
+  superdex-stellar-data:

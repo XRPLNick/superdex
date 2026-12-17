@@ -1,0 +1,536 @@
+'use strict';
+
+const { toBigInt } = require('./amounts');
+const { scriptPubKeyFromTaprootAddress } = require('../chains/bitcoin-taproot');
+const {
+  rawAddressBytesFromCardanoBech32,
+  estimateCardanoFeeLovelace,
+} = require('../chains/cardano');
+
+const ONE_HOUR_MS = 3600 * 1000;
+
+/**
+ * Compact SuperDex L1 Memo Grammar (case-preserving for Base58/StrKey addresses):
+ * - Cross-chain swap:
+ *     SDEX1:SWAP:<OUT_ASSET>:<DEST_CHAIN>:<DEST_ADDR>:<MIN_OUT_ATOMIC>[:<SLICES>]
+ * - Credit internal trading balance (for zero-gas hpws CLOB orders / LPing):
+ *     SDEX1:CREDIT:<TRADER_ID>
+ */
+function parseSuperDexMemo(memo) {
+  if (typeof memo !== 'string') return null;
+  const trimmed = memo.trim();
+  if (!trimmed.startsWith('SDEX1:')) return null;
+  const parts = trimmed.split(':');
+  const action = parts[1];
+
+  if (action === 'CREDIT') {
+    if (parts.length !== 3 || !/^[0-9a-zA-Z_-]{2,128}$/.test(parts[2])) return null;
+    return { action: 'CREDIT', trader: parts[2] };
+  }
+
+  if (action === 'SWAP') {
+    if (parts.length < 6 || parts.length > 7) return null;
+    const [, , rawOutOrPath, destChain, destAddr, minOutStr, slicesStr] = parts;
+    let outAsset = null;
+    let route = null;
+    if (/^[A-Z0-9]{2,12}$/.test(rawOutOrPath)) {
+      outAsset = rawOutOrPath;
+    } else if (/^[A-Z0-9]{2,12}(>[A-Z0-9]{2,12}){1,4}$/.test(rawOutOrPath)) {
+      route = rawOutOrPath.split('>');
+      outAsset = route[route.length - 1];
+    } else {
+      return null;
+    }
+    if (!['BTC', 'XAH', 'XRP', 'XLM', 'ADA'].includes(destChain)) return null;
+    if (!destAddr || destAddr.length < 10 || destAddr.length > 130) return null;
+    if (!/^\d+$/.test(minOutStr)) return null;
+    let slices = 1;
+    if (slicesStr !== undefined) {
+      if (!/^\d+$/.test(slicesStr)) return null;
+      slices = Number(slicesStr);
+      if (!Number.isSafeInteger(slices) || slices < 1) return null;
+    }
+    return {
+      action: 'SWAP',
+      outAsset,
+      route,
+      destChain,
+      destAddr,
+      minOut: BigInt(minOutStr),
+      slices,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Strictly contract-enforced confirmation tiers.
+ * Any caller-supplied `minConfirmations` is IGNORED (Fixes Sovereign Mesh Bug #5).
+ */
+function getRequiredConfirmations(config, chain, amountAtomic) {
+  const amt = toBigInt(amountAtomic, 'amountAtomic');
+  const rule = config?.confirmations?.[chain];
+  if (!rule) {
+    return chain === 'BTC' ? 3 : 1;
+  }
+  const whaleThreshold = toBigInt(rule.whaleThresholdAtomic || '0', 'whaleThresholdAtomic');
+  if (whaleThreshold > 0n && amt >= whaleThreshold) {
+    return Math.max(1, Number(rule.whale ?? 6));
+  }
+  return Math.max(1, Number(rule.standard ?? (chain === 'BTC' ? 3 : 1)));
+}
+
+function getVaultTotal(state, asset) {
+  return BigInt(state.vaultTotals[asset] || '0');
+}
+
+function adjustVaultTotal(state, asset, delta) {
+  const cur = getVaultTotal(state, asset);
+  const next = cur + toBigInt(delta, 'vaultDelta');
+  if (next < 0n) {
+    throw new Error(`Vault invariant violated for ${asset}: ${cur} + ${delta} < 0`);
+  }
+  state.vaultTotals[asset] = next.toString();
+  return next;
+}
+
+/**
+ * Computes sum of all on-book liabilities for `asset` (user balances + locked CLOB
+ * orders + AMM pool reserves + active streaming swaps + delayed withdrawals + treasury).
+ * Enables strict solvency assertion: vaultTotals[asset] >= computeTotalLiabilities(state, asset).
+ */
+function computeTotalLiabilities(state, asset) {
+  let sum = 0n;
+  for (const map of Object.values(state.balances || {})) {
+    if (map[asset]) sum += BigInt(map[asset]);
+  }
+  for (const map of Object.values(state.lockedBalances || {})) {
+    if (map[asset]) sum += BigInt(map[asset]);
+  }
+  for (const pool of Object.values(state.pools || {})) {
+    if (pool.baseAsset === asset) sum += BigInt(pool.baseReserve || '0');
+    if (pool.quoteAsset === asset) sum += BigInt(pool.quoteReserve || '0');
+  }
+  for (const s of state.streamingSwaps || []) {
+    if (s.inputAsset === asset) sum += BigInt(s.remainingIn || '0');
+    if (s.outputAsset === asset) sum += BigInt(s.totalOut || '0');
+  }
+  for (const d of state.delayedWithdrawals || []) {
+    if (d.asset === asset) sum += BigInt(d.amount || '0');
+  }
+  if (state.treasuryBalances?.[asset]) {
+    sum += BigInt(state.treasuryBalances[asset]);
+  }
+  return sum;
+}
+
+function checkVaultDepositCap(state, config, asset, depositAmount) {
+  const capStr = config?.assets?.[asset]?.maxVaultTvl;
+  if (!capStr) return { allowed: true };
+  const cap = BigInt(capStr);
+  const current = getVaultTotal(state, asset);
+  const amt = toBigInt(depositAmount, 'depositAmount');
+  if (current + amt > cap) {
+    return {
+      allowed: false,
+      reason: 'max_vault_tvl_exceeded',
+      current: current.toString(),
+      requested: amt.toString(),
+      maxVaultTvl: cap.toString(),
+    };
+  }
+  return { allowed: true };
+}
+
+function checkAndRecordOutflow(state, config, asset, amount, timestampMs, { bypassCircuitBreaker = false } = {}) {
+  const amt = toBigInt(amount, 'outflowAmount');
+  if (amt <= 0n) return { allowed: true };
+  if (!state.outflowHistory[asset]) state.outflowHistory[asset] = [];
+
+  const cutoff = timestampMs - ONE_HOUR_MS;
+  state.outflowHistory[asset] = state.outflowHistory[asset].filter((e) => e.timestampMs > cutoff);
+
+  if (bypassCircuitBreaker) {
+    return { allowed: true, bypassed: true };
+  }
+
+  let windowOutflow = 0n;
+  for (const entry of state.outflowHistory[asset]) {
+    windowOutflow += BigInt(entry.amount);
+  }
+
+  const vaultBaseline = getVaultTotal(state, asset) + windowOutflow;
+  const maxBps = BigInt(config?.maxHourlyOutflowBps ?? 2000);
+  const bpsLimit = (vaultBaseline * maxBps) / 10000n;
+  const floor = BigInt(config?.assets?.[asset]?.minFreeOutflowAtomic || '0');
+  const effectiveLimit = bpsLimit > floor ? bpsLimit : floor;
+
+  if (windowOutflow + amt > effectiveLimit) {
+    return {
+      allowed: false,
+      reason: 'hourly_outflow_circuit_breaker',
+      windowOutflow: windowOutflow.toString(),
+      requested: amt.toString(),
+      effectiveLimit: effectiveLimit.toString(),
+    };
+  }
+
+  state.outflowHistory[asset].push({ timestampMs, amount: amt.toString() });
+  return { allowed: true, windowOutflow: (windowOutflow + amt).toString(), effectiveLimit: effectiveLimit.toString() };
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Shard Bitcoin Taproot UTXO Management (Anti-CPFP Pinning)
+// ---------------------------------------------------------------------------
+function recordConfirmedBtcUtxo(state, { txid, vout, valueSats, scriptPubKeyHex, blockHeight = 0 }) {
+  const key = `${txid}:${vout}`;
+  if (state.btcUtxos[key]) return false;
+  state.btcUtxos[key] = {
+    key,
+    txid,
+    vout: Number(vout),
+    valueSats: toBigInt(valueSats, 'valueSats').toString(),
+    scriptPubKeyHex: String(scriptPubKeyHex).toLowerCase(),
+    blockHeight: Number(blockHeight),
+    status: 'available',
+  };
+  return true;
+}
+
+function estimateP2trVbytes(numInputs, numOutputs) {
+  // BIP-341 Taproot key-path spend: ~57.5 vB/input, 43 vB/P2TR output, 10.5 vB overhead
+  return 11 + numInputs * 58 + numOutputs * 43;
+}
+
+function selectBtcUtxosForPayout(state, config, {
+  recipientAddress,
+  recipientScriptPubKeyHex = null,
+  amountSats,
+  vaultScriptPubKeyHex = null,
+}) {
+  const targetAmt = toBigInt(amountSats, 'amountSats');
+  const dustLimit = BigInt(config?.btcDustLimitSats ?? 546);
+  const feeRate = BigInt(config?.btcFeeRateSatPerVb ?? 10);
+  const targetShards = Number(config?.btcTargetUtxoShards ?? 4);
+  const minShardSats = BigInt(config?.btcMinShardSats ?? 50000);
+
+  if (targetAmt < dustLimit) {
+    return { ok: false, error: 'btc_amount_below_dust' };
+  }
+
+  const recipSpkHex = recipientScriptPubKeyHex
+    ? recipientScriptPubKeyHex.toLowerCase()
+    : scriptPubKeyFromTaprootAddress(recipientAddress).toString('hex');
+  const vaultSpkHex = (vaultScriptPubKeyHex || state.vaultScriptPubKeyHex || '').toLowerCase();
+
+  const available = Object.values(state.btcUtxos)
+    .filter((u) => u.status === 'available')
+    .sort((a, b) => {
+      const va = BigInt(a.valueSats);
+      const vb = BigInt(b.valueSats);
+      if (va !== vb) return va > vb ? -1 : 1; // deterministic largest-first
+      return a.key < b.key ? -1 : 1;
+    });
+
+  const selected = [];
+  let sumIn = 0n;
+  for (const utxo of available) {
+    selected.push(utxo);
+    sumIn += BigInt(utxo.valueSats);
+    const fee2 = BigInt(estimateP2trVbytes(selected.length, 2)) * feeRate;
+    const fee1 = BigInt(estimateP2trVbytes(selected.length, 1)) * feeRate;
+    if (sumIn >= targetAmt + fee2 || (sumIn >= targetAmt + fee1 && sumIn - targetAmt - fee1 < dustLimit)) {
+      break;
+    }
+  }
+
+  const fee1Out = BigInt(estimateP2trVbytes(selected.length, 1)) * feeRate;
+  if (selected.length === 0 || sumIn < targetAmt + fee1Out) {
+    return { ok: false, error: 'insufficient_btc_utxos', availableSats: sumIn.toString() };
+  }
+
+  const remainingAvailable = available.length - selected.length;
+  const outputs = [{
+    address: recipientAddress,
+    scriptPubKeyHex: recipSpkHex,
+    valueSats: targetAmt.toString(),
+    isChange: false,
+  }];
+
+  let feeSats = fee1Out;
+  const fee2Out = BigInt(estimateP2trVbytes(selected.length, 2)) * feeRate;
+  const change2 = sumIn - targetAmt - fee2Out;
+
+  if (vaultSpkHex && change2 >= dustLimit) {
+    const fee3Out = BigInt(estimateP2trVbytes(selected.length, 3)) * feeRate;
+    const change3 = sumIn - targetAmt - fee3Out;
+    // Maintain >= targetShards UTXOs by splitting change into 2 independent P2TR shards
+    if (remainingAvailable < targetShards && change3 >= 2n * minShardSats) {
+      const half = change3 / 2n;
+      const otherHalf = change3 - half;
+      outputs.push(
+        { address: state.vaultAddresses.BTC || null, scriptPubKeyHex: vaultSpkHex, valueSats: half.toString(), isChange: true },
+        { address: state.vaultAddresses.BTC || null, scriptPubKeyHex: vaultSpkHex, valueSats: otherHalf.toString(), isChange: true }
+      );
+      feeSats = fee3Out;
+    } else {
+      outputs.push({
+        address: state.vaultAddresses.BTC || null,
+        scriptPubKeyHex: vaultSpkHex,
+        valueSats: change2.toString(),
+        isChange: true,
+      });
+      feeSats = fee2Out;
+    }
+  } else {
+    feeSats = sumIn - targetAmt; // absorb sub-dust remainder into miner fee
+  }
+
+  for (const u of selected) {
+    u.status = 'spent_pending';
+  }
+
+  return {
+    ok: true,
+    inputs: selected.map((u) => ({
+      key: u.key,
+      txid: u.txid,
+      vout: u.vout,
+      valueSats: u.valueSats,
+      scriptPubKeyHex: u.scriptPubKeyHex,
+    })),
+    outputs,
+    feeSats: feeSats.toString(),
+    totalInSats: sumIn.toString(),
+  };
+}
+
+function buildBtcSweepSelection(state, config, { destinationAddress, destinationScriptPubKeyHex = null }) {
+  const dustLimit = BigInt(config?.btcDustLimitSats ?? 546);
+  const feeRate = BigInt(config?.btcFeeRateSatPerVb ?? 10);
+  const destSpkHex = destinationScriptPubKeyHex
+    ? destinationScriptPubKeyHex.toLowerCase()
+    : scriptPubKeyFromTaprootAddress(destinationAddress).toString('hex');
+
+  const available = Object.values(state.btcUtxos)
+    .filter((u) => u.status === 'available')
+    .sort((a, b) => (a.key < b.key ? -1 : 1));
+
+  if (available.length === 0) return { ok: false, error: 'no_btc_utxos_to_sweep' };
+
+  let totalIn = 0n;
+  for (const u of available) totalIn += BigInt(u.valueSats);
+  const feeSats = BigInt(estimateP2trVbytes(available.length, 1)) * feeRate;
+  const sweepSats = totalIn - feeSats;
+  if (sweepSats < dustLimit) return { ok: false, error: 'sweep_below_dust' };
+
+  for (const u of available) u.status = 'spent_pending';
+
+  return {
+    ok: true,
+    inputs: available.map((u) => ({
+      key: u.key,
+      txid: u.txid,
+      vout: u.vout,
+      valueSats: u.valueSats,
+      scriptPubKeyHex: u.scriptPubKeyHex,
+    })),
+    outputs: [{
+      address: destinationAddress,
+      scriptPubKeyHex: destSpkHex,
+      valueSats: sweepSats.toString(),
+      isChange: false,
+    }],
+    feeSats: feeSats.toString(),
+    totalInSats: totalIn.toString(),
+    sweepSats: sweepSats.toString(),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Shard Cardano Vault UTXO Management (Conway minUTxO + ed25519_FROST)
+// ---------------------------------------------------------------------------
+function recordConfirmedAdaUtxo(state, { txid, vout, valueLovelace, addressHex, blockHeight = 0 }) {
+  if (!state.adaUtxos) state.adaUtxos = {};
+  const key = `${txid}:${vout}`;
+  if (state.adaUtxos[key]) return false;
+  state.adaUtxos[key] = {
+    key,
+    txid: String(txid).toLowerCase(),
+    vout: Number(vout),
+    valueLovelace: toBigInt(valueLovelace, 'valueLovelace').toString(),
+    addressHex: String(addressHex).toLowerCase(),
+    blockHeight: Number(blockHeight),
+    status: 'available',
+  };
+  return true;
+}
+
+function selectAdaUtxosForPayout(state, config, {
+  recipientAddress,
+  recipientAddressHex = null,
+  amountLovelace,
+  vaultAddressHex = null,
+}) {
+  const targetAmt = toBigInt(amountLovelace, 'amountLovelace');
+  const minUtxo = BigInt(config?.adaMinUtxoLovelace ?? 1_000_000); // 1.0 ADA minUTxO
+  const baseFee = BigInt(config?.adaBaseFeeLovelace ?? 160_000);
+  const feePerByte = BigInt(config?.adaFeePerByteLovelace ?? 45);
+  const targetShards = Number(config?.adaTargetUtxoShards ?? 4);
+  const minShard = BigInt(config?.adaMinShardLovelace ?? 5_000_000);
+  const feeOpts = { baseFeeLovelace: baseFee, feePerByteLovelace: feePerByte };
+
+  if (targetAmt < minUtxo) {
+    return { ok: false, error: 'ada_amount_below_min_utxo' };
+  }
+
+  const recipHex = recipientAddressHex
+    ? recipientAddressHex.toLowerCase()
+    : rawAddressBytesFromCardanoBech32(recipientAddress).toString('hex').toLowerCase();
+  const vaultHex = (vaultAddressHex || state.vaultAdaAddressHex || '').toLowerCase();
+
+  const available = Object.values(state.adaUtxos || {})
+    .filter((u) => u.status === 'available')
+    .sort((a, b) => {
+      const va = BigInt(a.valueLovelace);
+      const vb = BigInt(b.valueLovelace);
+      if (va !== vb) return va > vb ? -1 : 1;
+      return a.key < b.key ? -1 : 1;
+    });
+
+  const selected = [];
+  let sumIn = 0n;
+  for (const utxo of available) {
+    selected.push(utxo);
+    sumIn += BigInt(utxo.valueLovelace);
+    const fee2 = estimateCardanoFeeLovelace(selected.length, 2, feeOpts);
+    const fee1 = estimateCardanoFeeLovelace(selected.length, 1, feeOpts);
+    if (sumIn >= targetAmt + fee2 + minUtxo || (sumIn >= targetAmt + fee1 && sumIn - targetAmt - fee1 === 0n)) {
+      break;
+    }
+  }
+
+  const fee1Out = estimateCardanoFeeLovelace(selected.length, 1, feeOpts);
+  if (selected.length === 0 || sumIn < targetAmt + fee1Out) {
+    return { ok: false, error: 'insufficient_ada_utxos', availableLovelace: sumIn.toString() };
+  }
+
+  const remainingAvailable = available.length - selected.length;
+  const outputs = [{
+    address: recipientAddress,
+    addressHex: recipHex,
+    valueLovelace: targetAmt.toString(),
+    isChange: false,
+  }];
+
+  let feeLovelace = fee1Out;
+  const fee2Out = estimateCardanoFeeLovelace(selected.length, 2, feeOpts);
+  const change2 = sumIn - targetAmt - fee2Out;
+
+  if (vaultHex && change2 >= minUtxo) {
+    const fee3Out = estimateCardanoFeeLovelace(selected.length, 3, feeOpts);
+    const change3 = sumIn - targetAmt - fee3Out;
+    if (remainingAvailable < targetShards && change3 >= 2n * minShard && minShard >= minUtxo) {
+      const half = change3 / 2n;
+      const otherHalf = change3 - half;
+      outputs.push(
+        { address: state.vaultAddresses?.ADA || null, addressHex: vaultHex, valueLovelace: half.toString(), isChange: true },
+        { address: state.vaultAddresses?.ADA || null, addressHex: vaultHex, valueLovelace: otherHalf.toString(), isChange: true }
+      );
+      feeLovelace = fee3Out;
+    } else {
+      outputs.push({
+        address: state.vaultAddresses?.ADA || null,
+        addressHex: vaultHex,
+        valueLovelace: change2.toString(),
+        isChange: true,
+      });
+      feeLovelace = fee2Out;
+    }
+  } else {
+    feeLovelace = sumIn - targetAmt; // absorb sub-minUTxO remainder into Cardano fee
+  }
+
+  for (const u of selected) {
+    u.status = 'spent_pending';
+  }
+
+  return {
+    ok: true,
+    inputs: selected.map((u) => ({
+      key: u.key,
+      txid: u.txid,
+      vout: u.vout,
+      valueLovelace: u.valueLovelace,
+      addressHex: u.addressHex,
+    })),
+    outputs,
+    feeLovelace: feeLovelace.toString(),
+    totalInLovelace: sumIn.toString(),
+  };
+}
+
+function buildAdaSweepSelection(state, config, { destinationAddress, destinationAddressHex = null }) {
+  const minUtxo = BigInt(config?.adaMinUtxoLovelace ?? 1_000_000);
+  const baseFee = BigInt(config?.adaBaseFeeLovelace ?? 160_000);
+  const feePerByte = BigInt(config?.adaFeePerByteLovelace ?? 45);
+  const destHex = destinationAddressHex
+    ? destinationAddressHex.toLowerCase()
+    : rawAddressBytesFromCardanoBech32(destinationAddress).toString('hex').toLowerCase();
+
+  const available = Object.values(state.adaUtxos || {})
+    .filter((u) => u.status === 'available')
+    .sort((a, b) => (a.key < b.key ? -1 : 1));
+
+  if (available.length === 0) return { ok: false, error: 'no_ada_utxos_to_sweep' };
+
+  let totalIn = 0n;
+  for (const u of available) totalIn += BigInt(u.valueLovelace);
+  const feeLovelace = estimateCardanoFeeLovelace(available.length, 1, {
+    baseFeeLovelace: baseFee,
+    feePerByteLovelace: feePerByte,
+  });
+  const sweepLovelace = totalIn - feeLovelace;
+  if (sweepLovelace < minUtxo) return { ok: false, error: 'sweep_below_min_utxo' };
+
+  for (const u of available) u.status = 'spent_pending';
+
+  return {
+    ok: true,
+    inputs: available.map((u) => ({
+      key: u.key,
+      txid: u.txid,
+      vout: u.vout,
+      valueLovelace: u.valueLovelace,
+      addressHex: u.addressHex,
+    })),
+    outputs: [{
+      address: destinationAddress,
+      addressHex: destHex,
+      valueLovelace: sweepLovelace.toString(),
+      isChange: false,
+    }],
+    feeLovelace: feeLovelace.toString(),
+    totalInLovelace: totalIn.toString(),
+    sweepLovelace: sweepLovelace.toString(),
+  };
+}
+
+module.exports = {
+  ONE_HOUR_MS,
+  parseSuperDexMemo,
+  getRequiredConfirmations,
+  getVaultTotal,
+  adjustVaultTotal,
+  computeTotalLiabilities,
+  checkVaultDepositCap,
+  checkAndRecordOutflow,
+  recordConfirmedBtcUtxo,
+  estimateP2trVbytes,
+  selectBtcUtxosForPayout,
+  buildBtcSweepSelection,
+  recordConfirmedAdaUtxo,
+  selectAdaUtxosForPayout,
+  buildAdaSweepSelection,
+};

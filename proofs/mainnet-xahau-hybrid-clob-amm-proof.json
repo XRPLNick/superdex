@@ -1,0 +1,285 @@
+{
+  "verifiedAt": "2026-12-17T09:23:11.038Z",
+  "network": "mainnet",
+  "mode": "xahau-evernode-evr-xah-live-mainnet",
+  "activeChains": [
+    "XAH"
+  ],
+  "codeHash": "ef0836eb807b7166dff53f08a21f975b3a3cca6ac3f8f4a87f5fb56eb826a1d9",
+  "cumulativeEvrLeaseCost": 0.001644,
+  "nodes": [
+    {
+      "index": 1,
+      "hostAddress": "rJihAEXzMRFspSvwGiLsMmweNddTPFkyqu",
+      "domain": "brittec5.com",
+      "ip": "107.152.36.189",
+      "asn": "AS11878",
+      "country": "US",
+      "uriTokenId": "90A0DD15E1E8FF9904A057B3B757DBF51610625F839F7CF9A26A1A46E01927DF",
+      "wsUrl": "wss://brittec5.com:26203"
+    },
+    {
+      "index": 2,
+      "hostAddress": "rpRK6vvpKZ3knejn6gTUoutJCdouXSkRyw",
+      "domain": "evernode5.cosecant.info",
+      "ip": "74.208.198.207",
+      "asn": "AS8560",
+      "country": "US",
+      "uriTokenId": "450FC7D2356C3A6DAE9F9A2D0F8ABBE204D48EBA21B6972E97DC0BD3D957AABE",
+      "wsUrl": "wss://evernode5.cosecant.info:26202"
+    },
+    {
+      "index": 3,
+      "hostAddress": "rDwbFAGGSKN5sr6iUzFrFyM69sNrr8ZufP",
+      "domain": "5h158.grosdarz.fr",
+      "ip": "82.67.11.216",
+      "asn": "AS12322",
+      "country": "FR",
+      "uriTokenId": "0041B9340EC71BBE50215DCFC4A44E16C4283040B962D32524C765F4B1331CC0",
+      "wsUrl": "wss://5h158.grosdarz.fr:26430"
+    },
+    {
+      "index": 4,
+      "hostAddress": "rBtj3JD8rquP5QiQ2rzm4MKkzs9vQxb8tm",
+      "domain": "ipa.evirtuall.com",
+      "ip": "51.15.220.88",
+      "asn": "AS12876",
+      "country": "FR",
+      "uriTokenId": "A2002B323F23B1A9ED2B8F42E7733A0493FFA33C99A4BBA34CEAE7108A60931A",
+      "wsUrl": "wss://ipa.evirtuall.com:26201"
+    },
+    {
+      "index": 5,
+      "hostAddress": "r4kjX8Uh9nt5gvVDdT5mJrvs7jxWu4RpA4",
+      "domain": "dunroamin.carolex.nl",
+      "ip": "46.129.18.74",
+      "asn": "AS33915",
+      "country": "NL",
+      "uriTokenId": "D2B8932691FB1705C930E63CF46410900A91EB53A33DAAEAFFBA192C654C887F",
+      "wsUrl": "wss://dunroamin.carolex.nl:26203"
+    }
+  ],
+  "vaultAddresses": {
+    "BTC": "bc1pfhjd6jctuu2hm7npr8z3vs0wdkswz32ph3mcmsjcv7caeccsulpsngrhrp",
+    "XAH": "rJ2xMX2oEYvEPLHoAAVDeqiZcQr3NEJeFc",
+    "XRP": "r6r7PHti3dYeFRZeTH4uDyMuDPEkWF41n",
+    "XLM": "GDDE4VJO5Y47LLBAOEL4ZMK2E3QRM3AMJ7XGPJIMF62GXUMVPFY6FUJB"
+  },
+  "signerList": {
+    "quorum": 4,
+    "xrplSigners": [
+      "rGYCMxo18k9BhzM9udUk12TjavxLRw3JqD",
+      "rHeUhg5XRh84XL6KZ8SfH8P9ZwCphohpK9",
+      "rLhCB3r5PdftPb98WpHnU8BzLBi9gKCf9z",
+      "rNPsDtaBZMnS8TS671Sm7WjxCBJSjruTjy",
+      "rNQygJ2hroPAvrjt6dBR7Qny8wmFyM6LGV"
+    ],
+    "stellarSigners": [
+      "GAAVWMN7MPBFCPKL7IPK3PQXNLMLGLGTYISZDJV4OU6HMLQ4SOTJ4WDK",
+      "GAE7P7SOHSHRY4YTCEHWJVI3KPCBES2RQZFFOUFGG7XBRGK4DCNMGENP",
+      "GCNO2DFDQBRL47UWI2FDMVGRYLJQRESSOZW2TKM5GUN2QV65DUA7CJ6B",
+      "GD4GH4OC4HKROUACENX7R77OLUERA4OCNI4TCLUIQSHN4BQHZSYD3NG3",
+      "GDKTEFMAM7SH6SH3ILTSXTPE5IPOB7FW2YDUQAP4BTYK7GQQ2KOZE3O6"
+    ]
+  },
+  "retiredProofs": {
+    "XAH": {
+      "chain": "XAH",
+      "vaultAccount": "rJ2xMX2oEYvEPLHoAAVDeqiZcQr3NEJeFc",
+      "quorum": 4,
+      "signers": [
+        "rGYCMxo18k9BhzM9udUk12TjavxLRw3JqD",
+        "rHeUhg5XRh84XL6KZ8SfH8P9ZwCphohpK9",
+        "rLhCB3r5PdftPb98WpHnU8BzLBi9gKCf9z",
+        "rNPsDtaBZMnS8TS671Sm7WjxCBJSjruTjy",
+        "rNQygJ2hroPAvrjt6dBR7Qny8wmFyM6LGV"
+      ],
+      "liveNodesVerified": 5,
+      "signerListTxHash": "DFC9327A9ACCB527E2E04F3E3DE692B9AD4796AC9746E2FF7F55B6B6CB55A3FA",
+      "disableMasterTxHash": "6788501F5AF54D203977279B8F34F1E0EC6EA1AC30C94E728D9221FC6FDBA024",
+      "flagsAfter": 1048576,
+      "lsfDisableMaster": true,
+      "retiredAt": "2026-12-17T09:20:13.562Z"
+    }
+  },
+  "canary": {
+    "makerId": "mk_6885a626",
+    "takerId": "tk_6885a626",
+    "deposits": {
+      "EVR_maker": {
+        "txHash": "A849C95FBE4D0FDDB760B3C863C52C833AB9151FCCDC78376EE3830A1BE8ED29",
+        "ledgerIndex": 27901877
+      },
+      "XAH_maker": {
+        "txHash": "1FFD27C03808DEC785159DA4B89E197F60DEE8C89F3470F14300CD84506530A9",
+        "ledgerIndex": 27901879
+      },
+      "XAH_taker": {
+        "txHash": "AD40E220BC6BEE9E46A3A787EFE2B0472096F35955971089B5BE414FA24F234B",
+        "ledgerIndex": 27901881
+      }
+    },
+    "addLiquidity": {
+      "ok": true,
+      "lclSeqNo": 110,
+      "outputs": [
+        {
+          "type": "liquidity_added",
+          "pair": "EVR/XAH",
+          "owner": "mk_6885a626",
+          "usedBase": "250000",
+          "usedQuote": "250000",
+          "mintedShares": "249000",
+          "totalShares": "250000"
+        }
+      ]
+    },
+    "placeOrder": {
+      "ok": true,
+      "lclSeqNo": 113,
+      "outputs": [
+        {
+          "type": "order_processed",
+          "action": "place_order",
+          "trader": "mk_6885a626",
+          "ok": true,
+          "filledBase": "0",
+          "filledQuote": "0",
+          "fills": [],
+          "restingOrder": {
+            "id": "ord-1",
+            "seq": 1,
+            "owner": "mk_6885a626",
+            "pair": "EVR/XAH",
+            "side": "sell",
+            "priceScaled": "1000000000000",
+            "remainingBase": "100000",
+            "lockedAsset": "EVR",
+            "lockedRemaining": "100000",
+            "createdRound": 113
+          }
+        }
+      ]
+    },
+    "hybridSwap": {
+      "type": "swap_executed",
+      "trader": "tk_6885a626",
+      "pair": "EVR/XAH",
+      "ok": true,
+      "amountInUsed": "200000",
+      "amountOut": "150913",
+      "clobOut": "100000",
+      "ammOut": "50913"
+    },
+    "withdrawalIntents": {
+      "EVR": {
+        "ok": true,
+        "via": "accepted_transitioning"
+      },
+      "XAH": {
+        "ok": true,
+        "via": "accepted_transitioning"
+      }
+    },
+    "settledOnLedgerMultiSign": {
+      "EVR": {
+        "txHash": "7A98A0E92CF0CBD11180FF15746D67F68EB9E793584CD39C428133AFF3919390",
+        "ledgerIndex": 27901905,
+        "signersCount": 4,
+        "signingPubKey": "",
+        "amount": {
+          "currency": "EVR",
+          "issuer": "rEvernodee8dJLaFsujS6q1EiXvZYmHXr8",
+          "value": "0.15"
+        },
+        "deliveredAmount": {
+          "currency": "EVR",
+          "issuer": "rEvernodee8dJLaFsujS6q1EiXvZYmHXr8",
+          "value": "0.15"
+        },
+        "transactionResult": "tesSUCCESS"
+      },
+      "XAH": {
+        "txHash": "1CFEEACD605C601D28DD6BAAF4A92AD2C7A96BBDDAC82AD15AD56D867F0D0F46",
+        "ledgerIndex": 27901917,
+        "signersCount": 4,
+        "signingPubKey": "",
+        "amount": "200000",
+        "deliveredAmount": "200000",
+        "transactionResult": "tesSUCCESS"
+      }
+    }
+  },
+  "finalNodeStatuses": [
+    {
+      "index": 1,
+      "lclSeqNo": 119,
+      "unlSize": 5,
+      "voteStatus": "synced",
+      "peersCount": 3,
+      "clusterLocked": true,
+      "vaultTotals": {
+        "EVR": "350000",
+        "XAH": "800000"
+      },
+      "btcTaprootVault": "bc1pfhjd6jctuu2hm7npr8z3vs0wdkswz32ph3mcmsjcv7caeccsulpsngrhrp",
+      "xahVault": "rJ2xMX2oEYvEPLHoAAVDeqiZcQr3NEJeFc"
+    },
+    {
+      "index": 2,
+      "lclSeqNo": 120,
+      "unlSize": 5,
+      "voteStatus": "synced",
+      "peersCount": 3,
+      "clusterLocked": true,
+      "vaultTotals": {
+        "EVR": "350000",
+        "XAH": "800000"
+      },
+      "btcTaprootVault": "bc1pfhjd6jctuu2hm7npr8z3vs0wdkswz32ph3mcmsjcv7caeccsulpsngrhrp",
+      "xahVault": "rJ2xMX2oEYvEPLHoAAVDeqiZcQr3NEJeFc"
+    },
+    {
+      "index": 3,
+      "lclSeqNo": 120,
+      "unlSize": 5,
+      "voteStatus": "synced",
+      "peersCount": 3,
+      "clusterLocked": true,
+      "vaultTotals": {
+        "EVR": "350000",
+        "XAH": "800000"
+      },
+      "btcTaprootVault": "bc1pfhjd6jctuu2hm7npr8z3vs0wdkswz32ph3mcmsjcv7caeccsulpsngrhrp",
+      "xahVault": "rJ2xMX2oEYvEPLHoAAVDeqiZcQr3NEJeFc"
+    },
+    {
+      "index": 4,
+      "lclSeqNo": 120,
+      "unlSize": 5,
+      "voteStatus": "synced",
+      "peersCount": 3,
+      "clusterLocked": true,
+      "vaultTotals": {
+        "EVR": "350000",
+        "XAH": "800000"
+      },
+      "btcTaprootVault": "bc1pfhjd6jctuu2hm7npr8z3vs0wdkswz32ph3mcmsjcv7caeccsulpsngrhrp",
+      "xahVault": "rJ2xMX2oEYvEPLHoAAVDeqiZcQr3NEJeFc"
+    },
+    {
+      "index": 5,
+      "lclSeqNo": 120,
+      "unlSize": 5,
+      "voteStatus": "synced",
+      "peersCount": 4,
+      "clusterLocked": true,
+      "vaultTotals": {
+        "EVR": "350000",
+        "XAH": "800000"
+      },
+      "btcTaprootVault": "bc1pfhjd6jctuu2hm7npr8z3vs0wdkswz32ph3mcmsjcv7caeccsulpsngrhrp",
+      "xahVault": "rJ2xMX2oEYvEPLHoAAVDeqiZcQr3NEJeFc"
+    }
+  ]
+}

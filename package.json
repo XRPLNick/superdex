@@ -1,0 +1,37 @@
+{
+  "name": "superdex",
+  "version": "0.1.0",
+  "description": "Radical-simplicity, red-team hardened native cross-chain hybrid CLOB + slip-based AMM SuperDex on Evernode HotPocket",
+  "type": "commonjs",
+  "main": "src/index.js",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test --test-timeout=60000 test/*.test.js",
+    "demo": "node sim/demo.js",
+    "build": "node scripts/build-contract.js",
+    "build:sashimono": "node deploy/testnet/sashimono-bundle.js --verify-unzip",
+    "evernode:hosts": "node deploy/testnet/discover-hosts.js",
+    "deploy:local": "node deploy/local/run-cluster.js",
+    "deploy:local:keep": "node deploy/local/run-cluster.js --keep-up",
+    "deploy:local:down": "node deploy/local/run-cluster.js --down",
+    "deploy:testnet:verify": "node deploy/testnet/run-live-testnet.js",
+    "retire-master": "node deploy/local/retire-master.js",
+    "mainnet:init": "node deploy/mainnet/run-mainnet.js --stage init",
+    "mainnet:status": "node deploy/mainnet/run-mainnet.js --stage preflight",
+    "mainnet:preflight": "node deploy/mainnet/run-mainnet.js --stage preflight",
+    "mainnet:deploy": "node deploy/mainnet/run-mainnet.js --stage deploy",
+    "mainnet:retire": "node deploy/mainnet/run-mainnet.js --stage retire",
+    "mainnet:canary": "node deploy/mainnet/run-mainnet.js --stage canary",
+    "mainnet:autofund": "node deploy/mainnet/autofund-and-prove.js",
+    "mainnet:sweep": "node deploy/mainnet/run-mainnet.js --stage sweep-pre-retire",
+    "mainnet:teardown": "node deploy/mainnet/run-mainnet.js --stage teardown"
+  },
+  "dependencies": {
+    "@noble/curves": "^2.4.0",
+    "hotpocket-nodejs-contract": "0.7.4"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "hotpocket-js-client": "0.5.7"
+  }
+}

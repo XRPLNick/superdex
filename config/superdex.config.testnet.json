@@ -1,0 +1,94 @@
+{
+  "clusterId": "superdex-testnet-v1",
+  "quorumThreshold": 4,
+  "quorumSize": 5,
+  "btcNetwork": "testnet",
+  "adaNetwork": "preprod",
+  "vaultAccounts": {
+    "XAH": null,
+    "XRP": null,
+    "XLM": null
+  },
+  "assets": {
+    "BTC": { "chain": "BTC", "decimals": 8, "maxVaultTvl": "100000000", "minFreeOutflowAtomic": "500000" },
+    "XAH": { "chain": "XAH", "decimals": 6, "maxVaultTvl": "5000000000", "minFreeOutflowAtomic": "10000000" },
+    "XRP": { "chain": "XRP", "decimals": 6, "maxVaultTvl": "5000000000", "minFreeOutflowAtomic": "10000000" },
+    "XLM": { "chain": "XLM", "decimals": 7, "maxVaultTvl": "500000000000", "minFreeOutflowAtomic": "500000000" },
+    "ADA": { "chain": "ADA", "decimals": 6, "maxVaultTvl": "5000000000", "minFreeOutflowAtomic": "10000000" },
+    "RLUSD": { "chain": "XRP", "decimals": 6, "issuer": "rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De", "maxVaultTvl": "5000000000", "minFreeOutflowAtomic": "10000000" },
+    "EVR": { "chain": "XAH", "decimals": 6, "issuer": "rEvernodee8dJLaFsujS6q1EiXvZYmHXr8", "maxVaultTvl": "5000000000", "minFreeOutflowAtomic": "10000000" }
+  },
+  "confirmations": {
+    "BTC": { "standard": 3, "whale": 6, "whaleThresholdAtomic": "20000000" },
+    "XAH": { "standard": 1, "whale": 1, "whaleThresholdAtomic": "0" },
+    "XRP": { "standard": 1, "whale": 1, "whaleThresholdAtomic": "0" },
+    "XLM": { "standard": 1, "whale": 1, "whaleThresholdAtomic": "0" },
+    "ADA": { "standard": 2, "whale": 6, "whaleThresholdAtomic": "10000000000" }
+  },
+  "maxSwapHops": 4,
+  "pairs": [
+    "BTC/XRP",
+    "BTC/XAH",
+    "BTC/RLUSD",
+    "EVR/BTC",
+    "XAH/XRP",
+    "XRP/RLUSD",
+    "XLM/XRP",
+    "XAH/XLM",
+    "ADA/XRP",
+    "ADA/XLM",
+    "EVR/XAH"
+  ],
+  "ammBaseFeeBps": 15,
+  "protocolTreasuryShareBps": 2000,
+  "maxHourlyOutflowBps": 2000,
+  "taprootCsvDelayBlocks": 2016,
+  "btcFeeRateSatPerVb": 5,
+  "btcTargetUtxoShards": 4,
+  "btcMinShardSats": 50000,
+  "btcDustLimitSats": 546,
+  "heirNoticeWindowMs": 604800000,
+  "lastWillTriggerLedgers": 1800,
+  "leaseRenewalThresholdLedgers": 7200,
+  "leaseRenewalCostEvrAtomic": "5000000",
+  "blameQuarantineStrikes": 1,
+  "blameQuarantineRounds": 50,
+  "maxProcessedTxs": 10000,
+  "maxProcessedNonces": 10000,
+  "streamMaxSlices": 100,
+  "streamIntervalRounds": 1,
+  "streamMaxConsecutiveSkips": 3,
+  "nplTimeoutMs": 6000,
+  "rpc": {
+    "pollEveryRounds": 2,
+    "btc": {
+      "rpcUrl": "http://127.0.0.1:38332",
+      "rpcUser": "superdex",
+      "rpcPassword": "REPLACE_WITH_LOCAL_RPC_PASSWORD",
+      "startHeight": null
+    },
+    "xah": {
+      "rpcUrl": "http://127.0.0.1:6007",
+      "networkId": 21338,
+      "baseFeeDrops": 50,
+      "startLedger": null
+    },
+    "xrp": {
+      "rpcUrl": "http://127.0.0.1:5005",
+      "baseFeeDrops": 50,
+      "startLedger": null
+    },
+    "xlm": {
+      "horizonUrl": "http://127.0.0.1:8000",
+      "networkPassphrase": "Test SDF Network ; September 2015",
+      "startCursor": null
+    },
+    "ada": {
+      "koiosUrls": [
+        "https://preprod.koios.rest/api/v1"
+      ],
+      "startHeight": null
+    }
+  },
+  "expectedCodeHash": null
+}

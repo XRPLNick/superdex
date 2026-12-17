@@ -1,0 +1,96 @@
+{
+  "clusterId": "superdex-mainnet-canary-v1",
+  "quorumThreshold": 4,
+  "quorumSize": 5,
+  "btcNetwork": "mainnet",
+  "adaNetwork": "mainnet",
+  "vaultAccounts": {
+    "XAH": null,
+    "XRP": null,
+    "XLM": null
+  },
+  "recoveryPubXHex": null,
+  "assets": {
+    "BTC": { "chain": "BTC", "decimals": 8, "maxVaultTvl": "500000", "minFreeOutflowAtomic": "100000" },
+    "XAH": { "chain": "XAH", "decimals": 6, "maxVaultTvl": "250000000", "minFreeOutflowAtomic": "25000000" },
+    "XRP": { "chain": "XRP", "decimals": 6, "maxVaultTvl": "100000000", "minFreeOutflowAtomic": "20000000" },
+    "XLM": { "chain": "XLM", "decimals": 7, "maxVaultTvl": "10000000000", "minFreeOutflowAtomic": "2000000000" },
+    "ADA": { "chain": "ADA", "decimals": 6, "maxVaultTvl": "500000000", "minFreeOutflowAtomic": "50000000" },
+    "RLUSD": { "chain": "XRP", "decimals": 6, "issuer": "rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De", "maxVaultTvl": "500000000", "minFreeOutflowAtomic": "50000000" },
+    "EVR": { "chain": "XAH", "decimals": 6, "issuer": "rEvernodee8dJLaFsujS6q1EiXvZYmHXr8", "maxVaultTvl": "250000000", "minFreeOutflowAtomic": "25000000" }
+  },
+  "confirmations": {
+    "BTC": { "standard": 1, "whale": 3, "whaleThresholdAtomic": "100000" },
+    "XAH": { "standard": 1, "whale": 1, "whaleThresholdAtomic": "0" },
+    "XRP": { "standard": 1, "whale": 1, "whaleThresholdAtomic": "0" },
+    "XLM": { "standard": 1, "whale": 1, "whaleThresholdAtomic": "0" },
+    "ADA": { "standard": 2, "whale": 6, "whaleThresholdAtomic": "10000000000" }
+  },
+  "maxSwapHops": 4,
+  "pairs": [
+    "BTC/XRP",
+    "BTC/XAH",
+    "BTC/RLUSD",
+    "EVR/BTC",
+    "XAH/XRP",
+    "XRP/RLUSD",
+    "XLM/XRP",
+    "XAH/XLM",
+    "ADA/XRP",
+    "ADA/XLM",
+    "EVR/XAH"
+  ],
+  "ammBaseFeeBps": 15,
+  "protocolTreasuryShareBps": 2000,
+  "maxHourlyOutflowBps": 2000,
+  "taprootCsvDelayBlocks": 2016,
+  "btcFeeRateSatPerVb": 3,
+  "btcTargetUtxoShards": 4,
+  "btcMinShardSats": 50000,
+  "btcDustLimitSats": 546,
+  "heirNoticeWindowMs": 604800000,
+  "lastWillTriggerLedgers": 1800,
+  "leaseRenewalThresholdLedgers": 7200,
+  "leaseRenewalCostEvrAtomic": "5000000",
+  "blameQuarantineStrikes": 1,
+  "blameQuarantineRounds": 50,
+  "maxProcessedTxs": 10000,
+  "maxProcessedNonces": 10000,
+  "streamMaxSlices": 100,
+  "streamIntervalRounds": 1,
+  "streamMaxConsecutiveSkips": 3,
+  "nplTimeoutMs": 6000,
+  "rpc": {
+    "pollEveryRounds": 2,
+    "btc": {
+      "esploraUrls": [
+        "https://mempool.space/api",
+        "https://blockstream.info/api"
+      ],
+      "startHeight": null
+    },
+    "xah": {
+      "rpcUrl": "https://xahau.network",
+      "networkId": 21337,
+      "baseFeeDrops": 50,
+      "startLedger": null
+    },
+    "xrp": {
+      "rpcUrl": "https://xrplcluster.com",
+      "baseFeeDrops": 50,
+      "startLedger": null
+    },
+    "xlm": {
+      "horizonUrl": "https://horizon.stellar.org",
+      "networkPassphrase": "Public Global Stellar Network ; September 2015",
+      "startCursor": null
+    },
+    "ada": {
+      "koiosUrls": [
+        "https://api.koios.rest/api/v1"
+      ],
+      "startHeight": null
+    }
+  },
+  "expectedCodeHash": null
+}
