@@ -21,6 +21,7 @@ const path = require('path');
 const { encodeClassicAddress } = require('../../src/chains/tx-codecs');
 const { httpRequest } = require('../../src/bridge/rpc-adapters');
 const { assessQuorumTrust } = require('../../src/bridge/quorum-guard');
+const { verifySafeEnclaveAttestation } = require('../../src/crypto/enclave');
 
 const HOOK_NAMESPACE = '01EAF09326B4911554384121FF56FA8FECC215FDDE2EC35D9E59F2C53EC665A0';
 const KEY_REGISTRY_ADDR = '455652010000000000000000000000000000000000000000000000000000000D';
@@ -93,19 +94,84 @@ async function xahauRpc(rpcUrl, method, paramsObj, timeoutMs = 12000) {
   return result;
 }
 
-async function fetchNamespaceEntries(rpcUrl, account, maxPages = 15) {
+async function fetchNamespaceEntries(rpcUrl, account, maxPages = 15, rpcFn = xahauRpc) {
   const entries = [];
   let marker;
   for (let page = 0; page < maxPages; page++) {
     const params = { account, namespace_id: HOOK_NAMESPACE, limit: 400 };
     if (marker !== undefined) params.marker = marker;
-    const res = await xahauRpc(rpcUrl, 'account_namespace', params);
+    const res = await rpcFn(rpcUrl, 'account_namespace', params);
     const list = res.namespace_entries || [];
     entries.push(...list);
     if (!res.marker || list.length === 0) break;
     marker = res.marker;
   }
   return entries;
+}
+
+/**
+ * Probes an Evernode host for live `evrpanel/sashimono` Safe Enclave RSA-PSS
+ * signed `hostHardening` attestation (`GET https://<domain>:3000/integrity`).
+ */
+async function probeHostSafeEnclave(domain, {
+  apiPorts = [3000],
+  requireTee = false,
+  requireSignature = true,
+  allowedApiHashes = null,
+  allowedSshHashes = null,
+  timeoutMs = 3500,
+  httpReq = httpRequest,
+} = {}) {
+  const cleanDomain = String(domain || '').trim();
+  if (!cleanDomain || /\s/.test(cleanDomain)) {
+    return { ok: false, verified: false, teeType: 'none', signatureVerified: false, apiUrl: null, errors: ['invalid_domain'] };
+  }
+  let lastErrors = ['enclave_endpoint_unreachable'];
+  for (const port of apiPorts) {
+    const base = port === 443 ? `https://${cleanDomain}` : `https://${cleanDomain}:${port}`;
+    try {
+      const res = await httpReq(`${base}/integrity`, { method: 'GET', timeoutMs });
+      if (!res || res.statusCode < 200 || res.statusCode >= 300) {
+        lastErrors = [`http_status_${res?.statusCode || 0}`];
+        continue;
+      }
+      const body = JSON.parse(res.text || '{}');
+      const reportObj = body.payload || body;
+      const signedRaw = typeof body.rawPayload === 'string'
+        ? body.rawPayload
+        : (body.payload ? JSON.stringify(body.payload) : res.text);
+      const att = verifySafeEnclaveAttestation(reportObj, {
+        signatureBase64: body.signature || body.signatureBase64 || null,
+        publicKeyPem: body.publicKeyPem || body.publicKey || null,
+        signedRaw,
+        requireSignature,
+        requireTee,
+        allowedApiHashes,
+        allowedSshHashes,
+      });
+      if (att.ok) {
+        return {
+          ok: true,
+          verified: true,
+          teeType: att.teeType,
+          signatureVerified: att.signatureVerified,
+          apiUrl: base,
+          errors: [],
+        };
+      }
+      lastErrors = att.errors.length > 0 ? att.errors : ['attestation_rejected'];
+    } catch (err) {
+      lastErrors = [err?.message || 'probe_error'];
+    }
+  }
+  return {
+    ok: false,
+    verified: false,
+    teeType: 'none',
+    signatureVerified: false,
+    apiUrl: null,
+    errors: lastErrors,
+  };
 }
 
 async function lookupAsnTeamCymru(ipv4) {
@@ -138,15 +204,23 @@ async function discoverEvernodeHosts({
   rpcUrl = null,
   count = 7,
   probePorts = true,
+  probeEnclave = false,
+  enclaveOnly = false,
+  requireTee = false,
   maxCandidates = 40,
   outFile = null,
   logger = console.log,
+  xahauRpcFn = xahauRpc,
+  dnsLookupFn = null,
+  asnLookupFn = lookupAsnTeamCymru,
+  probeEnclaveFn = probeHostSafeEnclave,
 } = {}) {
   const netCfg = NETWORKS[network] || NETWORKS.mainnet;
   const endpoint = rpcUrl || netCfg.rpcUrl;
+  const shouldProbeEnclave = Boolean(enclaveOnly || probeEnclave || requireTee);
 
   // 1. Resolve Registry Hook address from Governor Hook state (falling back to Governor if unified)
-  const govEntries = await fetchNamespaceEntries(endpoint, netCfg.governorAddress, 3);
+  const govEntries = await fetchNamespaceEntries(endpoint, netCfg.governorAddress, 3, xahauRpcFn);
   const regKey = govEntries.find((e) => e.HookStateKey === KEY_REGISTRY_ADDR);
   const registryAddress = regKey && regKey.HookStateData && regKey.HookStateData.length === 40
     ? encodeClassicAddress(Buffer.from(regKey.HookStateData, 'hex'))
@@ -157,9 +231,9 @@ async function discoverEvernodeHosts({
     (e) => e.HookStateKey?.startsWith(PREFIX_HOST_ADDR) || e.HookStateKey?.startsWith(PREFIX_HOST_TOKENID)
   );
   if (rawEntries.length === 0 && registryAddress !== netCfg.governorAddress) {
-    rawEntries = await fetchNamespaceEntries(endpoint, registryAddress, 15);
+    rawEntries = await fetchNamespaceEntries(endpoint, registryAddress, 15, xahauRpcFn);
   } else if (rawEntries.length > 0 && govEntries.length >= 350) {
-    rawEntries = await fetchNamespaceEntries(endpoint, netCfg.governorAddress, 15);
+    rawEntries = await fetchNamespaceEntries(endpoint, netCfg.governorAddress, 15, xahauRpcFn);
   }
 
   const hostsMap = new Map();
@@ -192,7 +266,7 @@ async function discoverEvernodeHosts({
       batch.map(async (h) => {
         let domain = null;
         try {
-          const info = await xahauRpc(endpoint, 'account_info', { account: h.address, ledger_index: 'validated' }, 6000);
+          const info = await xahauRpcFn(endpoint, 'account_info', { account: h.address, ledger_index: 'validated' }, 6000);
           if (info.account_data?.Domain) {
             domain = Buffer.from(info.account_data.Domain, 'hex').toString('utf8').trim();
           }
@@ -202,29 +276,54 @@ async function discoverEvernodeHosts({
         let ip = null;
         let asn = null;
         let openPorts = 0;
+        let safeEnclave = null;
         if (domain && !/\s/.test(domain)) {
           try {
-            const lk = await dns.lookup(domain, { family: 4 });
-            ip = lk.address;
-            asn = await lookupAsnTeamCymru(ip);
-            if (probePorts) {
-              const probes = await Promise.all([26201, 26202, 26203, 26204, 26205].map((p) => tcpProbe(domain, p, 1800)));
-              openPorts = probes.filter(Boolean).length;
+            const lk = dnsLookupFn
+              ? await dnsLookupFn(domain)
+              : await dns.lookup(domain, { family: 4 });
+            ip = typeof lk === 'string' ? lk : lk?.address || null;
+            if (ip) {
+              asn = await asnLookupFn(ip);
+              if (probePorts) {
+                const probes = await Promise.all([26201, 26202, 26203, 26204, 26205].map((p) => tcpProbe(domain, p, 1800)));
+                openPorts = probes.filter(Boolean).length;
+              }
+              if (shouldProbeEnclave) {
+                safeEnclave = await probeEnclaveFn(domain, { requireTee });
+              }
             }
           } catch {
             // unresolvable domain
           }
         }
-        return { ...h, domain, ip, asn, openPorts };
+        return {
+          ...h,
+          domain,
+          ip,
+          asn,
+          openPorts,
+          safeEnclave,
+          enclaveApiUrl: safeEnclave?.apiUrl || null,
+        };
       })
     );
     enriched.push(...resolved);
   }
 
+  const verifiedEnclaveCount = enriched.filter((h) => h.safeEnclave?.verified === true).length;
+
   // Greedy diversity selection: 1 per root domain, 1 per /16 subnet, 1 per ASN first
+  // When enclaveOnly=true, strictly drop unconfined stock hosts before leasing.
   const candidates = enriched
-    .filter((h) => h.domain && h.ip)
-    .sort((a, b) => b.openPorts - a.openPorts || (b.hostReputation || 0) - (a.hostReputation || 0) || (a.leaseEvr || 0) - (b.leaseEvr || 0));
+    .filter((h) => h.domain && h.ip && (!enclaveOnly || h.safeEnclave?.verified === true))
+    .sort(
+      (a, b) =>
+        (b.safeEnclave?.verified ? 1 : 0) - (a.safeEnclave?.verified ? 1 : 0) ||
+        b.openPorts - a.openPorts ||
+        (b.hostReputation || 0) - (a.hostReputation || 0) ||
+        (a.leaseEvr || 0) - (b.leaseEvr || 0)
+    );
 
   const selected = [];
   const seenDomain = new Set();
@@ -259,8 +358,11 @@ async function discoverEvernodeHosts({
     rpcUrl: endpoint,
     governorAddress: netCfg.governorAddress,
     registryAddress,
+    enclaveOnly: Boolean(enclaveOnly),
+    requireTee: Boolean(requireTee),
     totalRegistered: allHosts.length,
     totalWithFreeSlots: withSlots.length,
+    verifiedEnclaveCount,
     selectedCount: selected.length,
     quorumTrust,
     selectedHosts: selected,
@@ -273,33 +375,50 @@ async function discoverEvernodeHosts({
   }
 
   for (const h of selected) {
+    const encBadge = h.safeEnclave ? ` | enclave=${h.safeEnclave.verified ? `VERIFIED(${h.safeEnclave.teeType})` : 'UNCONFINED'}` : '';
     logger(
       `  ${h.address} | ${String(h.domain).padEnd(28)} | ${String(h.ip).padEnd(15)} | ${String(h.asn || 'AS?').padEnd(8)} | ` +
-      `${h.countryCode || '--'} | rep=${h.hostReputation} | lease=${Number(h.leaseEvr || 0).toFixed(4)} EVR | slots=${h.freeSlots}/${h.maxInstances}`
+      `${h.countryCode || '--'} | rep=${h.hostReputation} | lease=${Number(h.leaseEvr || 0).toFixed(4)} EVR | slots=${h.freeSlots}/${h.maxInstances}${encBadge}`
     );
   }
-  logger(`[discover-hosts:${network}] Selected ${selected.length}/${count} diverse hosts (assessQuorumTrust.trusted=${quorumTrust.trusted})`);
+  logger(
+    `[discover-hosts:${network}] Selected ${selected.length}/${count} diverse hosts ` +
+    `(enclaveOnly=${Boolean(enclaveOnly)}, verifiedEnclave=${verifiedEnclaveCount}, assessQuorumTrust.trusted=${quorumTrust.trusted})`
+  );
   return report;
 }
 
 function parseCli(argv) {
-  const opts = { network: 'mainnet', count: 7, probePorts: true };
+  const opts = {
+    network: 'mainnet',
+    count: 7,
+    probePorts: true,
+    probeEnclave: false,
+    enclaveOnly: false,
+    requireTee: false,
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--network' && argv[i + 1]) opts.network = argv[++i].toLowerCase();
     else if (a === '--count' && argv[i + 1]) opts.count = Number(argv[++i]);
     else if (a === '--no-probe') opts.probePorts = false;
+    else if (a === '--probe-enclave') opts.probeEnclave = true;
+    else if (a === '--enclave-only') { opts.enclaveOnly = true; opts.probeEnclave = true; }
+    else if (a === '--require-tee') { opts.requireTee = true; opts.enclaveOnly = true; opts.probeEnclave = true; }
   }
   return opts;
 }
 
 if (require.main === module) {
   const opts = parseCli(process.argv.slice(2));
-  const outFile = path.join(__dirname, 'out', `hosts.${opts.network}.json`);
+  const outFile = path.join(__dirname, 'out', `hosts.${opts.network}${opts.enclaveOnly ? '.enclave' : ''}.json`);
   discoverEvernodeHosts({
     network: opts.network,
     count: opts.count,
     probePorts: opts.probePorts,
+    probeEnclave: opts.probeEnclave,
+    enclaveOnly: opts.enclaveOnly,
+    requireTee: opts.requireTee,
     outFile,
   }).catch((err) => {
     console.error('discover-hosts failed:', err.message);
@@ -311,5 +430,7 @@ module.exports = {
   decodeXflToNumber,
   decodeHostAddressState,
   decodeTokenIdState,
+  probeHostSafeEnclave,
+  parseCli,
   discoverEvernodeHosts,
 };

@@ -1,7 +1,8 @@
 'use strict';
 
+const crypto = require('crypto');
 const { ed25519 } = require('@noble/curves/ed25519.js');
-const { toBigInt } = require('./amounts');
+const { toBigInt, PRICE_SCALE } = require('./amounts');
 const {
   getBalance,
   creditBalance,
@@ -40,7 +41,19 @@ const {
   selectAdaUtxosForPayout,
   buildAdaSweepSelection,
 } = require('./vaults');
-const { verifyPayChannelClaim } = require('../chains/tx-codecs');
+const { verifyPayChannelClaim, verifyEverlinkChannelBind } = require('../chains/tx-codecs');
+const {
+  deserializeIlpPacket,
+  serializeIlpFulfill,
+  serializeIlpReject,
+  encodeF08AmountTooLargeData,
+  isIldcpRequest,
+  serializeIldcpResponse,
+  deriveStreamFulfillment,
+  encodeStreamReceipt,
+  verifyIlpCondition,
+  parseSuperDexIlpDestination,
+} = require('../chains/ilp-stream');
 
 function cloneState(s) {
   return JSON.parse(JSON.stringify(s));
@@ -93,6 +106,8 @@ function createInitialState(config = {}, {
     ltcUtxos: {},
     adaUtxos: {},
     payChannels: {},
+    ilpStreams: {},
+    everlinkPeers: {},
     outflowHistory: {},
     delayedWithdrawals: [],
     nodeLeases: {},
@@ -135,12 +150,18 @@ function verifySignedUserAction(state, config, input) {
     state.userNonces[input.trader] = nonceNum;
   }
 
-  if (input.signatureHex || config.requireUserSignatures) {
+  const isHpAuthEverlink =
+    input._hpAuthenticated === true &&
+    typeof input._hpUserPubKey === 'string' &&
+    input._hpUserPubKey.length > 0 &&
+    (input.action === 'everlink_claim' || input.action === 'ilp_prepare');
+
+  if (!isHpAuthEverlink && (input.signatureHex || config.requireUserSignatures)) {
     if (!input.signatureHex || !input.publicKeyHex) {
       return { ok: false, error: 'missing_user_signature' };
     }
     try {
-      const { signatureHex, ...unsigned } = input;
+      const { signatureHex, _hpAuthenticated, _hpUserPubKey, _everlinkWire, ...unsigned } = input;
       const msg = Buffer.from(canonicalStringify(unsigned), 'utf8');
       const sig = Buffer.from(signatureHex, 'hex');
       const pub = Buffer.from(input.publicKeyHex, 'hex');
@@ -732,6 +753,30 @@ function finalizeHeirOrLastWill(state, config, intents, outputs, round) {
     }
     state.streamingSwaps = [];
 
+    // Settle accrued ILP/STREAM outputs back to owners before vault sweep
+    for (const session of Object.values(state.ilpStreams || {})) {
+      const accrued = BigInt(session.accruedOutAtomic || '0');
+      if (accrued > 0n && !session.creditInternal) {
+        session.accruedOutAtomic = '0';
+        if (session.destAddr) {
+          emitOutboundPayoutOrDelay(state, config, intents, outputs, {
+            asset: session.outputAsset,
+            destChain: session.destChain,
+            destAddr: session.destAddr,
+            amount: accrued,
+            timestampMs: round.timestampMs,
+            reason: `heir_ilp_stream_flush:${session.sessionId}`,
+            trader: session.owner,
+            bypassCircuitBreaker: true,
+            alreadyAccountedInVault: true,
+          });
+        } else {
+          creditBalance(state, session.owner, session.outputAsset, accrued);
+        }
+      }
+      session.status = 'closed';
+    }
+
     // Sweep Bitcoin Taproot UTXOs directly to heir's P2TR vault address
     if (state.heir.vaultAddresses?.BTC) {
       const sweep = buildBtcSweepSelection(state, config, {
@@ -855,6 +900,15 @@ function finalizeHeirOrLastWill(state, config, intents, outputs, round) {
           if (sh > 0n) removeLiquidity(state, { owner, pair: pool.pair, shares: sh });
         }
       }
+      // Credit any accrued ILP/STREAM balances back to owners so they can withdraw cleanly
+      for (const session of Object.values(state.ilpStreams || {})) {
+        const accrued = BigInt(session.accruedOutAtomic || '0');
+        if (accrued > 0n && !session.creditInternal) {
+          session.accruedOutAtomic = '0';
+          creditBalance(state, session.owner, session.outputAsset, accrued);
+        }
+        session.status = 'closed';
+      }
       outputs.push({
         type: 'last_will_activated',
         minRemainingLedgers: minRemaining,
@@ -873,6 +927,8 @@ function processRound(prevState, config, round) {
   if (!state.adaUtxos) state.adaUtxos = {};
   if (!state.ltcUtxos) state.ltcUtxos = {};
   if (!state.depositIntents) state.depositIntents = {};
+  if (!state.ilpStreams) state.ilpStreams = {};
+  if (!state.everlinkPeers) state.everlinkPeers = {};
   state.lastRound = Number(round.lclSeqNo);
   state.lastTimestampMs = Number(round.timestampMs);
 
@@ -952,6 +1008,8 @@ function processRound(prevState, config, round) {
         publicKeyHex: obs.publicKeyHex,
         capacityAtomic: toBigInt(obs.capacityAtomic, 'capacityAtomic').toString(),
         creditedAtomic: existing.creditedAtomic || '0',
+        sweptOnLedgerAtomic: existing.sweptOnLedgerAtomic || '0',
+        boundPeerKey: existing.boundPeerKey || null,
         lastSignatureHex: existing.lastSignatureHex || null,
         expirationMs: obs.expirationMs || null,
       };
@@ -985,48 +1043,507 @@ function processRound(prevState, config, round) {
     }
 
     try {
-      if (input.action === 'fund_via_paychannel') {
-        const ch = state.payChannels[input.channelIdHex];
+      if (input.action === 'fund_via_paychannel' || input.action === 'everlink_claim') {
+        const isEverlink = input.action === 'everlink_claim';
+        const rawChId = String(input.channelIdHex || input.ch || '').trim();
+        const chKey = state.payChannels[rawChId]
+          ? rawChId
+          : Object.keys(state.payChannels).find((k) => k.toLowerCase() === rawChId.toLowerCase());
+        const ch = chKey ? state.payChannels[chKey] : null;
         if (!ch) throw new Error('unknown_paychannel');
-        const claimAmt = toBigInt(input.amountDrops, 'amountDrops');
+        const claimAmt = toBigInt(input.amountDrops ?? input.amt, 'amountDrops');
         const capacity = BigInt(ch.capacityAtomic);
-        const prevCredited = BigInt(ch.creditedAtomic);
+        const prevCredited = BigInt(ch.creditedAtomic || '0');
         if (claimAmt <= prevCredited) throw new Error('claim_not_monotonic');
         if (claimAmt > capacity) throw new Error('claim_exceeds_channel_capacity');
 
+        const peerKeyRaw = String(input._hpUserPubKey || input.peerKeyHex || input.trader || '').trim().toLowerCase();
+        const bindSigHex = input.bind || input.bindSignatureHex || null;
+
+        // Everlink EVLB channel binding prevents front-running / channel hijacking across HotPocket peers
+        if (isEverlink || bindSigHex) {
+          if (!peerKeyRaw) throw new Error('missing_peer_key_for_channel_bind');
+          if (!ch.boundPeerKey) {
+            if (!bindSigHex) throw new Error('missing_channel_bind_signature');
+            const bindOk = verifyEverlinkChannelBind({
+              channelIdHex: ch.channelIdHex,
+              peerHotPocketPubKey: peerKeyRaw,
+              signatureHex: bindSigHex,
+              publicKeyHex: ch.publicKeyHex,
+            });
+            if (!bindOk) throw new Error('invalid_channel_bind_signature');
+            ch.boundPeerKey = peerKeyRaw;
+          } else if (ch.boundPeerKey !== peerKeyRaw) {
+            throw new Error('channel_bound_to_other_peer');
+          }
+        }
+
+        const claimSigHex = input.signatureHexClaim || input.claimSignatureHex || input.sig;
         const sigOk = verifyPayChannelClaim({
           channelIdHex: ch.channelIdHex,
           amountDrops: claimAmt,
-          signatureHex: input.signatureHexClaim || input.claimSignatureHex,
+          signatureHex: claimSigHex,
           publicKeyHex: ch.publicKeyHex,
         });
         if (!sigOk) throw new Error('invalid_paychannel_claim_signature');
 
         const delta = claimAmt - prevCredited;
         ch.creditedAtomic = claimAmt.toString();
-        ch.lastSignatureHex = input.signatureHexClaim || input.claimSignatureHex;
+        ch.lastSignatureHex = claimSigHex;
+
+        const creditTarget = isEverlink ? (input.trader || peerKeyRaw || ch.trader) : ch.trader;
         adjustVaultTotal(state, ch.asset, delta);
-        creditBalance(state, ch.trader, ch.asset, delta);
+        creditBalance(state, creditTarget, ch.asset, delta);
 
-        // Emit on-ledger PayChannelClaim intent to sweep channel funds safely
-        intents.push({
-          id: makeIntentId(state, 'paychan-claim'),
-          type: ch.chain === 'XRP' ? 'xrpl_paychannel_claim' : 'xahau_paychannel_claim',
-          chain: ch.chain,
-          asset: ch.asset,
-          channelIdHex: ch.channelIdHex,
-          balanceDrops: claimAmt.toString(),
-          amountDrops: claimAmt.toString(),
-          signatureHex: ch.lastSignatureHex,
-          publicKeyHex: ch.publicKeyHex,
-        });
+        if (isEverlink) {
+          state.everlinkPeers[creditTarget] = {
+            peerKey: peerKeyRaw || creditTarget,
+            defaultAsset: ch.asset,
+            defaultChain: ch.chain,
+            channelIdHex: ch.channelIdHex,
+            lastClaimRound: state.lastRound,
+          };
+        }
 
-        outputs.push({
+        // Coalesce on-ledger PayChannelClaim sweeps on Everlink micro-claims when threshold configured
+        const prevSwept = BigInt(ch.sweptOnLedgerAtomic || '0');
+        const sweepThreshold = isEverlink
+          ? toBigInt(config.payChannelSweepThresholdAtomic ?? '0', 'payChannelSweepThresholdAtomic')
+          : 0n;
+        const shouldSweepOnLedger = !isEverlink || (claimAmt - prevSwept >= sweepThreshold);
+        if (shouldSweepOnLedger) {
+          ch.sweptOnLedgerAtomic = claimAmt.toString();
+          intents.push({
+            id: makeIntentId(state, 'paychan-claim'),
+            type: ch.chain === 'XRP' ? 'xrpl_paychannel_claim' : 'xahau_paychannel_claim',
+            chain: ch.chain,
+            asset: ch.asset,
+            channelIdHex: ch.channelIdHex,
+            balanceDrops: claimAmt.toString(),
+            amountDrops: claimAmt.toString(),
+            signatureHex: ch.lastSignatureHex,
+            publicKeyHex: ch.publicKeyHex,
+          });
+        }
+
+        const newBalance = getBalance(state, creditTarget, ch.asset).toString();
+        const ev = {
           type: 'paychannel_funded',
-          trader: ch.trader,
+          trader: creditTarget,
+          channelIdHex: ch.channelIdHex,
           asset: ch.asset,
           delta: delta.toString(),
           totalClaimed: claimAmt.toString(),
+          sweptOnLedger: shouldSweepOnLedger,
+        };
+        if (isEverlink) {
+          ev.everlinkReply = {
+            t: 'claim_ack',
+            ch: ch.channelIdHex.toUpperCase(),
+            amt: claimAmt.toString(),
+            ok: true,
+            credited: delta.toString(),
+            balance: newBalance,
+          };
+        }
+        outputs.push(ev);
+      } else if (input.action === 'open_ilp_stream') {
+        const sessionId = String(input.sessionId || '').trim();
+        if (!/^[A-Za-z0-9_-]{3,64}$/.test(sessionId)) throw new Error('invalid_ilp_session_id');
+        const inputAsset = String(input.inputAsset || '').trim().toUpperCase();
+        const outputAsset = String(input.outputAsset || '').trim().toUpperCase();
+        if (!inputAsset || !outputAsset || inputAsset === outputAsset) {
+          throw new Error('invalid_ilp_stream_assets');
+        }
+        const destChain = String(input.destChain || chainForAsset(config, outputAsset)).trim().toUpperCase();
+        if (!SUPPORTED_CHAINS.includes(destChain)) throw new Error(`unsupported_chain:${destChain}`);
+        const creditInternal = Boolean(input.creditInternal);
+        const destAddr = String(input.destAddr || '').trim();
+        if (!creditInternal && (!destAddr || destAddr.length < 2 || destAddr.length > 130)) {
+          throw new Error('invalid_ilp_dest_addr');
+        }
+        const sharedSecretHex = String(input.sharedSecretHex || '').trim().toLowerCase();
+        if (!/^[0-9a-f]{64}$/.test(sharedSecretHex)) throw new Error('invalid_ilp_shared_secret');
+        const receiptSeedHex = input.receiptSeedHex
+          ? String(input.receiptSeedHex).trim().toLowerCase()
+          : crypto.createHash('sha256').update(`receipt:${sharedSecretHex}`, 'utf8').digest('hex');
+        if (!/^[0-9a-f]{64}$/.test(receiptSeedHex)) throw new Error('invalid_ilp_receipt_seed');
+        const receiptNonceHex = input.receiptNonceHex
+          ? String(input.receiptNonceHex).trim().toLowerCase()
+          : crypto.createHash('sha256').update(`nonce:${sessionId}`, 'utf8').digest().subarray(0, 16).toString('hex');
+        if (!/^[0-9a-f]{32}$/.test(receiptNonceHex)) throw new Error('invalid_ilp_receipt_nonce');
+        const streamId = Number(input.streamId ?? 1);
+        if (!Number.isInteger(streamId) || streamId < 1 || streamId > 255) throw new Error('invalid_ilp_stream_id');
+        const minRateScaled = toBigInt(input.minRateScaled ?? '0', 'minRateScaled');
+        if (minRateScaled < 0n) throw new Error('invalid_min_rate');
+        const maxPacketAtomic = toBigInt(
+          input.maxPacketAtomic ?? config.defaultMaxIlpPacketAtomic ?? '1000000000000',
+          'maxPacketAtomic'
+        );
+        if (maxPacketAtomic <= 0n) throw new Error('invalid_max_packet_atomic');
+        const settleThresholdAtomic = toBigInt(input.settleThresholdAtomic ?? '0', 'settleThresholdAtomic');
+        if (settleThresholdAtomic < 0n) throw new Error('invalid_settle_threshold');
+        const ttlRounds = Math.min(50000, Math.max(10, Number(input.ttlRounds ?? 5000)));
+
+        const existing = state.ilpStreams[sessionId];
+        if (existing && existing.status === 'open' && existing.owner !== input.trader) {
+          throw new Error('ilp_stream_already_exists');
+        }
+
+        // Prune zero-accrual expired or closed streams to keep state bounded without losing funds
+        for (const [sid, s] of Object.entries(state.ilpStreams)) {
+          const isStale = s.status === 'closed' || Number(s.expiresAtRound || 0) < state.lastRound;
+          if (isStale && BigInt(s.accruedOutAtomic || '0') === 0n && sid !== sessionId) {
+            delete state.ilpStreams[sid];
+          }
+        }
+        const maxStreams = Number(config.maxIlpStreams ?? 2000);
+        if (!state.ilpStreams[sessionId] && Object.keys(state.ilpStreams).length >= maxStreams) {
+          throw new Error('max_ilp_streams_reached');
+        }
+
+        const ilpPrefix = config.ilpAddressPrefix || 'g.superdex';
+        const destination = `${ilpPrefix}.stream.${sessionId}`;
+        state.ilpStreams[sessionId] = {
+          sessionId,
+          owner: input.trader,
+          inputAsset,
+          outputAsset,
+          destChain,
+          destAddr: creditInternal ? null : destAddr,
+          creditInternal,
+          route: Array.isArray(input.route) ? input.route : null,
+          sharedSecretHex,
+          receiptSeedHex,
+          receiptNonceHex,
+          streamId,
+          minRateScaled: minRateScaled.toString(),
+          maxPacketAtomic: maxPacketAtomic.toString(),
+          settleThresholdAtomic: settleThresholdAtomic.toString(),
+          totalInAtomic: '0',
+          totalOutAtomic: '0',
+          accruedOutAtomic: '0',
+          packetsFulfilled: 0,
+          createdRound: state.lastRound,
+          expiresAtRound: state.lastRound + ttlRounds,
+          status: 'open',
+        };
+        outputs.push({
+          type: 'ilp_stream_opened',
+          trader: input.trader,
+          sessionId,
+          destination,
+          inputAsset,
+          outputAsset,
+          destChain,
+          destAddr: creditInternal ? null : destAddr,
+          receiptNonceHex,
+          streamId,
+          maxPacketAtomic: maxPacketAtomic.toString(),
+          settleThresholdAtomic: settleThresholdAtomic.toString(),
+          expiresAtRound: state.lastRound + ttlRounds,
+        });
+      } else if (input.action === 'ilp_prepare') {
+        const reqId = String(input.id ?? '0');
+        const ilpPrefix = config.ilpAddressPrefix || 'g.superdex';
+        const emitIlpResult = (outcome, pktBuf, extra = {}) => {
+          const b64 = pktBuf.toString('base64');
+          outputs.push({
+            type: 'ilp_packet_result',
+            trader: input.trader,
+            id: reqId,
+            outcome,
+            packetBase64: b64,
+            ...extra,
+            everlinkReply: { t: 'ilp', id: reqId, p: b64 },
+          });
+        };
+        const emitIlpReject = (code, message, data = Buffer.alloc(0), extra = {}) => {
+          const rejBuf = serializeIlpReject({ code, triggeredBy: ilpPrefix, message, data });
+          emitIlpResult('reject', rejBuf, { code, message, ...extra });
+        };
+
+        let pkt;
+        try {
+          pkt = deserializeIlpPacket(input.packetBase64 || input.p);
+        } catch (err) {
+          emitIlpReject('F00', `malformed ilp prepare: ${err.message}`);
+          continue;
+        }
+        if (pkt.type !== 'prepare') {
+          emitIlpReject('F00', `expected IlpPrepare (got ${pkt.type})`);
+          continue;
+        }
+
+        const prep = pkt.data;
+        // 1. RFC-31 ILDCP (`peer.config`)
+        if (isIldcpRequest(prep)) {
+          const peerInfo = state.everlinkPeers[input.trader] || null;
+          const assetCode = peerInfo?.defaultAsset || config.ilpDefaultAsset || 'XAH';
+          const assetScale = Number(config?.assets?.[assetCode]?.decimals ?? 6);
+          const safePeer = String(input.trader || 'peer').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || 'peer';
+          const clientAddress = `${ilpPrefix}.peer.${safePeer}`;
+          const respBuf = serializeIldcpResponse({ clientAddress, assetScale, assetCode });
+          emitIlpResult('fulfill', respBuf, { protocol: 'ildcp', clientAddress, assetScale, assetCode });
+          continue;
+        }
+
+        // 2. Consensus-time expiry guard (R00) — never wall-clock Date.now()
+        if (round.timestampMs > prep.expiresAtMs) {
+          emitIlpReject('R00', 'transfer timed out');
+          continue;
+        }
+
+        // 3. Parse SuperDex destination route (`*.superdex.stream.<id>` or `*.superdex.swap.<IN>.<OUT>.<CHAIN>.<ADDR>`)
+        const parsedDest = parseSuperDexIlpDestination(prep.destination);
+        if (!parsedDest) {
+          emitIlpReject('F02', `unreachable superdex destination: ${prep.destination}`);
+          continue;
+        }
+
+        const amtIn = BigInt(prep.amount);
+
+        if (parsedDest.kind === 'stream') {
+          const session = state.ilpStreams[parsedDest.sessionId];
+          if (!session) {
+            emitIlpReject('F02', `unknown ilp stream: ${parsedDest.sessionId}`);
+            continue;
+          }
+          if (session.status !== 'open' || state.lastRound > Number(session.expiresAtRound || 0)) {
+            emitIlpReject('F02', `ilp stream closed or expired: ${parsedDest.sessionId}`);
+            continue;
+          }
+          const maxPkt = BigInt(session.maxPacketAtomic);
+          if (amtIn > maxPkt) {
+            emitIlpReject('F08', 'amount too large', encodeF08AmountTooLargeData(amtIn, maxPkt), {
+              sessionId: session.sessionId,
+              maxPacketAtomic: maxPkt.toString(),
+            });
+            continue;
+          }
+
+          const { fulfillment } = deriveStreamFulfillment(session.sharedSecretHex, prep.data);
+          if (!verifyIlpCondition(fulfillment, prep.executionCondition)) {
+            emitIlpReject('F05', 'wrong condition', Buffer.alloc(0), { sessionId: session.sessionId });
+            continue;
+          }
+
+          // Zero-amount STREAM probe fulfills with current cumulative RFC-39 receipt
+          if (amtIn === 0n) {
+            const receiptBuf = encodeStreamReceipt({
+              nonce: session.receiptNonceHex,
+              streamId: session.streamId,
+              totalReceived: session.totalOutAtomic,
+              seed: session.receiptSeedHex,
+            });
+            emitIlpResult('fulfill', serializeIlpFulfill({ fulfillment, data: receiptBuf }), {
+              sessionId: session.sessionId,
+              probe: true,
+              amountInUsed: '0',
+              amountOut: '0',
+              totalOutAtomic: session.totalOutAtomic,
+              receiptBase64: receiptBuf.toString('base64'),
+            });
+            continue;
+          }
+
+          if (getBalance(state, input.trader, session.inputAsset) < amtIn) {
+            emitIlpReject('T04', 'insufficient peer balance', Buffer.alloc(0), { sessionId: session.sessionId });
+            continue;
+          }
+
+          const minRate = BigInt(session.minRateScaled || '0');
+          const minOut = minRate > 0n ? (amtIn * minRate) / PRICE_SCALE : 1n;
+          const preSwapSnapshot = cloneState(state);
+          const swapRes = executeMultiHopSwap(state, config, {
+            trader: input.trader,
+            inputAsset: session.inputAsset,
+            outputAsset: session.outputAsset,
+            route: session.route || null,
+            amountIn: amtIn,
+            minOut: minOut > 0n ? minOut : 1n,
+            useBalance: true,
+            maxHops: Number(config?.maxSwapHops ?? 4),
+          });
+
+          if (!swapRes.ok || swapRes.amountOut <= 0n || swapRes.amountInRemaining > 0n) {
+            // Roll back partial fill if any so ILP packet remains strictly atomic
+            if (swapRes.ok && swapRes.amountInRemaining > 0n) {
+              for (const k of Object.keys(state)) delete state[k];
+              Object.assign(state, preSwapSnapshot);
+            }
+            emitIlpReject(
+              'T04',
+              `swap rejected: ${swapRes.amountInRemaining > 0n ? 'partial_fill_not_allowed' : (swapRes.error || 'no_liquidity')}`,
+              Buffer.alloc(0),
+              { sessionId: session.sessionId }
+            );
+            continue;
+          }
+
+          // Re-fetch live session after executeMultiHopSwap replaced state in place
+          const liveSession = state.ilpStreams[parsedDest.sessionId];
+          if (!liveSession.creditInternal) {
+            debitBalance(state, input.trader, liveSession.outputAsset, swapRes.amountOut);
+            liveSession.accruedOutAtomic = (BigInt(liveSession.accruedOutAtomic) + swapRes.amountOut).toString();
+          }
+          liveSession.totalInAtomic = (BigInt(liveSession.totalInAtomic) + swapRes.amountInUsed).toString();
+          liveSession.totalOutAtomic = (BigInt(liveSession.totalOutAtomic) + swapRes.amountOut).toString();
+          liveSession.packetsFulfilled = Number(liveSession.packetsFulfilled || 0) + 1;
+
+          const receiptBuf = encodeStreamReceipt({
+            nonce: liveSession.receiptNonceHex,
+            streamId: liveSession.streamId,
+            totalReceived: liveSession.totalOutAtomic,
+            seed: liveSession.receiptSeedHex,
+          });
+
+          let settledAmount = '0';
+          const threshold = BigInt(liveSession.settleThresholdAtomic || '0');
+          const accrued = BigInt(liveSession.accruedOutAtomic || '0');
+          if (!liveSession.creditInternal && threshold > 0n && accrued >= threshold && liveSession.destAddr) {
+            liveSession.accruedOutAtomic = '0';
+            settledAmount = accrued.toString();
+            emitOutboundPayoutOrDelay(state, config, intents, outputs, {
+              asset: liveSession.outputAsset,
+              destChain: liveSession.destChain,
+              destAddr: liveSession.destAddr,
+              amount: accrued,
+              timestampMs: round.timestampMs,
+              reason: `ilp_stream_settlement:${liveSession.sessionId}`,
+              trader: liveSession.owner,
+              alreadyAccountedInVault: true,
+            });
+          }
+
+          emitIlpResult('fulfill', serializeIlpFulfill({ fulfillment, data: receiptBuf }), {
+            sessionId: liveSession.sessionId,
+            inputAsset: liveSession.inputAsset,
+            outputAsset: liveSession.outputAsset,
+            route: swapRes.route,
+            amountInUsed: swapRes.amountInUsed.toString(),
+            amountOut: swapRes.amountOut.toString(),
+            totalOutAtomic: liveSession.totalOutAtomic,
+            accruedOutAtomic: liveSession.accruedOutAtomic,
+            settledAmount,
+            receiptBase64: receiptBuf.toString('base64'),
+          });
+          continue;
+        }
+
+        // Stateless cross-chain ILP swap: `g.superdex.swap.<IN>.<OUT>.<CHAIN>.<ADDR>`
+        if (amtIn <= 0n) {
+          emitIlpReject('F03', 'invalid zero swap amount');
+          continue;
+        }
+        const defaultMax = toBigInt(config.defaultMaxIlpPacketAtomic ?? '1000000000000', 'defaultMaxIlpPacketAtomic');
+        if (amtIn > defaultMax) {
+          emitIlpReject('F08', 'amount too large', encodeF08AmountTooLargeData(amtIn, defaultMax));
+          continue;
+        }
+        if (!SUPPORTED_CHAINS.includes(parsedDest.destChain)) {
+          emitIlpReject('F02', `unsupported destination chain: ${parsedDest.destChain}`);
+          continue;
+        }
+        if (!Buffer.isBuffer(prep.data) || prep.data.length < 32) {
+          emitIlpReject('F05', 'missing 32-byte fulfillment preimage in packet data');
+          continue;
+        }
+        const preimage = prep.data.subarray(0, 32);
+        if (!verifyIlpCondition(preimage, prep.executionCondition)) {
+          emitIlpReject('F05', 'wrong condition');
+          continue;
+        }
+        const minOut = prep.data.length >= 40 ? prep.data.readBigUInt64BE(32) : 1n;
+        if (getBalance(state, input.trader, parsedDest.inputAsset) < amtIn) {
+          emitIlpReject('T04', 'insufficient peer balance');
+          continue;
+        }
+        const preSwapSnapshot = cloneState(state);
+        const swapRes = executeMultiHopSwap(state, config, {
+          trader: input.trader,
+          inputAsset: parsedDest.inputAsset,
+          outputAsset: parsedDest.outputAsset,
+          route: null,
+          amountIn: amtIn,
+          minOut: minOut > 0n ? minOut : 1n,
+          useBalance: true,
+          maxHops: Number(config?.maxSwapHops ?? 4),
+        });
+        if (!swapRes.ok || swapRes.amountOut <= 0n || swapRes.amountInRemaining > 0n) {
+          if (swapRes.ok && swapRes.amountInRemaining > 0n) {
+            for (const k of Object.keys(state)) delete state[k];
+            Object.assign(state, preSwapSnapshot);
+          }
+          emitIlpReject('T04', `swap rejected: ${swapRes.error || 'no_liquidity'}`);
+          continue;
+        }
+        debitBalance(state, input.trader, parsedDest.outputAsset, swapRes.amountOut);
+        emitOutboundPayoutOrDelay(state, config, intents, outputs, {
+          asset: parsedDest.outputAsset,
+          destChain: parsedDest.destChain,
+          destAddr: parsedDest.destAddr,
+          amount: swapRes.amountOut,
+          timestampMs: round.timestampMs,
+          reason: `ilp_stateless_swap:${reqId}`,
+          trader: input.trader,
+          alreadyAccountedInVault: true,
+        });
+        const fulfillData = Buffer.from(
+          JSON.stringify({
+            asset: parsedDest.outputAsset,
+            chain: parsedDest.destChain,
+            out: swapRes.amountOut.toString(),
+          }),
+          'utf8'
+        );
+        emitIlpResult('fulfill', serializeIlpFulfill({ fulfillment: preimage, data: fulfillData }), {
+          inputAsset: parsedDest.inputAsset,
+          outputAsset: parsedDest.outputAsset,
+          destChain: parsedDest.destChain,
+          destAddr: parsedDest.destAddr,
+          route: swapRes.route,
+          amountInUsed: swapRes.amountInUsed.toString(),
+          amountOut: swapRes.amountOut.toString(),
+        });
+      } else if (input.action === 'flush_ilp_stream' || input.action === 'close_ilp_stream') {
+        const sessionId = String(input.sessionId || '').trim();
+        const session = state.ilpStreams[sessionId];
+        if (!session) throw new Error('unknown_ilp_stream');
+        if (session.owner !== input.trader) throw new Error('unauthorized_ilp_stream_owner');
+        const accrued = BigInt(session.accruedOutAtomic || '0');
+        let settledAmount = '0';
+        if (!session.creditInternal && accrued > 0n) {
+          session.accruedOutAtomic = '0';
+          settledAmount = accrued.toString();
+          emitOutboundPayoutOrDelay(state, config, intents, outputs, {
+            asset: session.outputAsset,
+            destChain: session.destChain,
+            destAddr: session.destAddr,
+            amount: accrued,
+            timestampMs: round.timestampMs,
+            reason: input.action === 'close_ilp_stream'
+              ? `ilp_stream_close:${session.sessionId}`
+              : `ilp_stream_flush:${session.sessionId}`,
+            trader: session.owner,
+            alreadyAccountedInVault: true,
+          });
+        }
+        if (input.action === 'close_ilp_stream') {
+          session.status = 'closed';
+          session.closedRound = state.lastRound;
+        }
+        outputs.push({
+          type: input.action === 'close_ilp_stream' ? 'ilp_stream_closed' : 'ilp_stream_flushed',
+          trader: session.owner,
+          sessionId: session.sessionId,
+          outputAsset: session.outputAsset,
+          destChain: session.destChain,
+          destAddr: session.destAddr,
+          settledAmount,
+          totalInAtomic: session.totalInAtomic,
+          totalOutAtomic: session.totalOutAtomic,
+          status: session.status,
         });
       } else if (input.action === 'place_order') {
         const res = executeHybridOrder(state, config, {

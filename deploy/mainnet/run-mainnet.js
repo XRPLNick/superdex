@@ -133,7 +133,10 @@ function parseArgs(argv) {
     evernodeOnly: false,
     skipBtc: false,
     safeEnclave: false,
+    autonomous: false,
+    enclaveOnly: false,
     secLevel: 'high',
+    secLevelExplicit: false,
     requireTee: false,
     image: null,
     toXah: null,
@@ -151,12 +154,22 @@ function parseArgs(argv) {
     else if (a === '--evernode-only') opts.evernodeOnly = true;
     else if (a === '--skip-btc') opts.skipBtc = true;
     else if (a === '--safe-enclave') opts.safeEnclave = true;
-    else if (a === '--seclevel' && argv[i + 1]) opts.secLevel = argv[++i].toLowerCase();
+    else if (a === '--autonomous') opts.autonomous = true;
+    else if (a === '--enclave-only') opts.enclaveOnly = true;
+    else if (a === '--seclevel' && argv[i + 1]) {
+      opts.secLevel = argv[++i].toLowerCase();
+      opts.secLevelExplicit = true;
+    }
     else if (a === '--require-tee') opts.requireTee = true;
     else if (a === '--image' && argv[i + 1]) opts.image = argv[++i];
     else if (a === '--to-xah' && argv[i + 1]) opts.toXah = argv[++i];
     else if (a === '--to-xrp' && argv[i + 1]) opts.toXrp = argv[++i];
     else if (a === '--to-xlm' && argv[i + 1]) opts.toXlm = argv[++i];
+  }
+  // Autonomous Safe Enclave defaults to `--seclevel--mid` (auto-unlocks across reboots
+  // with zero human operator bottleneck while enforcing authz.py, AppArmor & Yama ptrace_scope=3)
+  if (opts.safeEnclave && opts.autonomous && !opts.secLevelExplicit) {
+    opts.secLevel = 'mid';
   }
   return opts;
 }
@@ -617,11 +630,13 @@ async function countOpenLeaseOffers(hostAddress) {
   }
 }
 
-async function discoverReadyMainnetHosts(replicas = 5, maxCandidates = 250) {
+async function discoverReadyMainnetHosts(replicas = 5, maxCandidates = 250, { enclaveOnly = false, requireTee = false } = {}) {
   const report = await discoverEvernodeHosts({
     network: 'mainnet',
     count: Math.max(replicas * 10, 50),
     probePorts: false,
+    enclaveOnly,
+    requireTee,
     maxCandidates,
     logger: () => {},
   });
@@ -680,7 +695,10 @@ async function stagePreflight(opts) {
     queryXrplAccountState(XRPL_RPC_URL, wallets.trader.XRP.address),
     queryStellarAccountState(STELLAR_HORIZON_URL, wallets.trader.XLM.address),
     queryBitcoinAddressState(wallets.trader.BTC.address),
-    discoverReadyMainnetHosts(opts.replicas, 250),
+    discoverReadyMainnetHosts(opts.replicas, 250, {
+      enclaveOnly: Boolean(opts.enclaveOnly || opts.requireTee),
+      requireTee: Boolean(opts.requireTee),
+    }),
   ]);
 
   let xahTenant = xahTenant0;
@@ -2201,6 +2219,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  parseArgs,
   buildPublicFundingSummary,
   computeBidirectionalPeerDegrees,
   generateXrplWallet,

@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const { ed25519 } = require('@noble/curves/ed25519.js');
 const { canonicalStringify } = require('./core/superdex');
+const { executeMultiHopSwap } = require('./core/matcher');
 const { executeRound, loadStateOrInit, writeJsonAtomic } = require('./round');
 const { computeSrcCodeHash, verifySealedCodeHash } = require('./bridge/mesh-bridge');
 const { NplBroker } = require('./bridge/npl-bus');
@@ -11,7 +12,17 @@ const { SuperDexLiveBridge, mergeRpcConfigSecrets } = require('./bridge/rpc-adap
 const { inspectKeyDirPosture, loadEnclaveRpcSecrets } = require('./crypto/enclave');
 
 const ROUND_WATCHDOG_MS = 240_000;
-const READ_QUERY_TYPES = new Set(['status', 'orderbook', 'pool', 'balance', 'vaults', 'sync_peers']);
+const READ_QUERY_TYPES = new Set([
+  'status',
+  'orderbook',
+  'pool',
+  'balance',
+  'vaults',
+  'sync_peers',
+  'info',
+  'ilp_quote',
+  'ilp_stream',
+]);
 
 /**
  * Resolves per-node secret (`keyDir`) and local daemon cache (`cacheDir`) directories
@@ -66,7 +77,73 @@ function loadSuperDexConfig(baseDir = __dirname) {
 }
 
 function handleReadRequest(state, config, req, codeHash = null, extra = {}) {
-  const type = req.type || req.query;
+  const type = req.type || req.query || (req.t === 'info' ? 'info' : null);
+  if (type === 'info') {
+    const ilpPrefix = config.ilpAddressPrefix || 'g.superdex';
+    const defaultAsset = config.ilpDefaultAsset || 'XAH';
+    return {
+      ok: true,
+      t: 'info',
+      type: 'info',
+      address: ilpPrefix,
+      clusterId: state.clusterId,
+      assetCode: defaultAsset,
+      assetScale: Number(config?.assets?.[defaultAsset]?.decimals ?? 6),
+      supportedAssets: Object.keys(config?.assets || {}),
+      vaultAddresses: state.vaultAddresses,
+      activeIlpStreamsCount: Object.values(state.ilpStreams || {}).filter((s) => s.status === 'open').length,
+      lastRound: state.lastRound,
+      codeHash,
+    };
+  }
+  if (type === 'ilp_quote') {
+    const inputAsset = String(req.inputAsset || '').trim().toUpperCase();
+    const outputAsset = String(req.outputAsset || '').trim().toUpperCase();
+    if (!inputAsset || !outputAsset || !req.amountIn) {
+      return { ok: false, error: 'missing_quote_parameters' };
+    }
+    try {
+      const scratch = JSON.parse(JSON.stringify(state));
+      const res = executeMultiHopSwap(scratch, config, {
+        trader: '__quote__',
+        inputAsset,
+        outputAsset,
+        route: Array.isArray(req.route) ? req.route : null,
+        amountIn: req.amountIn,
+        minOut: 0n,
+        useBalance: false,
+        maxHops: Number(req.maxHops ?? config?.maxSwapHops ?? 4),
+      });
+      return {
+        ok: Boolean(res.ok),
+        type: 'ilp_quote',
+        inputAsset,
+        outputAsset,
+        amountIn: String(req.amountIn),
+        amountInUsed: res.amountInUsed ? res.amountInUsed.toString() : '0',
+        amountOut: res.amountOut ? res.amountOut.toString() : '0',
+        route: res.route || null,
+        hopsCount: res.hopsCount || 0,
+        hops: res.hops || [],
+        error: res.error || null,
+      };
+    } catch (err) {
+      return { ok: false, type: 'ilp_quote', error: err.message };
+    }
+  }
+  if (type === 'ilp_stream') {
+    const sessionId = String(req.sessionId || '').trim();
+    if (!sessionId) return { ok: false, error: 'missing_session_id' };
+    const session = state.ilpStreams?.[sessionId];
+    if (!session) return { ok: false, error: 'unknown_ilp_stream' };
+    // Never leak sharedSecretHex or receiptSeedHex on readonly queries
+    const { sharedSecretHex, receiptSeedHex, ...publicSession } = session;
+    return {
+      ok: true,
+      type: 'ilp_stream',
+      stream: publicSession,
+    };
+  }
   if (type === 'status') {
     return {
       ok: true,
@@ -135,6 +212,7 @@ function handleReadRequest(state, config, req, codeHash = null, extra = {}) {
       availableLtcUtxoShards: availLtcUtxos.length,
       availableAdaUtxoShards: availAdaUtxos.length,
       activeDepositIntentsCount: Object.keys(state.depositIntents || {}).length,
+      activeIlpStreamsCount: Object.values(state.ilpStreams || {}).filter((s) => s.status === 'open').length,
       delayedWithdrawalsCount: (state.delayedWithdrawals || []).length,
       safeEnclave: extra.safeEnclave || null,
     };
@@ -148,6 +226,13 @@ function parseUserPayload(raw) {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('invalid_json_object');
   }
+  // Strip internal HotPocket auth markers so untrusted callers cannot spoof them
+  delete parsed._hpAuthenticated;
+  delete parsed._hpUserPubKey;
+  delete parsed._everlinkWire;
+  delete parsed._everlinkClaimCh;
+  delete parsed._everlinkClaimAmt;
+  delete parsed._userPubKey;
   return parsed;
 }
 
@@ -457,13 +542,41 @@ async function runHotPocketRound(ctx, {
       continue;
     }
 
-    if (!item.msg.action && READ_QUERY_TYPES.has(item.msg.type || item.msg.query)) {
+    if (!item.msg.action && (READ_QUERY_TYPES.has(item.msg.type || item.msg.query) || item.msg.t === 'info')) {
       readQueries.push(item);
+    } else if (!item.msg.action && item.msg.t === 'claim') {
+      userInputs.push({
+        action: 'everlink_claim',
+        ch: item.msg.ch,
+        amt: item.msg.amt,
+        sig: item.msg.sig,
+        bind: item.msg.bind,
+        trader: item.user.publicKey,
+        _userPubKey: item.user.publicKey,
+        _hpAuthenticated: true,
+        _hpUserPubKey: item.user.publicKey,
+        _everlinkWire: true,
+        _everlinkClaimCh: item.msg.ch,
+        _everlinkClaimAmt: item.msg.amt,
+      });
+    } else if (!item.msg.action && item.msg.t === 'ilp') {
+      userInputs.push({
+        action: 'ilp_prepare',
+        id: item.msg.id,
+        p: item.msg.p,
+        trader: item.user.publicKey,
+        _userPubKey: item.user.publicKey,
+        _hpAuthenticated: true,
+        _hpUserPubKey: item.user.publicKey,
+        _everlinkWire: true,
+      });
     } else {
       userInputs.push({
         ...item.msg,
         trader: item.msg.trader || item.user.publicKey,
         _userPubKey: item.user.publicKey,
+        _hpAuthenticated: true,
+        _hpUserPubKey: item.user.publicKey,
       });
     }
   }
@@ -502,7 +615,7 @@ async function runHotPocketRound(ctx, {
     initOpts,
     lclSeqNo: Number(ctx.lclSeqNo),
     timestampMs: Number(ctx.timestamp),
-    userInputs: userInputs.map(({ _userPubKey, ...clean }) => clean),
+    userInputs: userInputs.map(({ _userPubKey, _everlinkWire, _everlinkClaimCh, _everlinkClaimAmt, ...clean }) => clean),
     nplObservationMessages,
     validUnlPubKeys: broker.members,
     frostBlamedNodes,
@@ -531,18 +644,45 @@ async function runHotPocketRound(ctx, {
 
   // Deliver deterministic round outputs back to connected users who submitted actions
   const usersByPub = new Map(users.map((u) => [u.publicKey, u]));
-  const notified = new Set();
+  const inputsByUserPub = new Map();
   for (const inp of userInputs) {
-    if (notified.has(inp._userPubKey)) continue;
-    notified.add(inp._userPubKey);
-    const u = usersByPub.get(inp._userPubKey);
+    if (!inputsByUserPub.has(inp._userPubKey)) inputsByUserPub.set(inp._userPubKey, []);
+    inputsByUserPub.get(inp._userPubKey).push(inp);
+  }
+  for (const [pubKey, inps] of inputsByUserPub.entries()) {
+    const u = usersByPub.get(pubKey);
     if (!u) continue;
-    const myOutputs = res.outputs.filter((o) => !o.trader || o.trader === inp.trader);
-    await u.send(Buffer.from(JSON.stringify({
-      ok: true,
-      lclSeqNo: Number(ctx.lclSeqNo),
-      outputs: myOutputs,
-    }), 'utf8'));
+    const traderIds = new Set(inps.map((i) => i.trader));
+    const hasEverlinkWire = inps.some((i) => i._everlinkWire);
+    const hasStandardAction = inps.some((i) => !i._everlinkWire);
+    const myOutputs = res.outputs.filter((o) => !o.trader || traderIds.has(o.trader));
+
+    if (hasEverlinkWire) {
+      const claimInputs = inps.filter((i) => i._everlinkWire && i.action === 'everlink_claim');
+      let claimRejIdx = 0;
+      for (const o of myOutputs) {
+        if (o.everlinkReply) {
+          await u.send(Buffer.from(JSON.stringify(o.everlinkReply), 'utf8'));
+        } else if (o.type === 'action_rejected' && o.action === 'everlink_claim') {
+          const ci = claimInputs[claimRejIdx++] || {};
+          await u.send(Buffer.from(JSON.stringify({
+            t: 'claim_ack',
+            ch: ci._everlinkClaimCh ? String(ci._everlinkClaimCh).toUpperCase() : null,
+            amt: ci._everlinkClaimAmt ? String(ci._everlinkClaimAmt) : null,
+            ok: false,
+            error: o.error,
+          }), 'utf8'));
+        }
+      }
+    }
+
+    if (hasStandardAction) {
+      await u.send(Buffer.from(JSON.stringify({
+        ok: true,
+        lclSeqNo: Number(ctx.lclSeqNo),
+        outputs: myOutputs,
+      }), 'utf8'));
+    }
   }
 
   logger(`round lcl=${ctx.lclSeqNo} outputs=${res.outputs.length} intents=${res.intents.length}`);

@@ -634,14 +634,67 @@ function signPayChannelClaim(channelIdHex32, amountDrops, ed25519PrivKey32) {
   return Buffer.from(ed25519.sign(msg, ed25519PrivKey32)).toString('hex').toUpperCase();
 }
 
+function signPayChannelClaimAny(channelIdHex32, amountDrops, secretOrHex) {
+  const kp = deriveXrplKeypairFromSecret(secretOrHex);
+  const msg = computePayChannelClaimMessage(channelIdHex32, amountDrops);
+  const sig = kp.keyType === 'secp256k1'
+    ? Buffer.from(secp256k1.sign(sha512Half(msg), kp.privKey32, { prehash: false, lowS: true, format: 'der' }))
+    : Buffer.from(ed25519.sign(msg, kp.privKey32));
+  return sig.toString('hex').toUpperCase();
+}
+
 function verifyPayChannelClaim({ channelIdHex, amountDrops, signatureHex, publicKeyHex }) {
   try {
     const pubRaw = Buffer.from(publicKeyHex, 'hex');
-    const pub32 = pubRaw.length === 33 && pubRaw[0] === 0xed ? pubRaw.subarray(1) : pubRaw;
-    if (pub32.length !== 32) return false;
     const sig = Buffer.from(signatureHex, 'hex');
-    if (sig.length !== 64) return false;
     const msg = computePayChannelClaimMessage(channelIdHex, amountDrops);
+    if (pubRaw.length === 33 && (pubRaw[0] === 0x02 || pubRaw[0] === 0x03)) {
+      return secp256k1.verify(sig, sha512Half(msg), pubRaw, { prehash: false, format: 'der' });
+    }
+    const pub32 = pubRaw.length === 33 && pubRaw[0] === 0xed ? pubRaw.subarray(1) : pubRaw;
+    if (pub32.length !== 32 || sig.length !== 64) return false;
+    return ed25519.verify(sig, msg, pub32);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Everlink anti-front-running channel-to-peer binding (`EVLB` protocol):
+ *   "EVLB" (4B ASCII) || channelId (32B) || peerHotPocketPubKey (32B)
+ * Proves the presenter owns the PayChannel signing key on first claim so no rogue
+ * host operator can hijack an in-flight claim under their own HotPocket peer key.
+ */
+function computeEverlinkChannelBindMessage(channelIdHex32, peerHotPocketPubKey) {
+  const ch = Buffer.from(String(channelIdHex32 || '').trim(), 'hex');
+  if (ch.length !== 32) throw new Error('PayChannel ID must be 32 bytes hex');
+  let pkHex = String(peerHotPocketPubKey || '').trim().toLowerCase();
+  if (pkHex.length === 66 && pkHex.startsWith('ed')) pkHex = pkHex.slice(2);
+  if (!/^[0-9a-f]{64}$/.test(pkHex)) {
+    throw new Error('peerHotPocketPubKey must be 32 bytes hex (with or without "ed" prefix)');
+  }
+  return Buffer.concat([Buffer.from('EVLB', 'ascii'), ch, Buffer.from(pkHex, 'hex')]);
+}
+
+function signEverlinkChannelBind(channelIdHex32, peerHotPocketPubKey, secretOrHex) {
+  const kp = deriveXrplKeypairFromSecret(secretOrHex);
+  const msg = computeEverlinkChannelBindMessage(channelIdHex32, peerHotPocketPubKey);
+  const sig = kp.keyType === 'secp256k1'
+    ? Buffer.from(secp256k1.sign(sha512Half(msg), kp.privKey32, { prehash: false, lowS: true, format: 'der' }))
+    : Buffer.from(ed25519.sign(msg, kp.privKey32));
+  return sig.toString('hex').toUpperCase();
+}
+
+function verifyEverlinkChannelBind({ channelIdHex, peerHotPocketPubKey, signatureHex, publicKeyHex }) {
+  try {
+    const pubRaw = Buffer.from(publicKeyHex, 'hex');
+    const sig = Buffer.from(signatureHex, 'hex');
+    const msg = computeEverlinkChannelBindMessage(channelIdHex, peerHotPocketPubKey);
+    if (pubRaw.length === 33 && (pubRaw[0] === 0x02 || pubRaw[0] === 0x03)) {
+      return secp256k1.verify(sig, sha512Half(msg), pubRaw, { prehash: false, format: 'der' });
+    }
+    const pub32 = pubRaw.length === 33 && pubRaw[0] === 0xed ? pubRaw.subarray(1) : pubRaw;
+    if (pub32.length !== 32 || sig.length !== 64) return false;
     return ed25519.verify(sig, msg, pub32);
   } catch {
     return false;
@@ -1064,7 +1117,11 @@ module.exports = {
   verifyXrplMultiSignedTx,
   computePayChannelClaimMessage,
   signPayChannelClaim,
+  signPayChannelClaimAny,
   verifyPayChannelClaim,
+  computeEverlinkChannelBindMessage,
+  signEverlinkChannelBind,
+  verifyEverlinkChannelBind,
   extractDeliveredAmount,
   encodeStellarPublicKey,
   decodeStellarPublicKey,

@@ -10,11 +10,13 @@ const frost = require('./crypto/frost');
 const enclave = require('./crypto/enclave');
 const bitcoinTaproot = require('./chains/bitcoin-taproot');
 const txCodecs = require('./chains/tx-codecs');
+const ilpStream = require('./chains/ilp-stream');
 const nplVote = require('./bridge/npl-vote');
 const nplBus = require('./bridge/npl-bus');
 const quorumGuard = require('./bridge/quorum-guard');
 const meshBridge = require('./bridge/mesh-bridge');
 const rpcAdapters = require('./bridge/rpc-adapters');
+const sovereignMeshProfile = require('./bridge/sovereign-mesh-profile');
 const round = require('./round');
 const hpRuntime = require('./hp-runtime');
 
@@ -36,11 +38,13 @@ module.exports = {
   enclave,
   bitcoinTaproot,
   txCodecs,
+  ilpStream,
   nplVote,
   nplBus,
   quorumGuard,
   meshBridge,
   rpcAdapters,
+  sovereignMeshProfile,
   round,
   hpRuntime,
 };
