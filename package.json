@@ -1,7 +1,7 @@
 {
   "name": "superdex",
   "version": "0.1.0",
-  "description": "Radical-simplicity, red-team hardened native cross-chain hybrid CLOB + slip-based AMM SuperDex on Evernode HotPocket",
+  "description": "Autonomous cross-chain native DEX on Evernode HotPocket — hybrid CLOB, slip-based AMM, and atomic multi-hop routing across Bitcoin, Cardano, XRPL, Xahau, and Stellar",
   "type": "commonjs",
   "main": "src/index.js",
   "license": "MIT",
