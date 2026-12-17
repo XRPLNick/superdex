@@ -1,7 +1,7 @@
 {
   "name": "superdex",
   "version": "0.1.0",
-  "description": "Autonomous cross-chain native DEX on Evernode HotPocket — hybrid CLOB, slip-based AMM, and atomic multi-hop routing across Bitcoin, Cardano, XRPL, Xahau, and Stellar",
+  "description": "Autonomous 9-chain native BFT DEX on Evernode — hybrid CLOB, slip-based AMM, atomic multi-hop routing & serverless terminal across BTC, LTC, SOL, ALGO, NEAR, ADA, XRP/RLUSD, XAH/EVR & XLM/USDC",
   "type": "commonjs",
   "main": "src/index.js",
   "license": "MIT",
@@ -9,6 +9,7 @@
     "test": "node --test --test-timeout=60000 test/*.test.js",
     "demo": "node sim/demo.js",
     "build": "node scripts/build-contract.js",
+    "build:web": "node scripts/build-web.js",
     "build:sashimono": "node deploy/testnet/sashimono-bundle.js --verify-unzip",
     "evernode:hosts": "node deploy/testnet/discover-hosts.js",
     "deploy:local": "node deploy/local/run-cluster.js",

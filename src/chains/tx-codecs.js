@@ -888,6 +888,26 @@ function buildStellarPaymentTx({
   return buildStellarTransactionXdr({ source, feeStroops, sequence, memoText, operations: [op] });
 }
 
+function buildStellarChangeTrustTx({
+  source,
+  asset,
+  limitStroops = 0x7fffffffffffffffn,
+  feeStroops = 100,
+  sequence,
+  memoText = '',
+}) {
+  if (!asset || !asset.code || !asset.issuer) {
+    throw new Error('buildStellarChangeTrustTx requires asset { code, issuer }');
+  }
+  const op = Buffer.concat([
+    xdrU32(0), // no op source override
+    xdrU32(6), // OPERATION_TYPE_CHANGE_TRUST = 6
+    xdrAsset(asset),
+    xdrI64(limitStroops),
+  ]);
+  return buildStellarTransactionXdr({ source, feeStroops, sequence, memoText, operations: [op] });
+}
+
 function buildStellarSetOptionsOp({
   masterWeight = null,
   lowThreshold = null,
@@ -1050,6 +1070,7 @@ module.exports = {
   decodeStellarPublicKey,
   buildStellarCreateAccountTx,
   buildStellarPaymentTx,
+  buildStellarChangeTrustTx,
   buildStellarSetOptionsTx,
   buildStellarLockVaultTx,
   computeStellarTxHash,

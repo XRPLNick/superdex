@@ -63,6 +63,7 @@ function handleReadRequest(state, config, req, codeHash = null, extra = {}) {
       lastTimestampMs: state.lastTimestampMs,
       vaultAddresses: state.vaultAddresses,
       vaultScriptPubKeyHex: state.vaultScriptPubKeyHex,
+      vaultLtcScriptPubKeyHex: state.vaultLtcScriptPubKeyHex || null,
       vaultAdaAddressHex: state.vaultAdaAddressHex || null,
       signerList: state.signerList || null,
       vaultTotals: state.vaultTotals,
@@ -103,6 +104,7 @@ function handleReadRequest(state, config, req, codeHash = null, extra = {}) {
   }
   if (type === 'vaults') {
     const availUtxos = Object.values(state.btcUtxos || {}).filter((u) => u.status === 'available');
+    const availLtcUtxos = Object.values(state.ltcUtxos || {}).filter((u) => u.status === 'available');
     const availAdaUtxos = Object.values(state.adaUtxos || {}).filter((u) => u.status === 'available');
     return {
       ok: true,
@@ -111,7 +113,9 @@ function handleReadRequest(state, config, req, codeHash = null, extra = {}) {
       signerList: state.signerList || null,
       vaultTotals: state.vaultTotals,
       availableBtcUtxoShards: availUtxos.length,
+      availableLtcUtxoShards: availLtcUtxos.length,
       availableAdaUtxoShards: availAdaUtxos.length,
+      activeDepositIntentsCount: Object.keys(state.depositIntents || {}).length,
       delayedWithdrawalsCount: (state.delayedWithdrawals || []).length,
     };
   }
@@ -452,6 +456,7 @@ async function runHotPocketRound(ctx, {
       if (fs.existsSync(stateFile)) {
         preState.vaultAddresses = { ...preState.vaultAddresses, ...prep.vaultInit.vaultAddresses };
         preState.vaultScriptPubKeyHex = prep.vaultInit.vaultScriptPubKeyHex;
+        if (prep.vaultInit.vaultLtcScriptPubKeyHex) preState.vaultLtcScriptPubKeyHex = prep.vaultInit.vaultLtcScriptPubKeyHex;
         if (prep.vaultInit.vaultAdaAddressHex) preState.vaultAdaAddressHex = prep.vaultInit.vaultAdaAddressHex;
         if (prep.vaultInit.signerList) preState.signerList = prep.vaultInit.signerList;
         writeJsonAtomic(stateFile, preState);

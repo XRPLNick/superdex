@@ -11,7 +11,7 @@
 <br />
 <br />
 
-**Autonomous cross-chain liquidity on Evernode — native L1 settlement, zero smart contracts.**
+**Autonomous 9-chain liquidity on Evernode — 15 compliant native assets, serverless terminal, zero smart contracts.**
 
 <p>
   <a href="#quickstart">Quickstart</a> &nbsp;·&nbsp;
@@ -27,7 +27,7 @@
 
 ---
 
-**SuperDex** is a native cross-chain decentralized exchange running as a deterministic [HotPocket](https://docs.evernode.org/) BFT cluster on [Evernode](https://evernode.org/). Built directly on the lineage of [Everlink](https://github.com/XRPLNick/everlink) and [Sovereign Mesh](https://github.com/XRPLNick/evernode-sovereign-mesh), independent validator hosts unite an interleaved `CLOB`, a slip-based `AMM`, streaming sub-swaps, and atomic multi-hop routing across **Bitcoin**, **Cardano**, **XRPL**, **Xahau**, and **Stellar** — settling directly from threshold `FROST` and `MultiSig` L1 vaults with zero L1 smart contracts, zero price oracles, and two runtime dependencies.
+**SuperDex** is a native cross-chain decentralized exchange running as a deterministic [HotPocket](https://docs.evernode.org/) BFT cluster on [Evernode](https://evernode.org/). Built directly on the lineage of [Everlink](https://github.com/XRPLNick/everlink) and [Sovereign Mesh](https://github.com/XRPLNick/evernode-sovereign-mesh), independent validator hosts unite an interleaved `CLOB`, a slip-based `AMM`, streaming sub-swaps, atomic multi-hop routing, a zero-backend Ed25519 Client SDK, and a static serverless web trading terminal across **9 native L1 blockchains** and **15 compliant & regulated assets** (`BTC`, `LTC`, `SOL`, `ALGO`, `NEAR`, `ADA`, `XRP`, `XAH`, `XLM`, `RLUSD`, `EVR`, `USDC_SOL`, `EURC_SOL`, `USDC_XLM`, `USDC_ALGO`) — settling directly from threshold `FROST` and `MultiSig` L1 vaults with zero L1 smart contracts, zero price oracles, and two runtime dependencies.
 
 > [!NOTE]
 > **Verified Across 4 Public Mainnets** — Deployed across **5 BGP-ASN-diverse Evernode Mainnet hosts** (`AS11878`, `AS8560`, `AS12322`, `AS12876`, `AS33915` across `US`, `FR`, `NL` — `5/5 synced`) with permanently retired vault master keys (`lsfDisableMaster = true`), SuperDex settled live atomic multi-hop swaps (`EVR → BTC → RLUSD`, `ADA → XRP → RLUSD`), a `4-of-5` Cardano Conway `ed25519_FROST` payout (`XRP → ADA`), a `4-of-5` Bitcoin BIP-341 Taproot `schnorr_FROST` key-path spend, and `EVR/XAH` hybrid CLOB+AMM fills. Inspect every transaction hash, host roster, and cryptographic receipt in [docs/proof.md](docs/proof.md).
@@ -37,35 +37,42 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/brand/architecture-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="docs/brand/architecture-light.svg" />
-  <img src="docs/brand/architecture-light.svg" width="100%" alt="SuperDex atomic cross-chain hybrid CLOB and slip-based AMM architecture across 5 native L1 blockchains on Evernode HotPocket BFT" />
+  <img src="docs/brand/architecture-light.svg" width="100%" alt="SuperDex atomic cross-chain hybrid CLOB and slip-based AMM architecture across 9 native L1 blockchains on Evernode HotPocket BFT" />
 </picture>
 
 <br />
 
-The entire exchange executes inside a single deterministic HotPocket round loop (`observe → processRound → save → submit → applyIntentResults`) with pure `BigInt` accounting, zero auxiliary HTTP signing servers, and only two runtime dependencies (`@noble/curves` and `hotpocket-nodejs-contract`). External L1 deposits enter consensus only after confirmation and NPL BFT voting, while outbound payouts are co-signed natively via threshold `FROST` or L1 `MultiSig`.
+The entire exchange executes inside a single deterministic HotPocket round loop (`observe → processRound → save → submit → applyIntentResults`) with pure `BigInt` accounting, local-first Sovereign Mesh L1 verification, zero auxiliary HTTP signing servers, and only two runtime dependencies (`@noble/curves` and `hotpocket-nodejs-contract`). External L1 deposits enter consensus only after confirmation and NPL BFT voting, while outbound payouts are co-signed natively via threshold `FROST` or L1 `MultiSig`.
 
 ## Capabilities
 
 | Capability | Design |
 |---|---|
 | **Hybrid CLOB + Slip AMM** | Interleaves a zero-gas price-time limit order book (`hpws`) with a THORChain-style slip-based constant-product AMM ($\text{fee}_{\text{slip}} = \lfloor \frac{\Delta x \cdot y_{\text{raw}}}{X + \Delta x} \rfloor$) so every swap automatically takes the superior marginal venue. |
-| **Atomic Multi-Hop Router** | Routes memo-triggered L1 deposits and WebSocket swaps across up to `maxHops` pools (`EVR → BTC → RLUSD`, `ADA → XRP → RLUSD`, `XRP → ADA → XLM`) against cloned state — all hops satisfy `minAmountOut` or revert cleanly. |
+| **Atomic Multi-Hop Router** | Routes memo-triggered L1 deposits and WebSocket swaps across up to `maxHops` pools (`EVR → BTC → USDC_SOL`, `EVR → BTC → RLUSD`, `XRP → ADA → XLM`, `NEAR → USDC_SOL → RLUSD`) against cloned state — all hops satisfy `minAmountOut` or revert cleanly. |
 | **Streaming Sub-Swaps** | Splits large trades across consecutive deterministic HotPocket rounds to cut slip fees and let arbitrageurs rebalance pools between sub-swaps. |
-| **Threshold FROST & MultiSig** | RFC 9591 `schnorr_FROST` (Taproot `P2TR`) and `ed25519_FROST` (Cardano Conway) with per-share `FROST.verifyShare` blame, automatic quarantine, and deterministic `(lclSeqNo + attempt)` signer rotation. |
+| **Zero-Backend SDK & Web Terminal** | Browser + Node ES2020 SDK ([`sdk/superdex-client.js`](sdk/superdex-client.js)) and static Swiss-Modernist terminal ([`web/index.html`](web/index.html)) with direct multi-validator `wss://` BFT quorum reads, client-side Ed25519 signing, and native wallet deep-link URIs for all 9 L1 chains. |
+| **Threshold FROST & MultiSig** | RFC 9591 `schnorr_FROST` (`BTC`/`LTC` Taproot `P2TR`) and `ed25519_FROST` (`SOL`, `ALGO`, `NEAR`, `ADA`) with per-share `FROST.verifyShare` blame, automatic quarantine, and deterministic `(lclSeqNo + attempt)` signer rotation. |
+| **Local-First Multi-Provider Quorum** | Prioritizes `127.0.0.1` / `localhost` Sovereign Mesh daemons ahead of public RPC failovers and supports multi-endpoint cross-verification (`crossVerifyEndpoints`) so no single public RPC provider can forge L1 state. |
+| **Deposit Intents & Token Guards** | Signed `register_deposit_intent` one-time fallback supports memo-less `BTC`/`LTC`/`NEAR` wallets cleanly; strict `mint`, `asaId`, `tokenContract`, and `issuer` verification defeats spoofed stablecoin deposits and XRPL `tfPartialPayment` attacks. |
 | **Zero Oracles, Zero HTTP** | Prices strictly from capital-committed CLOB orders and AMM reserves after L1 confirmation; zero `http.createServer` or `net.createServer` listeners anywhere in `src/`. |
-| **UTXO & Partial-Pay Guards** | Rejects XRPL/Xahau `tfPartialPayment` (`0x00020000`) transactions lacking explicit `DeliveredAmount`, and marks `BTC`/`ADA` `isChange` outputs in `processedTxs` to block UTXO self-change re-observation. |
-| **TVL & Velocity Breakers** | Enforces hard `maxVaultTvl` auto-refunds, a sliding `20%/hr` (`maxHourlyOutflowBps`) outbound circuit breaker, hardened `hp.cfg.override` P2P limits, and IPv4 `/16`, IPv6 `/48`, BGP ASN, and domain quorum guards. |
-| **Zero-Admin 7-Day Succession** | Immutable sealed contract bundle; upgrades occur strictly via quorum-voted **7-day opt-out `Heir` succession** or active **`Last Will`** wind-down. |
+| **TVL, Velocity & 7-Day Succession** | Enforces hard `maxVaultTvl` auto-refunds, a sliding `20%/hr` (`maxHourlyOutflowBps`) outbound circuit breaker, UTXO self-change replay defense (`BTC`/`LTC`/`ADA`), and immutable quorum-voted **7-day opt-out `Heir` succession**. |
 
 ## Supported Chains
 
+9 native L1 blockchains and 15 compliant, institutional & regulated assets — all derived from a single dual-curve `FROST` DKG (`secp256k1` + `ed25519`) and native L1 `MultiSign` with zero extra DKG rounds:
+
 | Chain | Assets | Custody & Settlement |
 |---|---|---|
-| **Bitcoin** | `BTC` | `t-of-n` RFC 9591 `schnorr_FROST` BIP-341 Taproot (`bc1p…` `P2TR`, `64 B` BIP-340 witness) with `2016`-block `OP_CHECKSEQUENCEVERIFY` MAST recovery and multi-shard anti-CPFP UTXO management |
-| **Cardano** | `ADA` | Native Conway-era CBOR (`#6.258` set tagging), CIP-19 Bech32 enterprise vaults, Blake2b-224/256, CIP-20 metadata chunking, and `t-of-n` RFC 9591 `ed25519_FROST` signing |
-| **XRPL** | `XRP` · `RLUSD` | Zero-dependency canonical binary serializer, 40-char hex IOU decoding (`524C555344…`), `SMT\0` `SignerListSet` + irreversible `asfDisableMaster`, and `CLM\0` PayChannel claim verification |
-| **Xahau** | `XAH` · `EVR` | Native `SMT\0` `SignerListSet` + irreversible `asfDisableMaster`, `EVR` trust-line settlement, and self-funding Evernode lease management |
-| **Stellar** | `XLM` | Zero-dependency StrKey & XDR `TransactionEnvelope` MultiSign codec (`SetOptions` `masterWeight=0`) |
+| **Bitcoin** | `BTC` | `t-of-n` RFC 9591 `schnorr_FROST` BIP-341 Taproot (`bc1p…` `P2TR`, `64 B` BIP-340 witness) with `2016`-block `OP_CSV` MAST recovery & multi-shard anti-CPFP UTXOs |
+| **Litecoin** | `LTC` | `t-of-n` RFC 9591 `schnorr_FROST` Bech32m Taproot (`ltc1p…` / `tltc1p…` `P2TR`) with multi-shard UTXO management & self-change replay protection |
+| **Solana** | `SOL` · `USDC_SOL` · `EURC_SOL` | Zero-dep Legacy binary wire codec, off-curve ATA PDA derivation, `CreateIdempotent` + `TransferChecked` + `SPL Memo`, BFT-voted finalized blockhash, and `t-of-n` `ed25519_FROST` (live Devnet `sigVerify: true` verified) |
+| **Algorand** | `ALGO` · `USDC_ALGO` | Zero-dep canonical key-sorted MsgPack codec, 58-char SHA-512/256 checksum addresses, `pay` + `axfer` (`ASA #31566704` + 0-amount ASA opt-in), and `t-of-n` `ed25519_FROST` |
+| **NEAR Protocol** | `NEAR` (+ NEP-141) | Zero-dep 64-hex implicit Ed25519 account & Borsh wire codec (`Action::Transfer` with exact yoctoNEAR scaling & NEP-141 `ft_transfer`), BFT-voted nonce/blockhash, and `t-of-n` `ed25519_FROST` |
+| **Cardano** | `ADA` | Native Conway-era CBOR (`#6.258` set tagging), CIP-19 Bech32 enterprise vaults, Blake2b-224/256, CIP-20 metadata chunking, and `t-of-n` `ed25519_FROST` signing |
+| **XRPL** | `XRP` · `RLUSD` | Zero-dep canonical binary serializer, 40-char hex IOU decoding (`524C555344…` NYDFS-regulated RLUSD), `SMT\0` `SignerListSet` + irreversible `asfDisableMaster`, and `CLM\0` PayChannel claims |
+| **Xahau** | `XAH` · `EVR` | Native `SMT\0` `SignerListSet` + irreversible `asfDisableMaster`, `EVR` trust-line settlement, and self-funding Evernode compute lease management |
+| **Stellar** | `XLM` · `USDC_XLM` | Zero-dep StrKey & XDR `TransactionEnvelope` MultiSign codec (`ChangeTrust` op `6`, `Payment` for Circle `USDC`, and `SetOptions` `masterWeight=0`) |
 
 ## Live Mainnet Proofs
 
@@ -82,13 +89,24 @@ Full verification walkthrough and secret-free JSON receipts: [docs/proof.md](doc
 
 ## Quickstart
 
-### Install & Test
+### Install, Test & Build
 
 ```bash
 npm install
-npm test                  # 30/30 unit, crypto, multi-hop, red-team & HotPocket runtime tests
+npm test                  # 37/37 unit, 9-chain crypto, multi-hop, SDK, red-team & HotPocket runtime tests
 npm run demo              # End-to-end 5-of-7 deterministic simulation
 npm run build:sashimono   # Sealed Node-20 bundle + deterministic Sashimono bundle.zip
+npm run build:web         # Zero-Node-polyfill browser bundle -> web/superdex-browser.js
+```
+
+### Launch the Serverless Web Trading Terminal
+
+Host [`web/`](web/) on IPFS, GitHub Pages, or locally — zero API server required:
+
+```bash
+python3 -m http.server 8420 --directory web
+# Open http://127.0.0.1:8420 (runs the authentic pure-BigInt 9-chain engine in-browser
+# or connects directly to Evernode HotPocket validator wss:// endpoints via BFT quorum)
 ```
 
 ### Local & Testnet Cluster
@@ -113,12 +131,13 @@ npm run mainnet:teardown   # Cleanly terminate Evernode Mainnet leases & reclaim
 
 | Directory | Contents |
 |---|---|
-| [`src/core/`](src/core/) | Pure `BigInt` math (`amounts.js`), slip-based `AMM`, price-time `CLOB`, atomic multi-hop `matcher.js`, `vaults.js` breakers, and deterministic `superdex.js` state machine |
-| [`src/chains/`](src/chains/) · [`src/crypto/`](src/crypto/) | BIP-341 Taproot (`bitcoin-taproot.js`), Conway `#6.258` CBOR (`cardano.js`), zero-dep XRPL/Xahau/Stellar binary codecs (`tx-codecs.js`), and RFC 9591 `schnorr_FROST` + `ed25519_FROST` (`frost.js`) |
-| [`src/bridge/`](src/bridge/) | Quorum FROST/MultiSign orchestration (`mesh-bridge.js`), HotPocket NPL transport & voting, IPv4 `/16` / IPv6 `/48` / ASN quorum guard, and L1 RPC adapters |
-| [`config/`](config/) · [`scripts/`](scripts/) | Hardened `hp.cfg.override`, network config templates, and deterministic single-file contract bundler |
+| [`src/core/`](src/core/) | Pure `BigInt` math (`amounts.js`), slip-based `AMM`, price-time `CLOB`, atomic multi-hop `matcher.js`, `vaults.js` (`BTC`/`LTC`/`ADA` UTXO shards, asset resolution, breakers), and deterministic `superdex.js` state machine |
+| [`src/chains/`](src/chains/) · [`src/crypto/`](src/crypto/) | BIP-341 Taproot `BTC`/`LTC` (`bitcoin-taproot.js`), Solana Legacy/SPL/ATA (`solana.js`), Algorand MsgPack/ASA (`algorand.js`), NEAR Borsh/NEP-141 (`near.js`), Conway `#6.258` CBOR (`cardano.js`), XRPL/Xahau/Stellar codecs (`tx-codecs.js`), and RFC 9591 `schnorr_FROST` + `ed25519_FROST` (`frost.js`) |
+| [`src/bridge/`](src/bridge/) | 9-chain NPL DKG & FROST orchestration (`npl-bus.js`, `mesh-bridge.js`), IPv4 `/16` / IPv6 `/48` / ASN quorum guard, and local-first multi-provider L1 RPC adapters (`rpc-adapters.js`) |
+| [`sdk/`](sdk/) · [`web/`](web/) | Universal browser + Node Ed25519 Client SDK & BFT quorum reader (`sdk/superdex-client.js`) and static Swiss-Modernist serverless trading terminal (`web/index.html`, `web/superdex-browser.js`) |
+| [`config/`](config/) · [`scripts/`](scripts/) | Hardened `hp.cfg.override`, 9-chain / 15-asset config templates, deterministic contract bundler (`build-contract.js`), and browser bundler (`build-web.js`) |
 | [`deploy/`](deploy/) | Local Podman `hpcore`, Testnet compose stack, Sashimono bundler, master-key retirement, and Mainnet lifecycle runners |
-| [`sim/`](sim/) · [`test/`](test/) | 5-of-7 in-process cluster simulator (`npm run demo`) and 30-test unit, crypto, multi-hop, and regression suite (`npm test`) |
+| [`sim/`](sim/) · [`test/`](test/) | 5-of-7 in-process cluster simulator (`npm run demo`) and 37-test unit, 9-chain crypto, multi-hop, SDK, and red-team regression suite (`npm test`) |
 | [`proofs/`](proofs/) · [`docs/`](docs/) | Machine-readable Mainnet receipts, verification guide ([docs/proof.md](docs/proof.md)), and Swiss-Modernist brand assets ([docs/brand/](docs/brand/)) |
 
 ## Documentation

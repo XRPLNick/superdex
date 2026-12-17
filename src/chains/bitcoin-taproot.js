@@ -166,11 +166,23 @@ function hrpForNetwork(network = 'mainnet') {
   if (network === 'mainnet' || network === 'bc') return 'bc';
   if (network === 'testnet' || network === 'signet' || network === 'tb') return 'tb';
   if (network === 'regtest' || network === 'bcrt') return 'bcrt';
-  throw new Error(`Unsupported Bitcoin network: ${network}`);
+  if (network === 'ltc' || network === 'ltc-mainnet') return 'ltc';
+  if (network === 'tltc' || network === 'ltc-testnet') return 'tltc';
+  if (network === 'rltc' || network === 'ltc-regtest') return 'rltc';
+  throw new Error(`Unsupported Taproot network: ${network}`);
 }
 
 function taprootAddressFromOutputPubX(outputPubX, network = 'mainnet') {
   return encodeBech32m(hrpForNetwork(network), 1, outputPubX);
+}
+
+function litecoinTaprootAddressFromOutputPubX(outputPubX, network = 'ltc') {
+  const norm =
+    network === 'mainnet' ? 'ltc' :
+    network === 'testnet' || network === 'signet' ? 'tltc' :
+    network === 'regtest' ? 'rltc' :
+    network;
+  return encodeBech32m(hrpForNetwork(norm), 1, outputPubX);
 }
 
 function buildTaprootVaultScriptPubKey(outputPubX) {
@@ -701,6 +713,7 @@ module.exports = {
   encodeBech32m,
   decodeBech32m,
   taprootAddressFromOutputPubX,
+  litecoinTaprootAddressFromOutputPubX,
   buildTaprootVaultScriptPubKey,
   scriptPubKeyFromTaprootAddress,
   buildCsvRecoveryScript,

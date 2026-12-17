@@ -20,7 +20,7 @@
 |---|---|---|---|
 | **Everlink** | Autonomous ILP/STREAM payment routing | Horizontal interlocking `45°` stadium chain-links (`C2`) | Signal Crimson (`#E11D48` / `#F43F5E`) |
 | **Sovereign Mesh** | Programmable 12-chain BFT validator runtime | Five interlocking pentagonal vault blades (`C5`) | Ice Cobalt (`#0284C7` / `#38BDF8`) |
-| **SuperDex** | Autonomous 5-chain native BFT DEX | Vertical interlocking `45°` **Atomic `S`-Nexus** (`C2`) | **Sovereign Emerald** (`#059669` / `#10B981`) |
+| **SuperDex** | Autonomous 9-chain native BFT DEX | Vertical interlocking `45°` **Atomic `S`-Nexus** (`C2`) | **Sovereign Emerald** (`#059669` / `#10B981`) |
 
 Together, the three identities form an intentional **Crimson · Cobalt · Emerald** Swiss primary triad anchored on shared Obsidian (`#0B0F19`) and Porcelain (`#F8FAFC`) neutrals and a `112px` lockup grid.
 

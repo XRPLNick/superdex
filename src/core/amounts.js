@@ -4,12 +4,20 @@ const PRICE_SCALE = 10n ** 12n;
 
 const DEFAULT_ASSETS = {
   BTC: { chain: 'BTC', decimals: 8 },
-  XAH: { chain: 'XAH', decimals: 6 },
-  XRP: { chain: 'XRP', decimals: 6 },
-  XLM: { chain: 'XLM', decimals: 7 },
+  LTC: { chain: 'LTC', decimals: 8 },
+  SOL: { chain: 'SOL', decimals: 9 },
+  ALGO: { chain: 'ALGO', decimals: 6 },
+  NEAR: { chain: 'NEAR', decimals: 8 },
   ADA: { chain: 'ADA', decimals: 6 },
+  XRP: { chain: 'XRP', decimals: 6 },
+  XAH: { chain: 'XAH', decimals: 6 },
+  XLM: { chain: 'XLM', decimals: 7 },
   RLUSD: { chain: 'XRP', decimals: 6 },
   EVR: { chain: 'XAH', decimals: 6 },
+  USDC_SOL: { chain: 'SOL', decimals: 6 },
+  EURC_SOL: { chain: 'SOL', decimals: 6 },
+  USDC_XLM: { chain: 'XLM', decimals: 7 },
+  USDC_ALGO: { chain: 'ALGO', decimals: 6 },
 };
 
 function toBigInt(val, label = 'amount') {

@@ -23,6 +23,7 @@ const {
   tickStreamingSwaps,
 } = require('./matcher');
 const {
+  SUPPORTED_CHAINS,
   parseSuperDexMemo,
   getRequiredConfirmations,
   getVaultTotal,
@@ -32,6 +33,9 @@ const {
   recordConfirmedBtcUtxo,
   selectBtcUtxosForPayout,
   buildBtcSweepSelection,
+  recordConfirmedLtcUtxo,
+  selectLtcUtxosForPayout,
+  buildLtcSweepSelection,
   recordConfirmedAdaUtxo,
   selectAdaUtxosForPayout,
   buildAdaSweepSelection,
@@ -59,6 +63,7 @@ function recordBoundedReplay(list, key, maxEntries) {
 function createInitialState(config = {}, {
   vaultAddresses = {},
   vaultScriptPubKeyHex = null,
+  vaultLtcScriptPubKeyHex = null,
   vaultAdaAddressHex = null,
   signerList = null,
 } = {}) {
@@ -72,6 +77,7 @@ function createInitialState(config = {}, {
     nextStreamSeq: 0,
     vaultAddresses: { ...vaultAddresses },
     vaultScriptPubKeyHex: vaultScriptPubKeyHex ? vaultScriptPubKeyHex.toLowerCase() : null,
+    vaultLtcScriptPubKeyHex: vaultLtcScriptPubKeyHex ? vaultLtcScriptPubKeyHex.toLowerCase() : null,
     vaultAdaAddressHex: vaultAdaAddressHex ? vaultAdaAddressHex.toLowerCase() : null,
     signerList: signerList ? { ...signerList } : null,
     vaultTotals: {},
@@ -82,7 +88,9 @@ function createInitialState(config = {}, {
     pools: {},
     streamingSwaps: [],
     pendingDeposits: {},
+    depositIntents: {},
     btcUtxos: {},
+    ltcUtxos: {},
     adaUtxos: {},
     payChannels: {},
     outflowHistory: {},
@@ -279,20 +287,72 @@ function emitOutboundPayoutOrDelay(state, config, intents, outputs, {
     return { emitted: true, intent };
   }
 
+  if (chain === 'LTC') {
+    const sel = selectLtcUtxosForPayout(state, config, {
+      recipientAddress: destAddr,
+      amountSats: amt,
+    });
+    if (!sel.ok) {
+      const queued = {
+        id: makeIntentId(state, 'delay-ltc'),
+        asset: 'LTC',
+        destChain: 'LTC',
+        destAddr,
+        amount: amt.toString(),
+        reason: `${reason}:${sel.error}`,
+        trader,
+        queuedAtMs: timestampMs,
+      };
+      state.delayedWithdrawals.push(queued);
+      outputs.push({ type: 'ltc_payout_deferred', id: queued.id, error: sel.error });
+      return { emitted: false, queued: true, id: queued.id };
+    }
+    if (alreadyAccountedInVault) {
+      const totalSpend = amt + BigInt(sel.feeSats);
+      const curVault = getVaultTotal(state, 'LTC');
+      adjustVaultTotal(state, 'LTC', -(totalSpend > curVault ? curVault : totalSpend));
+    }
+    const intent = {
+      id: makeIntentId(state, 'ltc-pay'),
+      type: 'ltc_taproot_payout',
+      chain: 'LTC',
+      asset: 'LTC',
+      destAddr,
+      amount: amt.toString(),
+      reason,
+      trader,
+      inputs: sel.inputs,
+      outputs: sel.outputs,
+      feeSats: sel.feeSats,
+    };
+    intents.push(intent);
+    return { emitted: true, intent };
+  }
+
   if (alreadyAccountedInVault) {
     adjustVaultTotal(state, asset, -amt);
   }
+  const assetCfg = config?.assets?.[asset] || {};
   const typeByChain = {
     XAH: 'xahau_payment',
     XRP: 'xrpl_payment',
     XLM: 'stellar_payment',
+    SOL: 'solana_payment',
+    ALGO: 'algorand_payment',
+    NEAR: 'near_payment',
   };
   const intent = {
     id: makeIntentId(state, `${chain.toLowerCase()}-pay`),
     type: typeByChain[chain] || 'l1_payment',
     chain,
     asset,
-    issuer: config?.assets?.[asset]?.issuer || null,
+    onChainCode: assetCfg.onChainCode || asset,
+    issuer: assetCfg.issuer || null,
+    mint: assetCfg.mint || null,
+    tokenProgram: assetCfg.tokenProgram || null,
+    asaId: assetCfg.asaId ?? null,
+    tokenContract: assetCfg.tokenContract || null,
+    decimals: assetCfg.decimals ?? null,
     destAddr,
     amount: amt.toString(),
     reason,
@@ -307,10 +367,22 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
   const amount = toBigInt(dep.amountAtomic, 'depositAmount');
   if (amount <= 0n) return;
 
-  // Enforce configured IOU issuer match so fake-issuer tokens (e.g. spoofed EVR) can never credit
-  const expectedIssuer = config?.assets?.[asset]?.issuer || null;
-  if (expectedIssuer && dep.issuer !== expectedIssuer) {
+  // Enforce configured issuer / mint / ASA ID / tokenContract match so spoofed tokens can never credit
+  const assetCfg = config?.assets?.[asset] || null;
+  if (assetCfg?.issuer && dep.issuer !== assetCfg.issuer) {
     outputs.push({ type: 'deposit_rejected', txid, asset, reason: 'iou_issuer_mismatch' });
+    return;
+  }
+  if (assetCfg?.mint && dep.mint && dep.mint !== assetCfg.mint) {
+    outputs.push({ type: 'deposit_rejected', txid, asset, reason: 'spl_mint_mismatch' });
+    return;
+  }
+  if (assetCfg?.asaId !== undefined && assetCfg?.asaId !== null && dep.asaId !== undefined && dep.asaId !== null && String(dep.asaId) !== String(assetCfg.asaId)) {
+    outputs.push({ type: 'deposit_rejected', txid, asset, reason: 'asa_id_mismatch' });
+    return;
+  }
+  if (assetCfg?.tokenContract && dep.tokenContract && dep.tokenContract !== assetCfg.tokenContract) {
+    outputs.push({ type: 'deposit_rejected', txid, asset, reason: 'token_contract_mismatch' });
     return;
   }
 
@@ -329,6 +401,23 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
     });
     // Ignore already-tracked UTXOs (e.g., vault self-change outputs re-observed once mined)
     if (!addedBtc) return;
+  }
+
+  // For Litecoin deposits, verify exact Taproot vault scriptPubKey match before accepting!
+  if (chain === 'LTC') {
+    const expectedLtcSpk = state.vaultLtcScriptPubKeyHex || state.vaultScriptPubKeyHex;
+    if (expectedLtcSpk && scriptPubKeyHex && scriptPubKeyHex.toLowerCase() !== expectedLtcSpk) {
+      outputs.push({ type: 'deposit_rejected', txid, reason: 'vault_ltc_scriptpubkey_mismatch' });
+      return;
+    }
+    const addedLtc = recordConfirmedLtcUtxo(state, {
+      txid,
+      vout,
+      valueSats: amount,
+      scriptPubKeyHex: scriptPubKeyHex || expectedLtcSpk || '',
+      blockHeight,
+    });
+    if (!addedLtc) return;
   }
 
   // For Cardano deposits, verify exact vault enterprise address match before accepting!
@@ -395,7 +484,27 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
   // Accept confirmed deposit into vault accounting
   adjustVaultTotal(state, asset, amount);
 
-  const parsed = parseSuperDexMemo(memo);
+  // Prune expired pre-registered deposit intents deterministically
+  if (state.depositIntents && typeof state.depositIntents === 'object') {
+    for (const [k, entry] of Object.entries(state.depositIntents)) {
+      if (Number(entry?.expiresAtRound || 0) < state.lastRound) {
+        delete state.depositIntents[k];
+      }
+    }
+  }
+
+  // Prefer inline L1 memo; fall back to one-time pre-registered hpws deposit intent for memo-less wallets (BTC/LTC/NEAR)
+  let parsed = parseSuperDexMemo(memo);
+  if (!parsed && senderAddr && state.depositIntents) {
+    const intentKey = `${chain}:${senderAddr}`;
+    const reg = state.depositIntents[intentKey];
+    if (reg && Number(reg.expiresAtRound) >= state.lastRound) {
+      parsed = parseSuperDexMemo(reg.memo);
+      if (parsed) {
+        delete state.depositIntents[intentKey];
+      }
+    }
+  }
   if (!parsed) {
     const owner = senderAddr || `l1:${chain}:${txid}`;
     creditBalance(state, owner, asset, amount);
@@ -645,6 +754,28 @@ function finalizeHeirOrLastWill(state, config, intents, outputs, round) {
       }
     }
 
+    // Sweep Litecoin Taproot UTXOs directly to heir's P2TR vault address
+    if (state.heir.vaultAddresses?.LTC) {
+      const ltcSweep = buildLtcSweepSelection(state, config, {
+        destinationAddress: state.heir.vaultAddresses.LTC,
+      });
+      if (ltcSweep.ok) {
+        state.vaultTotals.LTC = '0';
+        intents.push({
+          id: makeIntentId(state, 'heir-ltc-sweep'),
+          type: 'ltc_taproot_sweep',
+          chain: 'LTC',
+          asset: 'LTC',
+          destAddr: state.heir.vaultAddresses.LTC,
+          amount: ltcSweep.sweepSats,
+          feeSats: ltcSweep.feeSats,
+          inputs: ltcSweep.inputs,
+          outputs: ltcSweep.outputs,
+          reason: 'heir_succession_ltc_sweep',
+        });
+      }
+    }
+
     // Sweep Cardano UTXOs directly to heir's Cardano vault address
     if (state.heir.vaultAddresses?.ADA) {
       const adaSweep = buildAdaSweepSelection(state, config, {
@@ -667,9 +798,18 @@ function finalizeHeirOrLastWill(state, config, intents, outputs, round) {
       }
     }
 
-    // Sweep account-based chain vaults (XAH, XRP, XLM, RLUSD, EVR) to heir addresses
-    for (const [asset, totalStr] of Object.entries(state.vaultTotals)) {
-      if (asset === 'BTC' || asset === 'ADA') continue;
+    // Sweep account-based chain vaults (tokens first so native gas coins pay L1 fees before sweeping)
+    const acctAssets = Object.entries(state.vaultTotals)
+      .filter(([asset]) => asset !== 'BTC' && asset !== 'LTC' && asset !== 'ADA')
+      .sort(([a], [b]) => {
+        const ca = config?.assets?.[a] || {};
+        const cb = config?.assets?.[b] || {};
+        const aIsTok = Boolean(ca.issuer || ca.mint || ca.asaId !== undefined || ca.tokenContract) ? 0 : 1;
+        const bIsTok = Boolean(cb.issuer || cb.mint || cb.asaId !== undefined || cb.tokenContract) ? 0 : 1;
+        if (aIsTok !== bIsTok) return aIsTok - bIsTok;
+        return a < b ? -1 : 1;
+      });
+    for (const [asset, totalStr] of acctAssets) {
       const total = BigInt(totalStr || '0');
       if (total <= 0n) continue;
       const chain = chainForAsset(config, asset);
@@ -731,6 +871,8 @@ function finalizeHeirOrLastWill(state, config, intents, outputs, round) {
 function processRound(prevState, config, round) {
   const state = cloneState(prevState);
   if (!state.adaUtxos) state.adaUtxos = {};
+  if (!state.ltcUtxos) state.ltcUtxos = {};
+  if (!state.depositIntents) state.depositIntents = {};
   state.lastRound = Number(round.lclSeqNo);
   state.lastTimestampMs = Number(round.timestampMs);
 
@@ -994,6 +1136,41 @@ function processRound(prevState, config, round) {
           baseOut: res.baseOut.toString(),
           quoteOut: res.quoteOut.toString(),
         });
+      } else if (input.action === 'register_deposit_intent') {
+        const chain = String(input.chain || '').toUpperCase();
+        const senderAddr = String(input.senderAddr || '').trim();
+        const memo = String(input.memo || '').trim();
+        if (!SUPPORTED_CHAINS.includes(chain)) throw new Error(`unsupported_chain:${chain}`);
+        if (!senderAddr || senderAddr.length < 2 || senderAddr.length > 130) throw new Error('invalid_sender_addr');
+        const parsedMemo = parseSuperDexMemo(memo);
+        if (!parsedMemo) throw new Error('invalid_superdex_memo');
+        const ttl = Math.min(5000, Math.max(5, Number(input.ttlRounds ?? 500)));
+        const key = `${chain}:${senderAddr}`;
+        // Prune expired and enforce bounded map size
+        for (const [k, entry] of Object.entries(state.depositIntents)) {
+          if (Number(entry?.expiresAtRound || 0) < state.lastRound) delete state.depositIntents[k];
+        }
+        const keys = Object.keys(state.depositIntents);
+        const maxIntents = Number(config.maxDepositIntents ?? 2000);
+        if (keys.length >= maxIntents && !state.depositIntents[key]) {
+          keys.sort((a, b) => Number(state.depositIntents[a].registeredRound || 0) - Number(state.depositIntents[b].registeredRound || 0));
+          delete state.depositIntents[keys[0]];
+        }
+        state.depositIntents[key] = {
+          trader: input.trader || senderAddr,
+          chain,
+          senderAddr,
+          memo,
+          registeredRound: state.lastRound,
+          expiresAtRound: state.lastRound + ttl,
+        };
+        outputs.push({
+          type: 'deposit_intent_registered',
+          trader: input.trader || senderAddr,
+          chain,
+          senderAddr,
+          expiresAtRound: state.lastRound + ttl,
+        });
       } else if (input.action === 'withdraw') {
         const amt = toBigInt(input.amount, 'withdrawAmount');
         debitBalance(state, input.trader, input.asset, amt);
@@ -1141,6 +1318,34 @@ function processRound(prevState, config, round) {
           // Only reclaim UTXOs if signing/validation failed strictly BEFORE broadcast
           for (const inp of r.inputs || []) {
             if (next.btcUtxos[inp.key]) next.btcUtxos[inp.key].status = 'available';
+          }
+        }
+      }
+
+      if (r.type === 'ltc_taproot_payout' || r.type === 'ltc_taproot_sweep') {
+        if (!next.ltcUtxos) next.ltcUtxos = {};
+        if (r.status === 'submitted' || r.status === 'confirmed') {
+          for (const inp of r.inputs || []) {
+            if (next.ltcUtxos[inp.key]) next.ltcUtxos[inp.key].status = 'spent';
+          }
+          if (r.txid && Array.isArray(r.outputs)) {
+            r.outputs.forEach((out, voutIdx) => {
+              if (out.isChange) {
+                recordConfirmedLtcUtxo(next, {
+                  txid: r.txid,
+                  vout: voutIdx,
+                  valueSats: out.valueSats,
+                  scriptPubKeyHex: out.scriptPubKeyHex,
+                  blockHeight: r.blockHeight || 0,
+                });
+                recordBoundedReplay(next.processedTxs, `LTC:${r.txid}:${voutIdx}`, maxProcessedTxs);
+                recordBoundedReplay(next.processedTxs, `LTC:${String(r.txid).toLowerCase()}:${voutIdx}`, maxProcessedTxs);
+              }
+            });
+          }
+        } else if (r.status === 'rejected_pre_broadcast') {
+          for (const inp of r.inputs || []) {
+            if (next.ltcUtxos[inp.key]) next.ltcUtxos[inp.key].status = 'available';
           }
         }
       }

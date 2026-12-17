@@ -3,6 +3,7 @@
   "quorumThreshold": 4,
   "quorumSize": 5,
   "btcNetwork": "testnet",
+  "ltcNetwork": "testnet",
   "adaNetwork": "preprod",
   "vaultAccounts": {
     "XAH": null,
@@ -11,33 +12,98 @@
   },
   "assets": {
     "BTC": { "chain": "BTC", "decimals": 8, "maxVaultTvl": "100000000", "minFreeOutflowAtomic": "500000" },
-    "XAH": { "chain": "XAH", "decimals": 6, "maxVaultTvl": "5000000000", "minFreeOutflowAtomic": "10000000" },
-    "XRP": { "chain": "XRP", "decimals": 6, "maxVaultTvl": "5000000000", "minFreeOutflowAtomic": "10000000" },
-    "XLM": { "chain": "XLM", "decimals": 7, "maxVaultTvl": "500000000000", "minFreeOutflowAtomic": "500000000" },
+    "LTC": { "chain": "LTC", "decimals": 8, "maxVaultTvl": "10000000000", "minFreeOutflowAtomic": "5000000" },
+    "SOL": { "chain": "SOL", "decimals": 9, "maxVaultTvl": "1000000000000", "minFreeOutflowAtomic": "500000000" },
+    "ALGO": { "chain": "ALGO", "decimals": 6, "maxVaultTvl": "100000000000", "minFreeOutflowAtomic": "50000000" },
+    "NEAR": { "chain": "NEAR", "decimals": 8, "maxVaultTvl": "100000000000", "minFreeOutflowAtomic": "50000000" },
     "ADA": { "chain": "ADA", "decimals": 6, "maxVaultTvl": "5000000000", "minFreeOutflowAtomic": "10000000" },
-    "RLUSD": { "chain": "XRP", "decimals": 6, "issuer": "rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De", "maxVaultTvl": "5000000000", "minFreeOutflowAtomic": "10000000" },
-    "EVR": { "chain": "XAH", "decimals": 6, "issuer": "rEvernodee8dJLaFsujS6q1EiXvZYmHXr8", "maxVaultTvl": "5000000000", "minFreeOutflowAtomic": "10000000" }
+    "XRP": { "chain": "XRP", "decimals": 6, "maxVaultTvl": "5000000000", "minFreeOutflowAtomic": "10000000" },
+    "XAH": { "chain": "XAH", "decimals": 6, "maxVaultTvl": "5000000000", "minFreeOutflowAtomic": "10000000" },
+    "XLM": { "chain": "XLM", "decimals": 7, "maxVaultTvl": "500000000000", "minFreeOutflowAtomic": "500000000" },
+    "RLUSD": {
+      "chain": "XRP",
+      "decimals": 6,
+      "onChainCode": "RLUSD",
+      "issuer": "rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De",
+      "maxVaultTvl": "5000000000",
+      "minFreeOutflowAtomic": "10000000"
+    },
+    "EVR": {
+      "chain": "XAH",
+      "decimals": 6,
+      "onChainCode": "EVR",
+      "issuer": "rEvernodee8dJLaFsujS6q1EiXvZYmHXr8",
+      "maxVaultTvl": "5000000000",
+      "minFreeOutflowAtomic": "10000000"
+    },
+    "USDC_SOL": {
+      "chain": "SOL",
+      "decimals": 6,
+      "mint": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+      "tokenProgram": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+      "maxVaultTvl": "5000000000",
+      "minFreeOutflowAtomic": "10000000"
+    },
+    "EURC_SOL": {
+      "chain": "SOL",
+      "decimals": 6,
+      "mint": "HzwqbKZw8HxMN6bF2yFZNrht3c2iXXzpKcFu7uBEDKtr",
+      "tokenProgram": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+      "maxVaultTvl": "5000000000",
+      "minFreeOutflowAtomic": "10000000"
+    },
+    "USDC_XLM": {
+      "chain": "XLM",
+      "decimals": 7,
+      "onChainCode": "USDC",
+      "issuer": "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
+      "maxVaultTvl": "500000000000",
+      "minFreeOutflowAtomic": "500000000"
+    },
+    "USDC_ALGO": {
+      "chain": "ALGO",
+      "decimals": 6,
+      "asaId": 10458941,
+      "maxVaultTvl": "5000000000",
+      "minFreeOutflowAtomic": "10000000"
+    }
   },
   "confirmations": {
     "BTC": { "standard": 3, "whale": 6, "whaleThresholdAtomic": "20000000" },
-    "XAH": { "standard": 1, "whale": 1, "whaleThresholdAtomic": "0" },
+    "LTC": { "standard": 6, "whale": 12, "whaleThresholdAtomic": "500000000" },
+    "SOL": { "standard": 1, "whale": 1, "whaleThresholdAtomic": "0" },
+    "ALGO": { "standard": 1, "whale": 1, "whaleThresholdAtomic": "0" },
+    "NEAR": { "standard": 1, "whale": 1, "whaleThresholdAtomic": "0" },
+    "ADA": { "standard": 2, "whale": 6, "whaleThresholdAtomic": "10000000000" },
     "XRP": { "standard": 1, "whale": 1, "whaleThresholdAtomic": "0" },
-    "XLM": { "standard": 1, "whale": 1, "whaleThresholdAtomic": "0" },
-    "ADA": { "standard": 2, "whale": 6, "whaleThresholdAtomic": "10000000000" }
+    "XAH": { "standard": 1, "whale": 1, "whaleThresholdAtomic": "0" },
+    "XLM": { "standard": 1, "whale": 1, "whaleThresholdAtomic": "0" }
   },
   "maxSwapHops": 4,
   "pairs": [
     "BTC/XRP",
     "BTC/XAH",
     "BTC/RLUSD",
+    "BTC/USDC_SOL",
     "EVR/BTC",
+    "EVR/XAH",
     "XAH/XRP",
     "XRP/RLUSD",
+    "XRP/USDC_SOL",
     "XLM/XRP",
     "XAH/XLM",
     "ADA/XRP",
     "ADA/XLM",
-    "EVR/XAH"
+    "SOL/USDC_SOL",
+    "SOL/XRP",
+    "RLUSD/USDC_SOL",
+    "USDC_SOL/USDC_XLM",
+    "USDC_SOL/USDC_ALGO",
+    "EURC_SOL/USDC_SOL",
+    "LTC/BTC",
+    "ALGO/USDC_ALGO",
+    "ALGO/XRP",
+    "NEAR/USDC_SOL"
   ],
   "ammBaseFeeBps": 15,
   "protocolTreasuryShareBps": 2000,
@@ -47,6 +113,10 @@
   "btcTargetUtxoShards": 4,
   "btcMinShardSats": 50000,
   "btcDustLimitSats": 546,
+  "ltcFeeRateSatPerVb": 2,
+  "ltcTargetUtxoShards": 4,
+  "ltcMinShardSats": 100000,
+  "ltcDustLimitSats": 546,
   "heirNoticeWindowMs": 604800000,
   "lastWillTriggerLedgers": 1800,
   "leaseRenewalThresholdLedgers": 7200,
@@ -55,6 +125,7 @@
   "blameQuarantineRounds": 50,
   "maxProcessedTxs": 10000,
   "maxProcessedNonces": 10000,
+  "maxDepositIntents": 2000,
   "streamMaxSlices": 100,
   "streamIntervalRounds": 1,
   "streamMaxConsecutiveSkips": 3,
@@ -67,19 +138,58 @@
       "rpcPassword": "REPLACE_WITH_LOCAL_RPC_PASSWORD",
       "startHeight": null
     },
+    "ltc": {
+      "esploraUrls": [
+        "https://litecoinspace.org/testnet/api"
+      ],
+      "startHeight": null
+    },
+    "sol": {
+      "rpcUrls": [
+        "http://127.0.0.1:8899",
+        "https://api.devnet.solana.com"
+      ],
+      "verifyQuorumSources": false
+    },
+    "algo": {
+      "algodUrls": [
+        "http://127.0.0.1:4001",
+        "https://testnet-api.algonode.cloud"
+      ],
+      "indexerUrls": [
+        "http://127.0.0.1:8980",
+        "https://testnet-idx.algonode.cloud"
+      ],
+      "startRound": null
+    },
+    "near": {
+      "rpcUrls": [
+        "http://127.0.0.1:3030",
+        "https://rpc.testnet.near.org"
+      ]
+    },
     "xah": {
-      "rpcUrl": "http://127.0.0.1:6007",
+      "rpcUrls": [
+        "http://127.0.0.1:6007",
+        "https://xahau-test.net"
+      ],
       "networkId": 21338,
       "baseFeeDrops": 50,
       "startLedger": null
     },
     "xrp": {
-      "rpcUrl": "http://127.0.0.1:5005",
+      "rpcUrls": [
+        "http://127.0.0.1:5005",
+        "https://s.altnet.rippletest.net:51234"
+      ],
       "baseFeeDrops": 50,
       "startLedger": null
     },
     "xlm": {
-      "horizonUrl": "http://127.0.0.1:8000",
+      "horizonUrls": [
+        "http://127.0.0.1:8000",
+        "https://horizon-testnet.stellar.org"
+      ],
       "networkPassphrase": "Test SDF Network ; September 2015",
       "startCursor": null
     },

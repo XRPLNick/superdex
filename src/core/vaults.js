@@ -8,11 +8,38 @@ const {
 } = require('../chains/cardano');
 
 const ONE_HOUR_MS = 3600 * 1000;
+const SUPPORTED_CHAINS = ['BTC', 'LTC', 'SOL', 'ALGO', 'NEAR', 'ADA', 'XRP', 'XAH', 'XLM'];
 
 /**
- * Compact SuperDex L1 Memo Grammar (case-preserving for Base58/StrKey addresses):
+ * Resolves an on-ledger asset code / mint / ASA ID / issuer to the canonical SuperDex
+ * asset symbol in `config.assets` (e.g., on-chain XRPL `"USDC"` -> `"USDC_XRP"`,
+ * Solana SPL mint `EPjFWdd5...` -> `"USDC_SOL"`, Algorand ASA `31566704` -> `"USDC_ALGO"`).
+ */
+function resolveConfiguredAsset(config, chain, onChainCodeOrMint, issuer = null) {
+  const assets = config?.assets || {};
+  const needle = String(onChainCodeOrMint || '');
+  const normChain = String(chain || '').toUpperCase();
+  for (const [assetKey, cfg] of Object.entries(assets)) {
+    if (!cfg || String(cfg.chain || assetKey).toUpperCase() !== normChain) continue;
+    const matchesIssuer = !cfg.issuer || !issuer || cfg.issuer === issuer;
+    if (!matchesIssuer) continue;
+    if (
+      assetKey === needle ||
+      (cfg.onChainCode && cfg.onChainCode === needle) ||
+      (cfg.mint && cfg.mint === needle) ||
+      (cfg.tokenContract && cfg.tokenContract === needle) ||
+      (cfg.asaId !== undefined && cfg.asaId !== null && String(cfg.asaId) === needle)
+    ) {
+      return assetKey;
+    }
+  }
+  return needle;
+}
+
+/**
+ * Compact SuperDex L1 Memo Grammar (case-preserving for Base58/StrKey/Bech32/NEAR addresses):
  * - Cross-chain swap:
- *     SDEX1:SWAP:<OUT_ASSET>:<DEST_CHAIN>:<DEST_ADDR>:<MIN_OUT_ATOMIC>[:<SLICES>]
+ *     SDEX1:SWAP:<OUT_ASSET|PATH>:<DEST_CHAIN>:<DEST_ADDR>:<MIN_OUT_ATOMIC>[:<SLICES>]
  * - Credit internal trading balance (for zero-gas hpws CLOB orders / LPing):
  *     SDEX1:CREDIT:<TRADER_ID>
  */
@@ -33,16 +60,16 @@ function parseSuperDexMemo(memo) {
     const [, , rawOutOrPath, destChain, destAddr, minOutStr, slicesStr] = parts;
     let outAsset = null;
     let route = null;
-    if (/^[A-Z0-9]{2,12}$/.test(rawOutOrPath)) {
+    if (/^[A-Z0-9_]{2,16}$/.test(rawOutOrPath)) {
       outAsset = rawOutOrPath;
-    } else if (/^[A-Z0-9]{2,12}(>[A-Z0-9]{2,12}){1,4}$/.test(rawOutOrPath)) {
+    } else if (/^[A-Z0-9_]{2,16}(>[A-Z0-9_]{2,16}){1,4}$/.test(rawOutOrPath)) {
       route = rawOutOrPath.split('>');
       outAsset = route[route.length - 1];
     } else {
       return null;
     }
-    if (!['BTC', 'XAH', 'XRP', 'XLM', 'ADA'].includes(destChain)) return null;
-    if (!destAddr || destAddr.length < 10 || destAddr.length > 130) return null;
+    if (!SUPPORTED_CHAINS.includes(destChain)) return null;
+    if (!destAddr || destAddr.length < 2 || destAddr.length > 130) return null;
     if (!/^\d+$/.test(minOutStr)) return null;
     let slices = 1;
     if (slicesStr !== undefined) {
@@ -517,8 +544,173 @@ function buildAdaSweepSelection(state, config, { destinationAddress, destination
   };
 }
 
+// ---------------------------------------------------------------------------
+// Multi-Shard Litecoin Taproot UTXO Management (BIP-341 ltc1p... Anti-CPFP)
+// ---------------------------------------------------------------------------
+function recordConfirmedLtcUtxo(state, { txid, vout, valueSats, scriptPubKeyHex, blockHeight = 0 }) {
+  if (!state.ltcUtxos) state.ltcUtxos = {};
+  const key = `${txid}:${vout}`;
+  if (state.ltcUtxos[key]) return false;
+  state.ltcUtxos[key] = {
+    key,
+    txid,
+    vout: Number(vout),
+    valueSats: toBigInt(valueSats, 'valueSats').toString(),
+    scriptPubKeyHex: String(scriptPubKeyHex).toLowerCase(),
+    blockHeight: Number(blockHeight),
+    status: 'available',
+  };
+  return true;
+}
+
+function selectLtcUtxosForPayout(state, config, {
+  recipientAddress,
+  recipientScriptPubKeyHex = null,
+  amountSats,
+  vaultScriptPubKeyHex = null,
+}) {
+  const targetAmt = toBigInt(amountSats, 'amountSats');
+  const dustLimit = BigInt(config?.ltcDustLimitSats ?? 5460);
+  const feeRate = BigInt(config?.ltcFeeRateSatPerVb ?? 2);
+  const targetShards = Number(config?.ltcTargetUtxoShards ?? 4);
+  const minShardSats = BigInt(config?.ltcMinShardSats ?? 100000);
+
+  if (targetAmt < dustLimit) {
+    return { ok: false, error: 'ltc_amount_below_dust' };
+  }
+
+  const recipSpkHex = recipientScriptPubKeyHex
+    ? recipientScriptPubKeyHex.toLowerCase()
+    : scriptPubKeyFromTaprootAddress(recipientAddress).toString('hex');
+  const vaultSpkHex = (vaultScriptPubKeyHex || state.vaultLtcScriptPubKeyHex || state.vaultScriptPubKeyHex || '').toLowerCase();
+
+  const available = Object.values(state.ltcUtxos || {})
+    .filter((u) => u.status === 'available')
+    .sort((a, b) => {
+      const va = BigInt(a.valueSats);
+      const vb = BigInt(b.valueSats);
+      if (va !== vb) return va > vb ? -1 : 1;
+      return a.key < b.key ? -1 : 1;
+    });
+
+  const selected = [];
+  let sumIn = 0n;
+  for (const utxo of available) {
+    selected.push(utxo);
+    sumIn += BigInt(utxo.valueSats);
+    const fee2 = BigInt(estimateP2trVbytes(selected.length, 2)) * feeRate;
+    const fee1 = BigInt(estimateP2trVbytes(selected.length, 1)) * feeRate;
+    if (sumIn >= targetAmt + fee2 || (sumIn >= targetAmt + fee1 && sumIn - targetAmt - fee1 < dustLimit)) {
+      break;
+    }
+  }
+
+  const fee1Out = BigInt(estimateP2trVbytes(selected.length, 1)) * feeRate;
+  if (selected.length === 0 || sumIn < targetAmt + fee1Out) {
+    return { ok: false, error: 'insufficient_ltc_utxos', availableSats: sumIn.toString() };
+  }
+
+  const remainingAvailable = available.length - selected.length;
+  const outputs = [{
+    address: recipientAddress,
+    scriptPubKeyHex: recipSpkHex,
+    valueSats: targetAmt.toString(),
+    isChange: false,
+  }];
+
+  let feeSats = fee1Out;
+  const fee2Out = BigInt(estimateP2trVbytes(selected.length, 2)) * feeRate;
+  const change2 = sumIn - targetAmt - fee2Out;
+
+  if (vaultSpkHex && change2 >= dustLimit) {
+    const fee3Out = BigInt(estimateP2trVbytes(selected.length, 3)) * feeRate;
+    const change3 = sumIn - targetAmt - fee3Out;
+    if (remainingAvailable < targetShards && change3 >= 2n * minShardSats) {
+      const half = change3 / 2n;
+      const otherHalf = change3 - half;
+      outputs.push(
+        { address: state.vaultAddresses?.LTC || null, scriptPubKeyHex: vaultSpkHex, valueSats: half.toString(), isChange: true },
+        { address: state.vaultAddresses?.LTC || null, scriptPubKeyHex: vaultSpkHex, valueSats: otherHalf.toString(), isChange: true }
+      );
+      feeSats = fee3Out;
+    } else {
+      outputs.push({
+        address: state.vaultAddresses?.LTC || null,
+        scriptPubKeyHex: vaultSpkHex,
+        valueSats: change2.toString(),
+        isChange: true,
+      });
+      feeSats = fee2Out;
+    }
+  } else {
+    feeSats = sumIn - targetAmt;
+  }
+
+  for (const u of selected) {
+    u.status = 'spent_pending';
+  }
+
+  return {
+    ok: true,
+    inputs: selected.map((u) => ({
+      key: u.key,
+      txid: u.txid,
+      vout: u.vout,
+      valueSats: u.valueSats,
+      scriptPubKeyHex: u.scriptPubKeyHex,
+    })),
+    outputs,
+    feeSats: feeSats.toString(),
+    totalInSats: sumIn.toString(),
+  };
+}
+
+function buildLtcSweepSelection(state, config, { destinationAddress, destinationScriptPubKeyHex = null }) {
+  const dustLimit = BigInt(config?.ltcDustLimitSats ?? 5460);
+  const feeRate = BigInt(config?.ltcFeeRateSatPerVb ?? 2);
+  const destSpkHex = destinationScriptPubKeyHex
+    ? destinationScriptPubKeyHex.toLowerCase()
+    : scriptPubKeyFromTaprootAddress(destinationAddress).toString('hex');
+
+  const available = Object.values(state.ltcUtxos || {})
+    .filter((u) => u.status === 'available')
+    .sort((a, b) => (a.key < b.key ? -1 : 1));
+
+  if (available.length === 0) return { ok: false, error: 'no_ltc_utxos_to_sweep' };
+
+  let totalIn = 0n;
+  for (const u of available) totalIn += BigInt(u.valueSats);
+  const feeSats = BigInt(estimateP2trVbytes(available.length, 1)) * feeRate;
+  const sweepSats = totalIn - feeSats;
+  if (sweepSats < dustLimit) return { ok: false, error: 'sweep_below_dust' };
+
+  for (const u of available) u.status = 'spent_pending';
+
+  return {
+    ok: true,
+    inputs: available.map((u) => ({
+      key: u.key,
+      txid: u.txid,
+      vout: u.vout,
+      valueSats: u.valueSats,
+      scriptPubKeyHex: u.scriptPubKeyHex,
+    })),
+    outputs: [{
+      address: destinationAddress,
+      scriptPubKeyHex: destSpkHex,
+      valueSats: sweepSats.toString(),
+      isChange: false,
+    }],
+    feeSats: feeSats.toString(),
+    totalInSats: totalIn.toString(),
+    sweepSats: sweepSats.toString(),
+  };
+}
+
 module.exports = {
   ONE_HOUR_MS,
+  SUPPORTED_CHAINS,
+  resolveConfiguredAsset,
   parseSuperDexMemo,
   getRequiredConfirmations,
   getVaultTotal,
@@ -530,6 +722,9 @@ module.exports = {
   estimateP2trVbytes,
   selectBtcUtxosForPayout,
   buildBtcSweepSelection,
+  recordConfirmedLtcUtxo,
+  selectLtcUtxosForPayout,
+  buildLtcSweepSelection,
   recordConfirmedAdaUtxo,
   selectAdaUtxosForPayout,
   buildAdaSweepSelection,

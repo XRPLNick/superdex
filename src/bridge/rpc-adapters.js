@@ -8,6 +8,7 @@ const path = require('path');
 
 const { canonicalStringify } = require('../core/superdex');
 const { parseDecimalToAtomic, formatAtomicToDecimal } = require('../core/amounts');
+const { resolveConfiguredAsset } = require('../core/vaults');
 const {
   parseRawBitcoinTx,
   parseRawBitcoinBlock,
@@ -19,6 +20,24 @@ const {
   assembleSignedCardanoTx,
   parseRawCardanoTx,
 } = require('../chains/cardano');
+const {
+  SPL_TOKEN_PROGRAM_ID,
+  encodeSolanaBase58,
+  findAssociatedTokenAddress,
+  buildSolanaSolTransferMessage,
+  buildSolanaSplTransferMessage,
+  assembleSignedSolanaTx,
+} = require('../chains/solana');
+const {
+  buildAlgorandPayTx,
+  buildAlgorandAssetTransferTx,
+  assembleSignedAlgorandFrostTx,
+} = require('../chains/algorand');
+const {
+  buildNearTransferTx,
+  buildNearFtTransferTx,
+  assembleSignedNearTx,
+} = require('../chains/near');
 const {
   buildXrplPayment,
   buildXrplPayChannelClaim,
@@ -97,8 +116,68 @@ async function jsonRpcCall(urlStr, method, params, { authHeader = null, timeoutM
   return parsed.result;
 }
 
+function isLocalDaemonUrl(urlStr) {
+  try {
+    const host = new URL(urlStr).hostname.toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Normalizes a list of L1 endpoints so local co-located Sovereign Mesh daemons
+ * (`127.0.0.1` / `localhost`) ALWAYS take priority over public HTTPS fallbacks.
+ */
+function normalizeEndpointList(urls, singleUrl = null) {
+  const combined = [];
+  if (Array.isArray(urls)) combined.push(...urls);
+  if (singleUrl) combined.push(singleUrl);
+  const deduped = Array.from(
+    new Set(combined.map((u) => String(u || '').trim().replace(/\/+$/, '')).filter(Boolean))
+  );
+  return deduped.sort((a, b) => Number(isLocalDaemonUrl(b)) - Number(isLocalDaemonUrl(a)));
+}
+
+/**
+ * Cross-verifies a read-only L1 query across independent endpoints when `minAgree >= 2`,
+ * defeating single-provider public API spoofing / DNS hijack attacks.
+ */
+async function crossVerifyEndpoints(urls, fetchFn, minAgree = 1) {
+  const list = normalizeEndpointList(urls);
+  if (list.length === 0) throw new Error('No L1 endpoints configured');
+  const required = Math.min(list.length, Math.max(1, Number(minAgree || 1)));
+  if (required <= 1 || isLocalDaemonUrl(list[0])) {
+    let lastErr = null;
+    for (const u of list) {
+      try {
+        return await fetchFn(u);
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr || new Error('All L1 endpoints failed');
+  }
+
+  const settled = await Promise.allSettled(list.map((u) => fetchFn(u)));
+  const tally = new Map();
+  let lastErr = null;
+  for (const s of settled) {
+    if (s.status !== 'fulfilled') {
+      lastErr = s.reason;
+      continue;
+    }
+    const key = canonicalStringify(s.value);
+    const rec = tally.get(key) || { count: 0, value: s.value };
+    rec.count += 1;
+    tally.set(key, rec);
+    if (rec.count >= required) return rec.value;
+  }
+  throw lastErr || new Error(`Multi-endpoint verification failed quorum (${required}/${list.length})`);
+}
+
 // ---------------------------------------------------------------------------
-// 1. Local bitcoind JSON-RPC Adapter (Raw Binary Block Scanning + -prune=550 Safe)
+// 1. Local bitcoind / litecoind JSON-RPC Adapter (Raw Binary Block Scanning + -prune=550 Safe)
 // ---------------------------------------------------------------------------
 class BitcoindRpcAdapter {
   constructor({
@@ -106,11 +185,15 @@ class BitcoindRpcAdapter {
     rpcUser = null,
     rpcPassword = null,
     vaultScriptPubKeyHex,
+    chain = 'BTC',
+    asset = null,
     indexFilePath = null,
     startHeight = null,
     maxBlocksPerRound = 25,
     timeoutMs = 5000,
   }) {
+    this.chain = chain;
+    this.asset = asset || chain;
     this.rpcUrl = rpcUrl;
     this.authHeader = rpcUser !== null && rpcPassword !== null
       ? `Basic ${Buffer.from(`${rpcUser}:${rpcPassword}`).toString('base64')}`
@@ -118,7 +201,12 @@ class BitcoindRpcAdapter {
     this.startHeight = startHeight;
     this.maxBlocksPerRound = maxBlocksPerRound;
     this.timeoutMs = timeoutMs;
-    this.indexer = new BitcoinVaultIndexer({ vaultScriptPubKeyHex, indexFilePath });
+    this.indexer = new BitcoinVaultIndexer({
+      vaultScriptPubKeyHex,
+      indexFilePath,
+      chain: this.chain,
+      asset: this.asset,
+    });
   }
 
   rpc(method, params = []) {
@@ -181,17 +269,20 @@ class BitcoinEsploraBinaryAdapter {
     esploraUrl = null,
     vaultAddress,
     vaultScriptPubKeyHex,
+    chain = 'BTC',
+    asset = null,
     indexFilePath = null,
     startHeight = null,
+    verifyQuorumSources = false,
     timeoutMs = 6000,
   }) {
-    const rawList = Array.isArray(esploraUrls) && esploraUrls.length > 0
-      ? esploraUrls
-      : (esploraUrl ? [esploraUrl] : []);
-    this.urls = rawList.map((u) => String(u).replace(/\/+$/, '')).filter(Boolean);
+    this.chain = chain;
+    this.asset = asset || chain;
+    this.urls = normalizeEndpointList(esploraUrls, esploraUrl);
     if (this.urls.length === 0) {
       throw new Error('BitcoinEsploraBinaryAdapter requires esploraUrls or esploraUrl');
     }
+    this.verifyQuorumSources = Boolean(verifyQuorumSources);
     this.vaultAddress = vaultAddress;
     this.vaultScriptPubKeyHex = String(vaultScriptPubKeyHex).toLowerCase();
     this.cacheFile = indexFilePath;
@@ -308,8 +399,8 @@ class BitcoinEsploraBinaryAdapter {
         if (out.scriptPubKeyHex.toLowerCase() !== this.vaultScriptPubKeyHex) continue;
         observations.push({
           type: 'l1_deposit',
-          chain: 'BTC',
-          asset: 'BTC',
+          chain: this.chain,
+          asset: this.asset,
           txid: parsed.txid,
           vout: out.vout,
           amountAtomic: out.valueSats.toString(),
@@ -361,10 +452,22 @@ class BitcoinEsploraBinaryAdapter {
 // 2. Local xahaud / rippled JSON-RPC Adapter (Strict DeliveredAmount Guard)
 // ---------------------------------------------------------------------------
 class XrplRpcAdapter {
-  constructor({ chain = 'XAH', rpcUrl, vaultAccount, cacheDir = null, startLedger = null, iouDecimals = 6, timeoutMs = 5000 }) {
+  constructor({
+    chain = 'XAH',
+    rpcUrl = null,
+    rpcUrls = null,
+    vaultAccount,
+    config = null,
+    cacheDir = null,
+    startLedger = null,
+    iouDecimals = 6,
+    timeoutMs = 5000,
+  }) {
     this.chain = chain;
-    this.rpcUrl = rpcUrl;
+    this.urls = normalizeEndpointList(rpcUrls, rpcUrl);
+    this.rpcUrl = this.urls[0] || rpcUrl;
     this.vaultAccount = vaultAccount;
+    this.config = config;
     this.iouDecimals = iouDecimals;
     this.timeoutMs = timeoutMs;
     this.cursorFile = cacheDir ? path.join(cacheDir, `${chain.toLowerCase()}-cursor.json`) : null;
@@ -389,13 +492,22 @@ class XrplRpcAdapter {
   async rpc(method, paramsObj) {
     const headers = { 'Content-Type': 'application/json' };
     const body = JSON.stringify({ method, params: [paramsObj] });
-    const res = await httpRequest(this.rpcUrl, { method: 'POST', headers, body, timeoutMs: this.timeoutMs });
-    const parsed = JSON.parse(res.text);
-    const result = parsed.result || parsed;
-    if (result.status === 'error') {
-      throw new Error(`XRPL/Xahau ${method} error: ${result.error_message || result.error}`);
+    let lastErr = null;
+    for (const url of this.urls) {
+      try {
+        const res = await httpRequest(url, { method: 'POST', headers, body, timeoutMs: this.timeoutMs });
+        const parsed = JSON.parse(res.text);
+        const result = parsed.result || parsed;
+        if (result.status === 'error') {
+          lastErr = new Error(`XRPL/Xahau ${method} error: ${result.error_message || result.error}`);
+          continue;
+        }
+        return result;
+      } catch (err) {
+        lastErr = err;
+      }
     }
-    return result;
+    throw lastErr || new Error(`XRPL/Xahau ${method} failed`);
   }
 
   async observeDeposits() {
@@ -418,6 +530,7 @@ class XrplRpcAdapter {
         meta,
         validated: true,
         iouDecimals: this.iouDecimals,
+        config: this.config,
       });
       if (obs) observations.push(obs);
       const li = Number(tx?.ledger_index ?? entry.ledger_index ?? -1);
@@ -489,15 +602,19 @@ class XrplRpcAdapter {
 // ---------------------------------------------------------------------------
 class StellarHorizonAdapter {
   constructor({
-    horizonUrl,
+    horizonUrl = null,
+    horizonUrls = null,
     vaultAccount,
+    config = null,
     networkPassphrase = 'Public Global Stellar Network ; September 2015',
     cacheDir = null,
     startCursor = null,
     timeoutMs = 5000,
   }) {
-    this.horizonUrl = horizonUrl.replace(/\/+$/, '');
+    this.urls = normalizeEndpointList(horizonUrls, horizonUrl);
+    this.horizonUrl = this.urls[0] || String(horizonUrl || '').replace(/\/+$/, '');
     this.vaultAccount = vaultAccount;
+    this.config = config;
     this.networkPassphrase = networkPassphrase;
     this.timeoutMs = timeoutMs;
     this.cursorFile = cacheDir ? path.join(cacheDir, 'xlm-cursor.json') : null;
@@ -519,12 +636,28 @@ class StellarHorizonAdapter {
     fs.renameSync(tmp, this.cursorFile);
   }
 
+  async _getJson(subpath) {
+    let lastErr = null;
+    for (const base of this.urls) {
+      try {
+        const res = await httpRequest(`${base}${subpath}`, { method: 'GET', timeoutMs: this.timeoutMs });
+        if (res.statusCode === 200) return JSON.parse(res.text);
+        lastErr = new Error(`Horizon GET ${subpath} HTTP ${res.statusCode}`);
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr || new Error(`Horizon GET ${subpath} failed`);
+  }
+
   async observeDeposits() {
     const cursorPart = this.lastPagingToken ? `&cursor=${encodeURIComponent(this.lastPagingToken)}` : '';
-    const url = `${this.horizonUrl}/accounts/${this.vaultAccount}/payments?order=asc&limit=50&join=transactions${cursorPart}`;
-    const res = await httpRequest(url, { method: 'GET', timeoutMs: this.timeoutMs });
-    if (res.statusCode !== 200) return [];
-    const body = JSON.parse(res.text);
+    let body;
+    try {
+      body = await this._getJson(`/accounts/${this.vaultAccount}/payments?order=asc&limit=50&join=transactions${cursorPart}`);
+    } catch {
+      return [];
+    }
     const records = body?._embedded?.records || body?.records || [];
     const observations = [];
     let advanced = false;
@@ -535,15 +668,28 @@ class StellarHorizonAdapter {
       }
       if (p.transaction_successful !== true) continue;
       if (p.type !== 'payment' || p.to !== this.vaultAccount) continue;
-      if (p.asset_type !== 'native') continue;
-      const stroops = parseDecimalToAtomic(String(p.amount), 7);
+      let assetKey = 'XLM';
+      let issuer = null;
+      if (p.asset_type === 'native') {
+        assetKey = 'XLM';
+      } else if (p.asset_type === 'credit_alphanum4' || p.asset_type === 'credit_alphanum12') {
+        issuer = p.asset_issuer || null;
+        assetKey = this.config
+          ? resolveConfiguredAsset(this.config, 'XLM', p.asset_code, issuer)
+          : p.asset_code;
+      } else {
+        continue;
+      }
+      const decimals = Number(this.config?.assets?.[assetKey]?.decimals ?? 7);
+      const stroops = parseDecimalToAtomic(String(p.amount), decimals);
       const memo = p.memo !== undefined && p.memo !== null ? p.memo : (p.transaction?.memo ?? null);
       const obs = parseStellarDepositObservation({
         vaultAccount: this.vaultAccount,
         txHash: p.transaction_hash,
         sourceAccount: p.from,
         destination: p.to,
-        asset: 'XLM',
+        asset: assetKey,
+        issuer,
         amountStroops: stroops,
         memo,
         closed: true,
@@ -555,12 +701,7 @@ class StellarHorizonAdapter {
   }
 
   async getNextSequence() {
-    const res = await httpRequest(`${this.horizonUrl}/accounts/${this.vaultAccount}`, {
-      method: 'GET',
-      timeoutMs: this.timeoutMs,
-    });
-    if (res.statusCode !== 200) throw new Error(`Stellar account fetch failed (${res.statusCode})`);
-    const acct = JSON.parse(res.text);
+    const acct = await this._getJson(`/accounts/${this.vaultAccount}`);
     return BigInt(acct.sequence) + 1n;
   }
 
@@ -818,6 +959,524 @@ class CardanoKoiosBinaryAdapter {
 }
 
 // ---------------------------------------------------------------------------
+// 3c. Zero-Dependency Solana JSON-RPC Adapter (SOL + SPL USDC/EURC/PYUSD)
+// ---------------------------------------------------------------------------
+class SolanaRpcAdapter {
+  constructor({
+    rpcUrls = null,
+    rpcUrl = null,
+    vaultAddress,
+    config = null,
+    indexFilePath = null,
+    verifyQuorumSources = false,
+    timeoutMs = 6000,
+  }) {
+    this.urls = normalizeEndpointList(rpcUrls, rpcUrl);
+    if (this.urls.length === 0) throw new Error('SolanaRpcAdapter requires rpcUrls or rpcUrl');
+    this.vaultAddress = vaultAddress;
+    this.config = config;
+    this.verifyQuorumSources = Boolean(verifyQuorumSources);
+    this.cacheFile = indexFilePath;
+    this.timeoutMs = timeoutMs;
+    this.seenSignatures = {};
+    if (this.cacheFile && fs.existsSync(this.cacheFile)) {
+      try {
+        const saved = JSON.parse(fs.readFileSync(this.cacheFile, 'utf8'));
+        if (saved && typeof saved === 'object') this.seenSignatures = saved.seenSignatures || {};
+      } catch {
+        this.seenSignatures = {};
+      }
+    }
+  }
+
+  _saveCache() {
+    if (!this.cacheFile) return;
+    fs.mkdirSync(path.dirname(this.cacheFile), { recursive: true });
+    const tmp = `${this.cacheFile}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ seenSignatures: this.seenSignatures }, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, this.cacheFile);
+  }
+
+  async _rpc(method, params = []) {
+    return crossVerifyEndpoints(
+      this.urls,
+      (url) => jsonRpcCall(url, method, params, { timeoutMs: this.timeoutMs }),
+      this.verifyQuorumSources ? 2 : 1
+    );
+  }
+
+  async getLatestFinalizedBlockhash() {
+    const res = await this._rpc('getLatestBlockhash', [{ commitment: 'finalized' }]);
+    const bh = res?.value?.blockhash;
+    if (!bh) throw new Error('Solana getLatestBlockhash returned empty blockhash');
+    return bh;
+  }
+
+  _extractMemo(tx) {
+    const instructions = tx?.transaction?.message?.instructions || [];
+    for (const ix of instructions) {
+      if (ix?.program === 'spl-memo' && typeof ix?.parsed === 'string') {
+        return ix.parsed;
+      }
+    }
+    for (const line of tx?.meta?.logMessages || []) {
+      const m = String(line).match(/Program log: Memo \(len \d+\): "([^"]+)"/);
+      if (m) return m[1];
+    }
+    return null;
+  }
+
+  async observeDeposits() {
+    const watchAddrs = [this.vaultAddress];
+    for (const cfg of Object.values(this.config?.assets || {})) {
+      if (cfg?.chain === 'SOL' && cfg?.mint) {
+        try {
+          const ata = findAssociatedTokenAddress({
+            ownerAddress: this.vaultAddress,
+            mintAddress: cfg.mint,
+            tokenProgramId: cfg.tokenProgram || SPL_TOKEN_PROGRAM_ID,
+          });
+          watchAddrs.push(ata.ataAddress);
+        } catch {
+          // ignore malformed mint
+        }
+      }
+    }
+
+    const sigSet = new Set();
+    for (const addr of Array.from(new Set(watchAddrs))) {
+      const sigs = await this._rpc('getSignaturesForAddress', [addr, { limit: 25, commitment: 'finalized' }]).catch(() => []);
+      for (const s of Array.isArray(sigs) ? sigs : []) {
+        if (!s?.signature || s.err !== null) continue;
+        if (this.seenSignatures[s.signature]) continue;
+        sigSet.add(s.signature);
+      }
+    }
+
+    const observations = [];
+    let dirty = false;
+    for (const sig of [...sigSet].sort()) {
+      const tx = await this._rpc('getTransaction', [
+        sig,
+        { commitment: 'finalized', encoding: 'jsonParsed', maxSupportedTransactionVersion: 0 },
+      ]).catch(() => null);
+      if (!tx || tx.meta?.err !== null) continue;
+
+      const keys = (tx.transaction?.message?.accountKeys || []).map((k) => (typeof k === 'string' ? k : k.pubkey));
+      const senderAddr = keys[0] || null;
+      const memo = this._extractMemo(tx);
+      const slot = Number(tx.slot || 0);
+
+      // Native SOL lamport delta to vault (skip self-initiated outbound tx where feePayer === vault)
+      const vaultIdx = keys.indexOf(this.vaultAddress);
+      if (vaultIdx > 0 && Array.isArray(tx.meta?.preBalances) && Array.isArray(tx.meta?.postBalances)) {
+        const delta = BigInt(tx.meta.postBalances[vaultIdx]) - BigInt(tx.meta.preBalances[vaultIdx]);
+        if (delta > 0n) {
+          observations.push({
+            type: 'l1_deposit',
+            chain: 'SOL',
+            asset: 'SOL',
+            txid: sig,
+            vout: 0,
+            amountAtomic: delta.toString(),
+            confirmations: 1,
+            blockHeight: slot,
+            senderAddr,
+            memo,
+          });
+        }
+      }
+
+      // SPL Token / Token-2022 balance deltas owned by vault
+      const preByKey = new Map();
+      for (const b of tx.meta?.preTokenBalances || []) {
+        if (b.owner === this.vaultAddress && b.mint) {
+          preByKey.set(`${b.accountIndex}:${b.mint}`, BigInt(b.uiTokenAmount?.amount || '0'));
+        }
+      }
+      let tokenVout = 1;
+      for (const b of tx.meta?.postTokenBalances || []) {
+        if (b.owner !== this.vaultAddress || !b.mint) continue;
+        const preAmt = preByKey.get(`${b.accountIndex}:${b.mint}`) || 0n;
+        const postAmt = BigInt(b.uiTokenAmount?.amount || '0');
+        const delta = postAmt - preAmt;
+        if (delta > 0n && senderAddr !== this.vaultAddress) {
+          const assetKey = this.config ? resolveConfiguredAsset(this.config, 'SOL', b.mint) : b.mint;
+          observations.push({
+            type: 'l1_deposit',
+            chain: 'SOL',
+            asset: assetKey,
+            mint: b.mint,
+            txid: sig,
+            vout: tokenVout++,
+            amountAtomic: delta.toString(),
+            confirmations: 1,
+            blockHeight: slot,
+            senderAddr,
+            memo,
+          });
+        }
+      }
+
+      this.seenSignatures[sig] = slot || 1;
+      dirty = true;
+    }
+
+    if (dirty) this._saveCache();
+    return observations;
+  }
+
+  async broadcastTx(wireBase64, expectedTxId = null) {
+    let lastErr = 'solana_broadcast_failed';
+    for (const url of this.urls) {
+      try {
+        const txid = await jsonRpcCall(
+          url,
+          'sendTransaction',
+          [wireBase64, { encoding: 'base64', preflightCommitment: 'confirmed' }],
+          { timeoutMs: Math.max(this.timeoutMs, 10000) }
+        );
+        return { ok: true, txid: txid || expectedTxId };
+      } catch (err) {
+        const msg = String(err.message || '').toLowerCase();
+        if (msg.includes('already been processed') || msg.includes('already processed')) {
+          return { ok: true, txid: expectedTxId, duplicate: true };
+        }
+        lastErr = err.message;
+      }
+    }
+    return { ok: false, error: lastErr };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 3d. Zero-Dependency Algorand Algod + Indexer Adapter (ALGO + ASA USDC_ALGO)
+// ---------------------------------------------------------------------------
+class AlgorandRpcAdapter {
+  constructor({
+    algodUrls = null,
+    algodUrl = null,
+    indexerUrls = null,
+    indexerUrl = null,
+    vaultAddress,
+    config = null,
+    indexFilePath = null,
+    startRound = null,
+    timeoutMs = 6000,
+  }) {
+    this.algodUrls = normalizeEndpointList(algodUrls, algodUrl);
+    this.indexerUrls = normalizeEndpointList(indexerUrls, indexerUrl);
+    if (this.algodUrls.length === 0) throw new Error('AlgorandRpcAdapter requires algodUrls or algodUrl');
+    if (this.indexerUrls.length === 0) this.indexerUrls = [...this.algodUrls];
+    this.vaultAddress = vaultAddress;
+    this.config = config;
+    this.cacheFile = indexFilePath;
+    this.timeoutMs = timeoutMs;
+    this.lastRound = startRound !== null && startRound !== undefined ? Number(startRound) : 0;
+    if (this.cacheFile && fs.existsSync(this.cacheFile)) {
+      try {
+        this.lastRound = Number(JSON.parse(fs.readFileSync(this.cacheFile, 'utf8')).lastRound ?? this.lastRound);
+      } catch {
+        // keep initial lastRound
+      }
+    }
+  }
+
+  _saveCache() {
+    if (!this.cacheFile) return;
+    fs.mkdirSync(path.dirname(this.cacheFile), { recursive: true });
+    const tmp = `${this.cacheFile}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ lastRound: this.lastRound }), { mode: 0o600 });
+    fs.renameSync(tmp, this.cacheFile);
+  }
+
+  async _getJson(urls, subpath) {
+    let lastErr = null;
+    for (const base of urls) {
+      try {
+        const res = await httpRequest(`${base}${subpath}`, { method: 'GET', timeoutMs: this.timeoutMs });
+        if (res.statusCode === 200) return JSON.parse(res.text);
+        lastErr = new Error(`Algorand GET ${subpath} HTTP ${res.statusCode}`);
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr || new Error(`Algorand GET ${subpath} failed`);
+  }
+
+  async getSuggestedParams() {
+    const p = await this._getJson(this.algodUrls, '/v2/transactions/params');
+    const firstValid = Number(p['last-round'] || p.lastRound || 1);
+    return {
+      firstValid,
+      lastValid: firstValid + 1000,
+      genesisId: String(p['genesis-id'] || p.genesisId || 'mainnet-v1.0'),
+      genesisHashBase64: String(p['genesis-hash'] || p.genesisHash || ''),
+      minFee: Number(p['min-fee'] || p.minFee || 1000),
+    };
+  }
+
+  async observeDeposits() {
+    const minRound = Math.max(1, this.lastRound + 1);
+    let data;
+    try {
+      data = await this._getJson(
+        this.indexerUrls,
+        `/v2/accounts/${this.vaultAddress}/transactions?min-round=${minRound}&limit=50`
+      );
+    } catch {
+      return [];
+    }
+    const txs = Array.isArray(data?.transactions) ? data.transactions : [];
+    const observations = [];
+    let maxRound = this.lastRound;
+
+    for (const tx of txs) {
+      const round = Number(tx['confirmed-round'] || 0);
+      if (round <= 0) continue;
+      if (round > maxRound) maxRound = round;
+      const memo = typeof tx.note === 'string' && tx.note.length > 0
+        ? Buffer.from(tx.note, 'base64').toString('utf8')
+        : null;
+      const senderAddr = tx.sender || null;
+      if (senderAddr === this.vaultAddress) continue;
+
+      if (tx['tx-type'] === 'pay' && tx['payment-transaction']?.receiver === this.vaultAddress) {
+        const amt = BigInt(tx['payment-transaction'].amount || 0);
+        if (amt > 0n) {
+          observations.push({
+            type: 'l1_deposit',
+            chain: 'ALGO',
+            asset: 'ALGO',
+            txid: tx.id,
+            vout: 0,
+            amountAtomic: amt.toString(),
+            confirmations: 1,
+            blockHeight: round,
+            senderAddr,
+            memo,
+          });
+        }
+      } else if (tx['tx-type'] === 'axfer' && tx['asset-transfer-transaction']?.receiver === this.vaultAddress) {
+        const ax = tx['asset-transfer-transaction'];
+        const amt = BigInt(ax.amount || 0);
+        const asaId = ax['asset-id'];
+        if (amt > 0n && asaId !== undefined) {
+          const assetKey = this.config ? resolveConfiguredAsset(this.config, 'ALGO', String(asaId)) : String(asaId);
+          observations.push({
+            type: 'l1_deposit',
+            chain: 'ALGO',
+            asset: assetKey,
+            asaId: Number(asaId),
+            txid: tx.id,
+            vout: 0,
+            amountAtomic: amt.toString(),
+            confirmations: 1,
+            blockHeight: round,
+            senderAddr,
+            memo,
+          });
+        }
+      }
+    }
+
+    if (maxRound > this.lastRound) {
+      this.lastRound = maxRound;
+      this._saveCache();
+    }
+    return observations;
+  }
+
+  async broadcastTx(signedBytes, expectedTxId = null) {
+    const rawBuf = Buffer.isBuffer(signedBytes) ? signedBytes : Buffer.from(signedBytes, 'base64');
+    let lastErr = 'algorand_broadcast_failed';
+    for (const base of this.algodUrls) {
+      try {
+        const res = await httpRequest(`${base}/v2/transactions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-binary' },
+          body: rawBuf,
+          timeoutMs: Math.max(this.timeoutMs, 10000),
+        });
+        if (res.statusCode >= 200 && res.statusCode < 300) {
+          const parsed = JSON.parse(res.text || '{}');
+          return { ok: true, txid: parsed.txId || expectedTxId };
+        }
+        const lower = String(res.text || '').toLowerCase();
+        if (lower.includes('already in pool') || lower.includes('already in ledger')) {
+          return { ok: true, txid: expectedTxId, duplicate: true };
+        }
+        lastErr = `HTTP ${res.statusCode}: ${res.text.slice(0, 160)}`;
+      } catch (err) {
+        lastErr = err.message;
+      }
+    }
+    return { ok: false, error: lastErr };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 3e. Zero-Dependency NEAR Protocol JSON-RPC Adapter (NEAR + NEP-141)
+// ---------------------------------------------------------------------------
+class NearRpcAdapter {
+  constructor({
+    rpcUrls = null,
+    rpcUrl = null,
+    activityUrl = null,
+    vaultAddress,
+    config = null,
+    indexFilePath = null,
+    timeoutMs = 6000,
+  }) {
+    this.urls = normalizeEndpointList(rpcUrls, rpcUrl);
+    if (this.urls.length === 0) throw new Error('NearRpcAdapter requires rpcUrls or rpcUrl');
+    this.activityUrl = activityUrl ? String(activityUrl).replace(/\/+$/, '') : null;
+    this.vaultAddress = String(vaultAddress).toLowerCase();
+    this.config = config;
+    this.cacheFile = indexFilePath;
+    this.timeoutMs = timeoutMs;
+    this.seenTxs = {};
+    if (this.cacheFile && fs.existsSync(this.cacheFile)) {
+      try {
+        this.seenTxs = JSON.parse(fs.readFileSync(this.cacheFile, 'utf8')).seenTxs || {};
+      } catch {
+        this.seenTxs = {};
+      }
+    }
+  }
+
+  _saveCache() {
+    if (!this.cacheFile) return;
+    fs.mkdirSync(path.dirname(this.cacheFile), { recursive: true });
+    const tmp = `${this.cacheFile}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ seenTxs: this.seenTxs }, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, this.cacheFile);
+  }
+
+  async _rpc(method, params) {
+    return crossVerifyEndpoints(this.urls, (url) => jsonRpcCall(url, method, params, { timeoutMs: this.timeoutMs }), 1);
+  }
+
+  async getAccessKeyNonceAndBlockHash() {
+    const pubB58 = `ed25519:${encodeSolanaBase58(Buffer.from(this.vaultAddress, 'hex'))}`;
+    const res = await this._rpc('query', {
+      request_type: 'view_access_key',
+      finality: 'final',
+      account_id: this.vaultAddress,
+      public_key: pubB58,
+    });
+    return {
+      nonce: (BigInt(res.nonce || 0) + 1n).toString(),
+      blockHash: res.block_hash,
+    };
+  }
+
+  async observeDeposits() {
+    if (!this.activityUrl) return [];
+    let rows;
+    try {
+      const res = await httpRequest(`${this.activityUrl}/account/${this.vaultAddress}/activity`, {
+        method: 'GET',
+        timeoutMs: this.timeoutMs,
+      });
+      if (res.statusCode !== 200) return [];
+      const parsed = JSON.parse(res.text || '[]');
+      rows = Array.isArray(parsed) ? parsed : (parsed.transactions || parsed.txs || []);
+    } catch {
+      return [];
+    }
+
+    const observations = [];
+    let dirty = false;
+    for (const row of rows) {
+      const hash = row?.hash || row?.txHash;
+      const sender = row?.signer_id || row?.signerId;
+      if (!hash || !sender || sender === this.vaultAddress || this.seenTxs[hash]) continue;
+      // Cryptographically confirm finality directly against NEAR RPC before trusting indexer feed!
+      const status = await this._rpc('EXPERIMENTAL_tx_status', {
+        tx_hash: hash,
+        sender_account_id: sender,
+        wait_until: 'FINAL',
+      }).catch(() => null);
+      if (!status || status.status?.Failure) continue;
+      const tx = status.transaction;
+      if (!tx) continue;
+
+      let vout = 0;
+      for (const act of tx.actions || []) {
+        if (act?.Transfer?.deposit && tx.receiver_id === this.vaultAddress) {
+          const rawYocto = BigInt(act.Transfer.deposit);
+          const nearDecimals = Number(this.config?.assets?.NEAR?.decimals ?? 8);
+          const yoctoScale = nearDecimals < 24 ? 10n ** BigInt(24 - nearDecimals) : 1n;
+          const amt = rawYocto / yoctoScale;
+          if (amt > 0n) {
+            observations.push({
+              type: 'l1_deposit',
+              chain: 'NEAR',
+              asset: 'NEAR',
+              txid: hash,
+              vout: vout++,
+              amountAtomic: amt.toString(),
+              confirmations: 1,
+              senderAddr: tx.signer_id,
+              memo: row?.memo || null,
+            });
+          }
+        } else if (act?.FunctionCall?.method_name === 'ft_transfer') {
+          try {
+            const args = JSON.parse(Buffer.from(act.FunctionCall.args, 'base64').toString('utf8'));
+            if (args.receiver_id === this.vaultAddress && BigInt(args.amount || '0') > 0n) {
+              const assetKey = this.config ? resolveConfiguredAsset(this.config, 'NEAR', tx.receiver_id) : tx.receiver_id;
+              observations.push({
+                type: 'l1_deposit',
+                chain: 'NEAR',
+                asset: assetKey,
+                tokenContract: tx.receiver_id,
+                txid: hash,
+                vout: vout++,
+                amountAtomic: BigInt(args.amount).toString(),
+                confirmations: 1,
+                senderAddr: tx.signer_id,
+                memo: args.memo || null,
+              });
+            }
+          } catch {
+            // ignore malformed JSON args
+          }
+        }
+      }
+      this.seenTxs[hash] = 1;
+      dirty = true;
+    }
+
+    if (dirty) this._saveCache();
+    return observations;
+  }
+
+  async broadcastTx(signedBase64, expectedTxId = null) {
+    let lastErr = 'near_broadcast_failed';
+    for (const url of this.urls) {
+      try {
+        const res = await jsonRpcCall(
+          url,
+          'send_tx',
+          { signed_tx_base64: signedBase64, wait_until: 'EXECUTED_OPTIMISTIC' },
+          { timeoutMs: Math.max(this.timeoutMs, 10000) }
+        );
+        return { ok: true, txid: res?.transaction?.hash || expectedTxId };
+      } catch (err) {
+        const msg = String(err.message || '').toLowerCase();
+        if (msg.includes('already exists') || msg.includes('duplicate')) {
+          return { ok: true, txid: expectedTxId, duplicate: true };
+        }
+        lastErr = err.message;
+      }
+    }
+    return { ok: false, error: lastErr };
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 4. Live SuperDex Multi-Chain Bridge (Per-Node Local Daemons + NPL BFT Voting)
 // ---------------------------------------------------------------------------
 class SuperDexLiveBridge {
@@ -832,10 +1491,12 @@ class SuperDexLiveBridge {
     this.blameFile = path.join(this.keyDir, 'pending-blame.json');
   }
 
-  _initAdapters(vaultAddresses, btcScriptPubKeyHex, adaAddressHex = null) {
+  _initAdapters(vaultAddresses, btcScriptPubKeyHex, adaAddressHex = null, ltcScriptPubKeyHex = null, config = null) {
     if (this.rpcConfig.btc?.rpcUrl && btcScriptPubKeyHex && !this.adapters.btc) {
       this.adapters.btc = new BitcoindRpcAdapter({
         ...this.rpcConfig.btc,
+        chain: 'BTC',
+        asset: 'BTC',
         vaultScriptPubKeyHex: btcScriptPubKeyHex,
         indexFilePath: path.join(this.cacheDir, 'btc-utxo-index.json'),
         timeoutMs: this.timeoutMs,
@@ -848,36 +1509,70 @@ class SuperDexLiveBridge {
     ) {
       this.adapters.btc = new BitcoinEsploraBinaryAdapter({
         ...this.rpcConfig.btc,
+        chain: 'BTC',
+        asset: 'BTC',
         vaultAddress: vaultAddresses.BTC,
         vaultScriptPubKeyHex: btcScriptPubKeyHex,
         indexFilePath: path.join(this.cacheDir, 'btc-esplora-cache.json'),
         timeoutMs: Math.max(this.timeoutMs, 6000),
       });
     }
-    if (this.rpcConfig.xah?.rpcUrl && vaultAddresses.XAH && !this.adapters.xah) {
+    const effLtcSpk = ltcScriptPubKeyHex || btcScriptPubKeyHex;
+    if (this.rpcConfig.ltc?.rpcUrl && effLtcSpk && !this.adapters.ltc) {
+      this.adapters.ltc = new BitcoindRpcAdapter({
+        ...this.rpcConfig.ltc,
+        chain: 'LTC',
+        asset: 'LTC',
+        vaultScriptPubKeyHex: effLtcSpk,
+        indexFilePath: path.join(this.cacheDir, 'ltc-utxo-index.json'),
+        timeoutMs: this.timeoutMs,
+      });
+    } else if (
+      (this.rpcConfig.ltc?.esploraUrl || (Array.isArray(this.rpcConfig.ltc?.esploraUrls) && this.rpcConfig.ltc.esploraUrls.length > 0)) &&
+      vaultAddresses.LTC &&
+      effLtcSpk &&
+      !this.adapters.ltc
+    ) {
+      this.adapters.ltc = new BitcoinEsploraBinaryAdapter({
+        ...this.rpcConfig.ltc,
+        chain: 'LTC',
+        asset: 'LTC',
+        vaultAddress: vaultAddresses.LTC,
+        vaultScriptPubKeyHex: effLtcSpk,
+        indexFilePath: path.join(this.cacheDir, 'ltc-esplora-cache.json'),
+        timeoutMs: Math.max(this.timeoutMs, 6000),
+      });
+    }
+    if ((this.rpcConfig.xah?.rpcUrl || this.rpcConfig.xah?.rpcUrls?.length) && vaultAddresses.XAH && !this.adapters.xah) {
       this.adapters.xah = new XrplRpcAdapter({
         chain: 'XAH',
         rpcUrl: this.rpcConfig.xah.rpcUrl,
+        rpcUrls: this.rpcConfig.xah.rpcUrls,
         vaultAccount: vaultAddresses.XAH,
+        config,
         cacheDir: this.cacheDir,
         startLedger: this.rpcConfig.xah.startLedger ?? null,
         timeoutMs: this.timeoutMs,
       });
     }
-    if (this.rpcConfig.xrp?.rpcUrl && vaultAddresses.XRP && !this.adapters.xrp) {
+    if ((this.rpcConfig.xrp?.rpcUrl || this.rpcConfig.xrp?.rpcUrls?.length) && vaultAddresses.XRP && !this.adapters.xrp) {
       this.adapters.xrp = new XrplRpcAdapter({
         chain: 'XRP',
         rpcUrl: this.rpcConfig.xrp.rpcUrl,
+        rpcUrls: this.rpcConfig.xrp.rpcUrls,
         vaultAccount: vaultAddresses.XRP,
+        config,
         cacheDir: this.cacheDir,
         startLedger: this.rpcConfig.xrp.startLedger ?? null,
         timeoutMs: this.timeoutMs,
       });
     }
-    if (this.rpcConfig.xlm?.horizonUrl && vaultAddresses.XLM && !this.adapters.xlm) {
+    if ((this.rpcConfig.xlm?.horizonUrl || this.rpcConfig.xlm?.horizonUrls?.length) && vaultAddresses.XLM && !this.adapters.xlm) {
       this.adapters.xlm = new StellarHorizonAdapter({
         horizonUrl: this.rpcConfig.xlm.horizonUrl,
+        horizonUrls: this.rpcConfig.xlm.horizonUrls,
         vaultAccount: vaultAddresses.XLM,
+        config,
         networkPassphrase: this.rpcConfig.xlm.networkPassphrase,
         cacheDir: this.cacheDir,
         startCursor: this.rpcConfig.xlm.startCursor ?? null,
@@ -895,6 +1590,33 @@ class SuperDexLiveBridge {
         vaultAddress: vaultAddresses.ADA,
         vaultAddressHex: adaAddressHex,
         indexFilePath: path.join(this.cacheDir, 'ada-koios-cache.json'),
+        timeoutMs: Math.max(this.timeoutMs, 6000),
+      });
+    }
+    if ((this.rpcConfig.sol?.rpcUrl || this.rpcConfig.sol?.rpcUrls?.length) && vaultAddresses.SOL && !this.adapters.sol) {
+      this.adapters.sol = new SolanaRpcAdapter({
+        ...this.rpcConfig.sol,
+        vaultAddress: vaultAddresses.SOL,
+        config,
+        indexFilePath: path.join(this.cacheDir, 'sol-rpc-cache.json'),
+        timeoutMs: Math.max(this.timeoutMs, 6000),
+      });
+    }
+    if ((this.rpcConfig.algo?.algodUrl || this.rpcConfig.algo?.algodUrls?.length) && vaultAddresses.ALGO && !this.adapters.algo) {
+      this.adapters.algo = new AlgorandRpcAdapter({
+        ...this.rpcConfig.algo,
+        vaultAddress: vaultAddresses.ALGO,
+        config,
+        indexFilePath: path.join(this.cacheDir, 'algo-rpc-cache.json'),
+        timeoutMs: Math.max(this.timeoutMs, 6000),
+      });
+    }
+    if ((this.rpcConfig.near?.rpcUrl || this.rpcConfig.near?.rpcUrls?.length) && vaultAddresses.NEAR && !this.adapters.near) {
+      this.adapters.near = new NearRpcAdapter({
+        ...this.rpcConfig.near,
+        vaultAddress: vaultAddresses.NEAR,
+        config,
+        indexFilePath: path.join(this.cacheDir, 'near-rpc-cache.json'),
         timeoutMs: Math.max(this.timeoutMs, 6000),
       });
     }
@@ -942,10 +1664,18 @@ class SuperDexLiveBridge {
 
     let vaultInit = null;
     if (keys.ready) {
-      this._initAdapters(keys.vaultAddresses, keys.btcScriptPubKeyHex, keys.adaAddressHex);
+      this._initAdapters(keys.vaultAddresses, keys.btcScriptPubKeyHex, keys.adaAddressHex, keys.ltcScriptPubKeyHex, config);
       if (
         !state.vaultAddresses?.BTC ||
         state.vaultAddresses.BTC !== keys.vaultAddresses.BTC ||
+        !state.vaultAddresses?.LTC ||
+        state.vaultAddresses.LTC !== keys.vaultAddresses.LTC ||
+        !state.vaultAddresses?.SOL ||
+        state.vaultAddresses.SOL !== keys.vaultAddresses.SOL ||
+        !state.vaultAddresses?.ALGO ||
+        state.vaultAddresses.ALGO !== keys.vaultAddresses.ALGO ||
+        !state.vaultAddresses?.NEAR ||
+        state.vaultAddresses.NEAR !== keys.vaultAddresses.NEAR ||
         !state.vaultAddresses?.ADA ||
         state.vaultAddresses.ADA !== keys.vaultAddresses.ADA ||
         !state.vaultAdaAddressHex ||
@@ -954,6 +1684,7 @@ class SuperDexLiveBridge {
         vaultInit = {
           vaultAddresses: keys.vaultAddresses,
           vaultScriptPubKeyHex: keys.btcScriptPubKeyHex,
+          vaultLtcScriptPubKeyHex: keys.ltcScriptPubKeyHex || keys.btcScriptPubKeyHex,
           vaultAdaAddressHex: keys.adaAddressHex || null,
           signerList: keys.signerList || null,
         };
@@ -968,6 +1699,9 @@ class SuperDexLiveBridge {
     if (shouldPoll && this.adapters.btc) {
       pollTasks.push(this.adapters.btc.syncAndObserve().then((o) => localObs.push(...o)).catch(() => {}));
     }
+    if (shouldPoll && this.adapters.ltc) {
+      pollTasks.push(this.adapters.ltc.syncAndObserve().then((o) => localObs.push(...o)).catch(() => {}));
+    }
     if (shouldPoll && this.adapters.xah) {
       pollTasks.push(this.adapters.xah.observeDeposits().then((o) => localObs.push(...o)).catch(() => {}));
     }
@@ -979,6 +1713,15 @@ class SuperDexLiveBridge {
     }
     if (shouldPoll && this.adapters.ada) {
       pollTasks.push(this.adapters.ada.syncAndObserve().then((o) => localObs.push(...o)).catch(() => {}));
+    }
+    if (shouldPoll && this.adapters.sol) {
+      pollTasks.push(this.adapters.sol.observeDeposits().then((o) => localObs.push(...o)).catch(() => {}));
+    }
+    if (shouldPoll && this.adapters.algo) {
+      pollTasks.push(this.adapters.algo.observeDeposits().then((o) => localObs.push(...o)).catch(() => {}));
+    }
+    if (shouldPoll && this.adapters.near) {
+      pollTasks.push(this.adapters.near.observeDeposits().then((o) => localObs.push(...o)).catch(() => {}));
     }
     await Promise.all(pollTasks);
 
@@ -1014,7 +1757,14 @@ class SuperDexLiveBridge {
     const localResults = [];
 
     for (const intent of intents) {
-      if (intent.type === 'btc_taproot_payout' || intent.type === 'btc_taproot_sweep') {
+      if (
+        intent.type === 'btc_taproot_payout' ||
+        intent.type === 'btc_taproot_sweep' ||
+        intent.type === 'ltc_taproot_payout' ||
+        intent.type === 'ltc_taproot_sweep'
+      ) {
+        const isLtc = intent.type.startsWith('ltc_');
+        const taprootAdapter = isLtc ? this.adapters.ltc : this.adapters.btc;
         const quarantinedIds = Object.keys(state.quarantinedUntilRound || {});
         const inputs = intent.inputs.map((inp) => ({
           txid: inp.txid,
@@ -1066,8 +1816,8 @@ class SuperDexLiveBridge {
         const serialized = serializeSegWitTx({ version: 2, locktime: 0, inputs, outputs });
         let status = 'submitted';
         let errMsg = null;
-        if (this.adapters.btc) {
-          const bc = await this.adapters.btc.broadcastTx(serialized.rawHex);
+        if (taprootAdapter) {
+          const bc = await taprootAdapter.broadcastTx(serialized.rawHex);
           if (!bc.ok) {
             status = 'rejected_pre_broadcast';
             errMsg = bc.error;
@@ -1134,7 +1884,7 @@ class SuperDexLiveBridge {
                       BigInt(intent.amount),
                       Number(config?.assets?.[intent.asset]?.decimals ?? 6)
                     ),
-                    currency: intent.asset,
+                    currency: intent.onChainCode || config?.assets?.[intent.asset]?.onChainCode || intent.asset,
                     issuer: intent.issuer,
                   }
                 : intent.amount,
@@ -1190,6 +1940,12 @@ class SuperDexLiveBridge {
           source: this.keys.vaultAddresses.XLM,
           destination: intent.destAddr,
           amountStroops: BigInt(intent.amount),
+          asset: intent.issuer
+            ? {
+                code: intent.onChainCode || config?.assets?.[intent.asset]?.onChainCode || intent.asset,
+                issuer: intent.issuer,
+              }
+            : null,
           feeStroops: Math.max(100, (1 + threshold) * 200),
           sequence: seq,
           memoText: 'SDEX1',
@@ -1272,6 +2028,228 @@ class SuperDexLiveBridge {
           inputs: intent.inputs,
           outputs: intent.outputs,
         });
+      } else if (intent.type === 'solana_payment') {
+        const quarantinedIds = Object.keys(state.quarantinedUntilRound || {});
+        let localBh = '11111111111111111111111111111111';
+        if (this.adapters.sol) {
+          try {
+            localBh = await this.adapters.sol.getLatestFinalizedBlockhash();
+          } catch {
+            // fallback handled by BFT quorum vote across peers
+          }
+        }
+        const bhVotes = await broker.vote(`sol-bh-${ctx.lclSeqNo}-${intent.id}`, localBh, {
+          expected: broker.members.length,
+          timeoutMs: this.timeoutMs,
+        });
+        const agreedBh = bftAgree(bhVotes, threshold);
+        const recentBlockhash = agreedBh.agreed ? agreedBh.value : localBh;
+
+        const compiled = intent.mint
+          ? buildSolanaSplTransferMessage({
+              fromPub32: this.keys.edPkg.groupPubKey,
+              toOwnerAddress: intent.destAddr,
+              mintAddress: intent.mint,
+              amountAtomic: BigInt(intent.amount),
+              decimals: Number(intent.decimals ?? config?.assets?.[intent.asset]?.decimals ?? 6),
+              recentBlockhash,
+              tokenProgramId: intent.tokenProgram || SPL_TOKEN_PROGRAM_ID,
+              createAtaIdempotent: true,
+              memoText: 'SDEX1',
+            })
+          : buildSolanaSolTransferMessage({
+              fromPub32: this.keys.edPkg.groupPubKey,
+              toAddress: intent.destAddr,
+              lamports: BigInt(intent.amount),
+              recentBlockhash,
+              memoText: 'SDEX1',
+            });
+
+        const res = await signFrostOverNpl({
+          ctx,
+          broker,
+          curve: 'ed25519',
+          keyPkg: this.keys.edPkg,
+          message: compiled.messageBytes,
+          lclSeqNo: ctx.lclSeqNo,
+          quarantinedIds,
+          tag: `${ctx.lclSeqNo}-${intent.id}`,
+          timeoutMs: this.timeoutMs,
+          faultMode: this.frostFaultMode,
+        });
+        if (res.blamedSigners.length > 0) this._saveLocalPendingBlame(res.blamedSigners);
+        if (!res.ok) {
+          localResults.push({ intentId: intent.id, type: intent.type, status: 'rejected_pre_broadcast', error: res.error });
+          continue;
+        }
+        const assembled = assembleSignedSolanaTx({
+          messageBytes: compiled.messageBytes,
+          signature64: res.signature,
+          expectedSignerPub32: this.keys.edPkg.groupPubKey,
+        });
+        let status = 'submitted';
+        let errMsg = null;
+        if (this.adapters.sol) {
+          const bc = await this.adapters.sol.broadcastTx(assembled.wireBase64, assembled.txid);
+          if (!bc.ok) {
+            status = 'rejected_pre_broadcast';
+            errMsg = bc.error;
+          }
+        }
+        localResults.push({ intentId: intent.id, type: intent.type, status, txid: assembled.txid, error: errMsg });
+      } else if (intent.type === 'algorand_payment') {
+        const quarantinedIds = Object.keys(state.quarantinedUntilRound || {});
+        let localParams = {
+          firstValid: 1,
+          lastValid: 1001,
+          genesisId: 'mainnet-v1.0',
+          genesisHashBase64: Buffer.alloc(32, 1).toString('base64'),
+          minFee: 1000,
+        };
+        if (this.adapters.algo) {
+          try {
+            localParams = await this.adapters.algo.getSuggestedParams();
+          } catch {
+            // fallback handled by BFT quorum vote across peers
+          }
+        }
+        const paramVotes = await broker.vote(`algo-p-${ctx.lclSeqNo}-${intent.id}`, localParams, {
+          expected: broker.members.length,
+          timeoutMs: this.timeoutMs,
+        });
+        const agreedParams = bftAgree(paramVotes, threshold);
+        const params = agreedParams.agreed ? agreedParams.value : localParams;
+
+        const built = intent.asaId !== undefined && intent.asaId !== null
+          ? buildAlgorandAssetTransferTx({
+              fromAddress: this.keys.vaultAddresses.ALGO,
+              toAddress: intent.destAddr,
+              assetId: Number(intent.asaId),
+              amountAtomic: BigInt(intent.amount),
+              feeMicroAlgos: BigInt(Math.max(1000, Number(params.minFee || 1000))),
+              firstValid: params.firstValid,
+              lastValid: params.lastValid,
+              genesisId: params.genesisId,
+              genesisHashBase64: params.genesisHashBase64,
+              noteText: 'SDEX1',
+            })
+          : buildAlgorandPayTx({
+              fromAddress: this.keys.vaultAddresses.ALGO,
+              toAddress: intent.destAddr,
+              amountMicroAlgos: BigInt(intent.amount),
+              feeMicroAlgos: BigInt(Math.max(1000, Number(params.minFee || 1000))),
+              firstValid: params.firstValid,
+              lastValid: params.lastValid,
+              genesisId: params.genesisId,
+              genesisHashBase64: params.genesisHashBase64,
+              noteText: 'SDEX1',
+            });
+
+        const res = await signFrostOverNpl({
+          ctx,
+          broker,
+          curve: 'ed25519',
+          keyPkg: this.keys.edPkg,
+          message: built.signingBytes,
+          lclSeqNo: ctx.lclSeqNo,
+          quarantinedIds,
+          tag: `${ctx.lclSeqNo}-${intent.id}`,
+          timeoutMs: this.timeoutMs,
+          faultMode: this.frostFaultMode,
+        });
+        if (res.blamedSigners.length > 0) this._saveLocalPendingBlame(res.blamedSigners);
+        if (!res.ok) {
+          localResults.push({ intentId: intent.id, type: intent.type, status: 'rejected_pre_broadcast', error: res.error });
+          continue;
+        }
+        const assembled = assembleSignedAlgorandFrostTx({
+          txnMsgpack: built.txnMsgpack,
+          signature64: res.signature,
+          signerPub32: this.keys.edPkg.groupPubKey,
+        });
+        let status = 'submitted';
+        let errMsg = null;
+        if (this.adapters.algo) {
+          const bc = await this.adapters.algo.broadcastTx(assembled.signedBytes, assembled.txid);
+          if (!bc.ok) {
+            status = 'rejected_pre_broadcast';
+            errMsg = bc.error;
+          }
+        }
+        localResults.push({ intentId: intent.id, type: intent.type, status, txid: assembled.txid, error: errMsg });
+      } else if (intent.type === 'near_payment') {
+        const quarantinedIds = Object.keys(state.quarantinedUntilRound || {});
+        let localMeta = { nonce: '1', blockHash: '11111111111111111111111111111111' };
+        if (this.adapters.near) {
+          try {
+            localMeta = await this.adapters.near.getAccessKeyNonceAndBlockHash();
+          } catch {
+            // fallback handled by BFT quorum vote across peers
+          }
+        }
+        const metaVotes = await broker.vote(`near-m-${ctx.lclSeqNo}-${intent.id}`, localMeta, {
+          expected: broker.members.length,
+          timeoutMs: this.timeoutMs,
+        });
+        const agreedMeta = bftAgree(metaVotes, threshold);
+        const meta = agreedMeta.agreed ? agreedMeta.value : localMeta;
+
+        const built = intent.tokenContract
+          ? buildNearFtTransferTx({
+              signerPub32: this.keys.edPkg.groupPubKey,
+              signerId: this.keys.vaultAddresses.NEAR,
+              tokenContractId: intent.tokenContract,
+              receiverId: intent.destAddr,
+              amountAtomic: BigInt(intent.amount),
+              memo: 'SDEX1',
+              nonce: BigInt(meta.nonce),
+              blockHash: meta.blockHash,
+            })
+          : buildNearTransferTx({
+              signerPub32: this.keys.edPkg.groupPubKey,
+              signerId: this.keys.vaultAddresses.NEAR,
+              receiverId: intent.destAddr,
+              amountYocto: BigInt(intent.amount) * (
+                Number(this.config?.assets?.NEAR?.decimals ?? 8) < 24
+                  ? 10n ** BigInt(24 - Number(this.config?.assets?.NEAR?.decimals ?? 8))
+                  : 1n
+              ),
+              nonce: BigInt(meta.nonce),
+              blockHash: meta.blockHash,
+            });
+
+        const res = await signFrostOverNpl({
+          ctx,
+          broker,
+          curve: 'ed25519',
+          keyPkg: this.keys.edPkg,
+          message: built.txHash,
+          lclSeqNo: ctx.lclSeqNo,
+          quarantinedIds,
+          tag: `${ctx.lclSeqNo}-${intent.id}`,
+          timeoutMs: this.timeoutMs,
+          faultMode: this.frostFaultMode,
+        });
+        if (res.blamedSigners.length > 0) this._saveLocalPendingBlame(res.blamedSigners);
+        if (!res.ok) {
+          localResults.push({ intentId: intent.id, type: intent.type, status: 'rejected_pre_broadcast', error: res.error });
+          continue;
+        }
+        const assembled = assembleSignedNearTx({
+          borshTx: built.borshTx,
+          signature64: res.signature,
+          signerPub32: this.keys.edPkg.groupPubKey,
+        });
+        let status = 'submitted';
+        let errMsg = null;
+        if (this.adapters.near) {
+          const bc = await this.adapters.near.broadcastTx(assembled.signedBase64, assembled.txid);
+          if (!bc.ok) {
+            status = 'rejected_pre_broadcast';
+            errMsg = bc.error;
+          }
+        }
+        localResults.push({ intentId: intent.id, type: intent.type, status, txid: assembled.txid, error: errMsg });
       }
     }
 
@@ -1330,11 +2308,17 @@ function resolveCanonicalIntentResults(intents, resVotes, localResults = []) {
 module.exports = {
   httpRequest,
   jsonRpcCall,
+  isLocalDaemonUrl,
+  normalizeEndpointList,
+  crossVerifyEndpoints,
   resolveCanonicalIntentResults,
   BitcoindRpcAdapter,
   BitcoinEsploraBinaryAdapter,
   XrplRpcAdapter,
   StellarHorizonAdapter,
   CardanoKoiosBinaryAdapter,
+  SolanaRpcAdapter,
+  AlgorandRpcAdapter,
+  NearRpcAdapter,
   SuperDexLiveBridge,
 };

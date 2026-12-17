@@ -5,6 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const { parseRawBitcoinTx } = require('../chains/bitcoin-taproot');
 const { extractDeliveredAmount } = require('../chains/tx-codecs');
+const { resolveConfiguredAsset } = require('../core/vaults');
 
 /**
  * Computes a deterministic SHA-256 seal over either:
@@ -61,10 +62,12 @@ function verifySealedCodeHash(srcDir, expectedCodeHash, bundleFile = null) {
  * and handles shallow chain reorgs cleanly via a rolling 12-block hash journal.
  */
 class BitcoinVaultIndexer {
-  constructor({ vaultScriptPubKeyHex, indexFilePath = null, maxReorgDepth = 12 }) {
+  constructor({ vaultScriptPubKeyHex, indexFilePath = null, maxReorgDepth = 12, chain = 'BTC', asset = 'BTC' }) {
     this.vaultScriptPubKeyHex = String(vaultScriptPubKeyHex).toLowerCase();
     this.indexFilePath = indexFilePath;
     this.maxReorgDepth = maxReorgDepth;
+    this.chain = chain;
+    this.asset = asset;
     this.state = {
       lastHeight: -1,
       blockJournal: [], // [{ height, hash, prevHash, addedUtxoKeys, spentUtxoKeys, addedDeposits }]
@@ -169,8 +172,8 @@ class BitcoinVaultIndexer {
   getDepositObservations(currentTipHeight) {
     return this.state.deposits.map((d) => ({
       type: 'l1_deposit',
-      chain: 'BTC',
-      asset: 'BTC',
+      chain: this.chain,
+      asset: this.asset,
       txid: d.txid,
       vout: d.vout,
       amountAtomic: d.amountAtomic,
@@ -187,12 +190,16 @@ class BitcoinVaultIndexer {
  * Safely parses validated Xahau / XRPL payment transactions into consensus observations,
  * strictly enforcing `validated === true` and `extractDeliveredAmount` (rejecting tfPartialPayment spoofs).
  */
-function parseXrplDepositObservation({ chain = 'XAH', vaultAccount, tx, meta, validated = true, iouDecimals = 6 }) {
+function parseXrplDepositObservation({ chain = 'XAH', vaultAccount, tx, meta, validated = true, iouDecimals = 6, config = null }) {
   if (!validated) return null;
   if (!tx || tx.Destination !== vaultAccount) return null;
   const nativeAsset = chain === 'XRP' ? 'XRP' : 'XAH';
   const delivered = extractDeliveredAmount(tx, meta, { nativeAsset, iouDecimals });
   if (!delivered) return null;
+
+  const resolvedAsset = config
+    ? resolveConfiguredAsset(config, chain, delivered.currency, delivered.issuer)
+    : delivered.asset;
 
   let memo = null;
   const firstMemo = tx.Memos?.[0]?.Memo?.MemoData;
@@ -203,7 +210,7 @@ function parseXrplDepositObservation({ chain = 'XAH', vaultAccount, tx, meta, va
   return {
     type: 'l1_deposit',
     chain,
-    asset: delivered.asset,
+    asset: resolvedAsset,
     issuer: delivered.issuer,
     txid: tx.hash || tx.txid,
     vout: 0,
@@ -217,7 +224,17 @@ function parseXrplDepositObservation({ chain = 'XAH', vaultAccount, tx, meta, va
 /**
  * Safely parses closed Stellar payment transactions into consensus observations using pure BigInt stroops.
  */
-function parseStellarDepositObservation({ vaultAccount, txHash, sourceAccount, destination, asset = 'XLM', amountStroops, memo = null, closed = true }) {
+function parseStellarDepositObservation({
+  vaultAccount,
+  txHash,
+  sourceAccount,
+  destination,
+  asset = 'XLM',
+  issuer = null,
+  amountStroops,
+  memo = null,
+  closed = true,
+}) {
   if (!closed) return null;
   if (destination !== vaultAccount) return null;
   const amt = typeof amountStroops === 'bigint' ? amountStroops : BigInt(String(amountStroops));
@@ -226,6 +243,7 @@ function parseStellarDepositObservation({ vaultAccount, txHash, sourceAccount, d
     type: 'l1_deposit',
     chain: 'XLM',
     asset,
+    ...(issuer ? { issuer } : {}),
     txid: txHash,
     vout: 0,
     amountAtomic: amt.toString(),

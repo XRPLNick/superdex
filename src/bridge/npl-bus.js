@@ -20,12 +20,16 @@ const {
   buildCsvRecoveryScript,
   computeTapLeafHash,
   taprootAddressFromOutputPubX,
+  litecoinTaprootAddressFromOutputPubX,
   buildTaprootVaultScriptPubKey,
 } = require('../chains/bitcoin-taproot');
 const {
   cardanoEnterpriseAddressFromEd25519Pub,
   rawAddressBytesFromCardanoBech32,
 } = require('../chains/cardano');
+const { solanaAddressFromEd25519Pub } = require('../chains/solana');
+const { encodeAlgorandAddress } = require('../chains/algorand');
+const { nearImplicitAccountFromEd25519Pub } = require('../chains/near');
 const {
   deriveClassicAddressFromEd25519Pub,
   encodeStellarPublicKey,
@@ -364,6 +368,7 @@ async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, timeoutMs =
   };
 
   const adaNetwork = config.adaNetwork || (config.btcNetwork && config.btcNetwork !== 'mainnet' ? 'preprod' : 'mainnet');
+  const ltcNetwork = config.ltcNetwork || (config.btcNetwork && config.btcNetwork !== 'mainnet' ? 'tltc' : 'ltc');
 
   if (clusterReady) {
     const mergedSigners = { ...(meta.peerL1Signers || {}), ...peerL1Signers };
@@ -374,8 +379,20 @@ async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, timeoutMs =
         ? rawAddressBytesFromCardanoBech32(config.vaultAccounts.ADA).toString('hex')
         : adaDerived.addressHex
     );
+    const ltcVaultAddress =
+      meta.vaultAddresses?.LTC ||
+      config.vaultAccounts?.LTC ||
+      litecoinTaprootAddressFromOutputPubX(btcPkg.taproot.outputPubX, ltcNetwork);
+    const ltcScriptPubKeyHex = meta.ltcScriptPubKeyHex || meta.btcScriptPubKeyHex;
+    const solVaultAddress = meta.vaultAddresses?.SOL || config.vaultAccounts?.SOL || solanaAddressFromEd25519Pub(edPkg.groupPubKey);
+    const algoVaultAddress = meta.vaultAddresses?.ALGO || config.vaultAccounts?.ALGO || encodeAlgorandAddress(edPkg.groupPubKey);
+    const nearVaultAddress = meta.vaultAddresses?.NEAR || config.vaultAccounts?.NEAR || nearImplicitAccountFromEd25519Pub(edPkg.groupPubKey);
     const vaultAddresses = {
       ...meta.vaultAddresses,
+      LTC: ltcVaultAddress,
+      SOL: solVaultAddress,
+      ALGO: algoVaultAddress,
+      NEAR: nearVaultAddress,
       ADA: adaVaultAddress,
     };
     return {
@@ -388,6 +405,7 @@ async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, timeoutMs =
       signerList: buildSignerList(mergedSigners),
       vaultAddresses,
       btcScriptPubKeyHex: meta.btcScriptPubKeyHex,
+      ltcScriptPubKeyHex,
       adaAddressHex,
       taproot: btcPkg.taproot,
     };
@@ -429,6 +447,9 @@ async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, timeoutMs =
 
   const btcVaultAddress = taprootAddressFromOutputPubX(btcPkg.taproot.outputPubX, config.btcNetwork || 'mainnet');
   const btcScriptPubKeyHex = buildTaprootVaultScriptPubKey(btcPkg.taproot.outputPubX).toString('hex');
+  const ltcVaultAddress =
+    config.vaultAccounts?.LTC || litecoinTaprootAddressFromOutputPubX(btcPkg.taproot.outputPubX, ltcNetwork);
+  const ltcScriptPubKeyHex = btcScriptPubKeyHex;
   const xahVaultAccount = config.vaultAccounts?.XAH || deriveClassicAddressFromEd25519Pub(edPkg.groupPubKey);
   const xrpVaultAccount =
     config.vaultAccounts?.XRP ||
@@ -439,9 +460,16 @@ async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, timeoutMs =
   const adaAddressHex = config.vaultAccounts?.ADA
     ? rawAddressBytesFromCardanoBech32(config.vaultAccounts.ADA).toString('hex')
     : adaDerived.addressHex;
+  const solVaultAddress = config.vaultAccounts?.SOL || solanaAddressFromEd25519Pub(edPkg.groupPubKey);
+  const algoVaultAddress = config.vaultAccounts?.ALGO || encodeAlgorandAddress(edPkg.groupPubKey);
+  const nearVaultAddress = config.vaultAccounts?.NEAR || nearImplicitAccountFromEd25519Pub(edPkg.groupPubKey);
 
   const vaultAddresses = {
     BTC: btcVaultAddress,
+    LTC: ltcVaultAddress,
+    SOL: solVaultAddress,
+    ALGO: algoVaultAddress,
+    NEAR: nearVaultAddress,
     XAH: xahVaultAccount,
     XRP: xrpVaultAccount,
     XLM: xlmVaultAddress,
@@ -450,7 +478,15 @@ async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, timeoutMs =
 
   saveKeyShareAtomic(keyDir, 'btc-schnorr.json', btcPkg);
   saveKeyShareAtomic(keyDir, 'ed25519.json', edPkg);
-  const nextMeta = { membersHash, threshold, vaultAddresses, btcScriptPubKeyHex, adaAddressHex, peerL1Signers };
+  const nextMeta = {
+    membersHash,
+    threshold,
+    vaultAddresses,
+    btcScriptPubKeyHex,
+    ltcScriptPubKeyHex,
+    adaAddressHex,
+    peerL1Signers,
+  };
   const tmpMeta = `${metaFile}.${process.pid}.tmp`;
   fs.writeFileSync(tmpMeta, JSON.stringify(nextMeta, null, 2), { mode: 0o600 });
   fs.renameSync(tmpMeta, metaFile);
@@ -465,6 +501,7 @@ async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, timeoutMs =
     signerList: buildSignerList(peerL1Signers),
     vaultAddresses,
     btcScriptPubKeyHex,
+    ltcScriptPubKeyHex,
     adaAddressHex,
     taproot: btcPkg.taproot,
   };
