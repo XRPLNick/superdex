@@ -6,6 +6,7 @@ const path = require('path');
 const { secp256k1, schnorr, schnorr_FROST } = require('@noble/curves/secp256k1.js');
 const { ed25519, ed25519_FROST, x25519 } = require('@noble/curves/ed25519.js');
 const { computeTapTweak } = require('../chains/bitcoin-taproot');
+const { writeSealedJsonAtomic, readSealedJson } = require('./enclave');
 
 function getSuite(curve) {
   if (curve === 'schnorr' || curve === 'secp256k1_schnorr' || curve === 'btc') {
@@ -205,21 +206,21 @@ function deserializeKeyPackage(raw) {
   };
 }
 
-function saveKeyShareAtomic(keyDir, filename, keyPackage) {
-  fs.mkdirSync(keyDir, { recursive: true, mode: 0o700 });
+function saveKeyShareAtomic(keyDir, filename, keyPackage, enclaveOpts = {}) {
   const target = path.join(keyDir, filename);
-  const tmp = `${target}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-  const payload = JSON.stringify(serializeKeyPackage(keyPackage), null, 2);
-  fs.writeFileSync(tmp, payload, { mode: 0o600 });
-  fs.chmodSync(tmp, 0o600);
-  fs.renameSync(tmp, target);
-  return target;
+  return writeSealedJsonAtomic(target, serializeKeyPackage(keyPackage), {
+    ...enclaveOpts,
+    label: enclaveOpts.label || filename,
+  });
 }
 
-function loadKeyShare(keyDir, filename) {
+function loadKeyShare(keyDir, filename, enclaveOpts = {}) {
   const target = path.join(keyDir, filename);
-  if (!fs.existsSync(target)) return null;
-  const raw = JSON.parse(fs.readFileSync(target, 'utf8'));
+  const raw = readSealedJson(target, {
+    ...enclaveOpts,
+    expectedLabel: enclaveOpts.expectedLabel || enclaveOpts.label || filename,
+  });
+  if (!raw) return null;
   return deserializeKeyPackage(raw);
 }
 

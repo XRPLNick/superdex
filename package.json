@@ -21,6 +21,8 @@
     "mainnet:status": "node deploy/mainnet/run-mainnet.js --stage preflight",
     "mainnet:preflight": "node deploy/mainnet/run-mainnet.js --stage preflight",
     "mainnet:deploy": "node deploy/mainnet/run-mainnet.js --stage deploy",
+    "mainnet:deploy:enclave": "node deploy/mainnet/run-mainnet.js --stage deploy --safe-enclave",
+    "mainnet:unlock": "node deploy/mainnet/run-mainnet.js --stage unlock",
     "mainnet:retire": "node deploy/mainnet/run-mainnet.js --stage retire",
     "mainnet:canary": "node deploy/mainnet/run-mainnet.js --stage canary",
     "mainnet:autofund": "node deploy/mainnet/autofund-and-prove.js",

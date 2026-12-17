@@ -56,6 +56,12 @@ const {
   StellarHorizonAdapter,
   BitcoinEsploraBinaryAdapter,
 } = require('../../src/bridge/rpc-adapters');
+const {
+  DEFAULT_SAFE_ENCLAVE_IMAGE,
+  buildSafeEnclaveImageRef,
+  verifySafeEnclaveAttestation,
+  openSwarmSealedKey,
+} = require('../../src/crypto/enclave');
 const { discoverEvernodeHosts } = require('../testnet/discover-hosts');
 const { buildSashimonoBundle, uploadSashimonoBundle } = require('../testnet/sashimono-bundle');
 const { queryHpNodeStatus, retireMasterKey, retireStellarMasterKey } = require('../local/retire-master');
@@ -126,6 +132,10 @@ function parseArgs(argv) {
     forceNewWallets: false,
     evernodeOnly: false,
     skipBtc: false,
+    safeEnclave: false,
+    secLevel: 'high',
+    requireTee: false,
+    image: null,
     toXah: null,
     toXrp: null,
     toXlm: null,
@@ -140,6 +150,10 @@ function parseArgs(argv) {
     else if (a === '--force-new-wallets') opts.forceNewWallets = true;
     else if (a === '--evernode-only') opts.evernodeOnly = true;
     else if (a === '--skip-btc') opts.skipBtc = true;
+    else if (a === '--safe-enclave') opts.safeEnclave = true;
+    else if (a === '--seclevel' && argv[i + 1]) opts.secLevel = argv[++i].toLowerCase();
+    else if (a === '--require-tee') opts.requireTee = true;
+    else if (a === '--image' && argv[i + 1]) opts.image = argv[++i];
     else if (a === '--to-xah' && argv[i + 1]) opts.toXah = argv[++i];
     else if (a === '--to-xrp' && argv[i + 1]) opts.toXrp = argv[++i];
     else if (a === '--to-xlm' && argv[i + 1]) opts.toXlm = argv[++i];
@@ -1086,6 +1100,15 @@ async function stageDeploy(opts) {
 
   const sharedContractId = crypto.randomUUID();
   const ownerKeys = generateHpOwnerKeypair();
+  const deployImage = opts.safeEnclave
+    ? buildSafeEnclaveImageRef({
+        baseImage: opts.image || DEFAULT_SAFE_ENCLAVE_IMAGE,
+        secLevel: opts.secLevel || 'high',
+        secrets: ['superdex_kek', 'superdex_rpc'],
+        volumes: ['keys'],
+        extend: 'all',
+      })
+    : (opts.image || SASHIMONO_IMAGE);
   const nodes = [];
   let cumulativeEvrSpent = 0;
 
@@ -1093,7 +1116,9 @@ async function stageDeploy(opts) {
     const data = {
       createdAt: new Date().toISOString(),
       network: 'mainnet',
-      image: SASHIMONO_IMAGE,
+      image: deployImage,
+      safeEnclave: Boolean(opts.safeEnclave),
+      secLevel: opts.safeEnclave ? (opts.secLevel || 'high') : null,
       contractId: sharedContractId,
       ownerPublicKey: ownerKeys.publicKeyHex,
       ownerPrivateKey: ownerKeys.privateKeyHex,
@@ -1145,7 +1170,7 @@ async function stageDeploy(opts) {
       const requirement = {
         owner_pubkey: ownerKeys.publicKeyHex,
         contract_id: sharedContractId,
-        image: SASHIMONO_IMAGE,
+        image: deployImage,
         config: nodes.length === 0
           ? {
               node: { history_config: { max_primary_shards: 5 } },
@@ -1257,6 +1282,9 @@ async function stageDeploy(opts) {
         }
       }
 
+      if (opts.safeEnclave && !nodeRec.enclaveKekHex) {
+        nodeRec.enclaveKekHex = crypto.randomBytes(32).toString('hex');
+      }
       addUsed(nodeRec);
       nodes.push(nodeRec);
       reindex();
@@ -1329,6 +1357,15 @@ async function stageDeploy(opts) {
         ada: { ...(mainnetCfg.rpc.ada || { koiosUrls: ADA_KOIOS_URLS }), startHeight: adaStartHeight },
       },
       nplTimeoutMs: 4500,
+      ...(opts.safeEnclave
+        ? {
+            safeEnclave: {
+              requireKek: (opts.secLevel || 'high') !== 'none',
+              kekPath: '/run/secrets/superdex_kek',
+              rpcSecretsPath: '/run/secrets/superdex_rpc',
+            },
+          }
+        : {}),
       genesisBootstrap: {
         ownerPubKeyHex: ownerKeys.publicKeyHex,
         targetUnl: sortedUnl,
@@ -1967,6 +2004,142 @@ async function stageSweepPreRetire(opts) {
   }
 }
 
+/**
+ * Verifies a Safe Enclave host's RSA-PSS signed `hostHardening` Integrity Check before
+ * unsealing `swmkey_instanceKey` locally and unlocking Docker Swarm (plus optional
+ * `superdex_kek` / `superdex_rpc` secret rotation). Fails closed on ANY confinement drift!
+ */
+async function attestAndUnlockSafeEnclaveNode({
+  hostUrl,
+  uriTokenId,
+  ownerRawPrivHex,
+  kekHex = null,
+  rpcSecrets = null,
+  requireTee = false,
+  requireSignature = true,
+  allowedApiHashes = null,
+  allowedSshHashes = null,
+  httpReq = httpRequest,
+  timeoutMs = 10000,
+}) {
+  const base = String(hostUrl || '').replace(/\/+$/, '');
+  if (!base) throw new Error('hostUrl is required for Safe Enclave unlock');
+  if (!uriTokenId) throw new Error('uriTokenId is required for Safe Enclave unlock');
+
+  // 1. Fetch & verify RSA-PSS signed Integrity Check before transmitting any secret
+  const intRes = await httpReq(`${base}/integrity`, { method: 'GET', timeoutMs });
+  if (intRes.statusCode < 200 || intRes.statusCode >= 300) {
+    throw new Error(`Integrity Check HTTP ${intRes.statusCode} on ${base}`);
+  }
+  const intBody = JSON.parse(intRes.text || '{}');
+  const reportObj = intBody.payload || intBody;
+  const signedRaw = typeof intBody.rawPayload === 'string'
+    ? intBody.rawPayload
+    : (intBody.payload ? JSON.stringify(intBody.payload) : intRes.text);
+
+  const att = verifySafeEnclaveAttestation(reportObj, {
+    signatureBase64: intBody.signature || intBody.signatureBase64 || null,
+    publicKeyPem: intBody.publicKeyPem || intBody.publicKey || null,
+    signedRaw,
+    requireSignature,
+    requireTee,
+    allowedApiHashes,
+    allowedSshHashes,
+  });
+  if (!att.ok) {
+    return {
+      ok: false,
+      unlocked: false,
+      secretsRotated: false,
+      attestation: att,
+      error: `safe_enclave_attestation_failed:${att.errors.join(',')}`,
+    };
+  }
+
+  // 2. Fetch or extract sealed SWMKEY (`swmkey_instanceKey`) and decrypt locally with tenant Ed25519 key
+  let sealedKeyB64 = intBody.swmkey_instanceKey || null;
+  if (!sealedKeyB64) {
+    const keyRes = await httpReq(`${base}/api-swarmunlock?container=${encodeURIComponent(uriTokenId)}`, {
+      method: 'GET',
+      timeoutMs,
+    });
+    if (keyRes.statusCode < 200 || keyRes.statusCode >= 300) {
+      throw new Error(`Failed to fetch sealed Swarm key (HTTP ${keyRes.statusCode})`);
+    }
+    const keyJson = JSON.parse(keyRes.text || '{}');
+    sealedKeyB64 = keyJson.swmkey_instanceKey || keyJson.sealedKey || null;
+  }
+  if (!sealedKeyB64) {
+    throw new Error('Host did not return swmkey_instanceKey sealed ciphertext');
+  }
+
+  const swarmUnlockKey = openSwarmSealedKey(sealedKeyB64, ownerRawPrivHex, { validateSwarmKeyFormat: true });
+
+  // 3. Submit decrypted Swarm unlock key over HTTPS ONLY after attestation verified
+  const unlockRes = await httpReq(`${base}/api-swarmunlock`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ container: uriTokenId, unlockKey: swarmUnlockKey }),
+    timeoutMs,
+  });
+  if (unlockRes.statusCode < 200 || unlockRes.statusCode >= 300) {
+    throw new Error(`Swarm unlock POST failed (HTTP ${unlockRes.statusCode}): ${unlockRes.text?.slice(0, 160) || ''}`);
+  }
+
+  // 4. Rotate per-node Swarm secrets (`superdex_kek` / `superdex_rpc`) after verified unlock
+  let secretsRotated = false;
+  if (kekHex || rpcSecrets) {
+    const secretsPayload = {};
+    if (kekHex) secretsPayload.superdex_kek = kekHex;
+    if (rpcSecrets) {
+      secretsPayload.superdex_rpc = typeof rpcSecrets === 'string' ? rpcSecrets : JSON.stringify(rpcSecrets);
+    }
+    const secRes = await httpReq(`${base}/api-secrets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ container: uriTokenId, secrets: secretsPayload }),
+      timeoutMs,
+    });
+    if (secRes.statusCode < 200 || secRes.statusCode >= 300) {
+      throw new Error(`Safe Enclave secret rotation failed (HTTP ${secRes.statusCode})`);
+    }
+    secretsRotated = true;
+  }
+
+  return {
+    ok: true,
+    unlocked: true,
+    secretsRotated,
+    attestation: att,
+  };
+}
+
+async function stageUnlock(opts) {
+  if (!fs.existsSync(CLUSTER_FILE)) {
+    throw new Error(`No cluster file found at ${CLUSTER_FILE}; run --stage deploy --safe-enclave first.`);
+  }
+  const cluster = JSON.parse(fs.readFileSync(CLUSTER_FILE, 'utf8'));
+  const results = [];
+  for (const n of cluster.nodes || []) {
+    const hostUrl = n.enclaveApiUrl || `https://${n.domain}:3000`;
+    console.log(`[mainnet:unlock] Attesting & unlocking Safe Enclave node #${n.index} (${n.domain})...`);
+    const r = await attestAndUnlockSafeEnclaveNode({
+      hostUrl,
+      uriTokenId: n.uriTokenId,
+      ownerRawPrivHex: cluster.ownerRawPrivHex,
+      kekHex: n.enclaveKekHex || null,
+      requireTee: opts.requireTee,
+    });
+    if (!r.ok) {
+      console.error(`  [BLOCKED] ${n.domain} failed attestation: ${r.error}`);
+    } else {
+      console.log(`  [UNLOCKED] ${n.domain} (tee=${r.attestation.teeType}, secretsRotated=${r.secretsRotated})`);
+    }
+    results.push({ node: n.domain, ...r });
+  }
+  return results;
+}
+
 async function stageTeardown() {
   const wallets = loadWalletsOrThrow();
   if (!fs.existsSync(CLUSTER_FILE)) {
@@ -2005,6 +2178,8 @@ async function main() {
     await stagePreflight(opts);
   } else if (opts.stage === 'deploy') {
     await stageDeploy(opts);
+  } else if (opts.stage === 'unlock') {
+    await stageUnlock(opts);
   } else if (opts.stage === 'retire') {
     await stageRetire(opts);
   } else if (opts.stage === 'canary') {
@@ -2014,7 +2189,7 @@ async function main() {
   } else if (opts.stage === 'teardown') {
     await stageTeardown();
   } else {
-    throw new Error(`Unknown stage "${opts.stage}". Supported: init | preflight | deploy | retire | canary | sweep-pre-retire | teardown`);
+    throw new Error(`Unknown stage "${opts.stage}". Supported: init | preflight | deploy | unlock | retire | canary | sweep-pre-retire | teardown`);
   }
 }
 
@@ -2033,4 +2208,5 @@ module.exports = {
   generateBtcTaprootWallet,
   generateHpOwnerKeypair,
   signHpOwnerPayload,
+  attestAndUnlockSafeEnclaveNode,
 };

@@ -7,7 +7,8 @@ const { canonicalStringify } = require('./core/superdex');
 const { executeRound, loadStateOrInit, writeJsonAtomic } = require('./round');
 const { computeSrcCodeHash, verifySealedCodeHash } = require('./bridge/mesh-bridge');
 const { NplBroker } = require('./bridge/npl-bus');
-const { SuperDexLiveBridge } = require('./bridge/rpc-adapters');
+const { SuperDexLiveBridge, mergeRpcConfigSecrets } = require('./bridge/rpc-adapters');
+const { inspectKeyDirPosture, loadEnclaveRpcSecrets } = require('./crypto/enclave');
 
 const ROUND_WATCHDOG_MS = 240_000;
 const READ_QUERY_TYPES = new Set(['status', 'orderbook', 'pool', 'balance', 'vaults', 'sync_peers']);
@@ -16,17 +17,34 @@ const READ_QUERY_TYPES = new Set(['status', 'orderbook', 'pool', 'balance', 'vau
  * Resolves per-node secret (`keyDir`) and local daemon cache (`cacheDir`) directories
  * strictly OUTSIDE HotPocket's FUSE `contract_fs` mount so per-node secrets never
  * enter consensus state hashing (`stateHash`).
+ *
+ * On Safe Enclave hosts deployed with `--vol--keys`, automatically prefers the
+ * isolated Docker volume `/keys` (outside the `/contract` host bind-mount).
  */
-function resolveRuntimeDirs(stateDir) {
+function resolveRuntimeDirs(stateDir, { isolatedVolumeDir = '/keys', preferIsolatedVolume = false } = {}) {
   let defaultRoot;
   const marker = `${path.sep}contract_fs${path.sep}`;
-  if (stateDir.includes(marker)) {
+  const inContractFs = stateDir.includes(marker);
+  if (inContractFs) {
     defaultRoot = stateDir.split(marker)[0];
   } else {
     defaultRoot = path.resolve(stateDir, '..');
   }
+
+  let resolvedKeyDir = process.env.SUPERDEX_KEY_DIR || null;
+  if (!resolvedKeyDir && (inContractFs || preferIsolatedVolume) && isolatedVolumeDir) {
+    try {
+      if (fs.existsSync(isolatedVolumeDir)) {
+        fs.accessSync(isolatedVolumeDir, fs.constants.W_OK);
+        resolvedKeyDir = isolatedVolumeDir;
+      }
+    } catch {
+      resolvedKeyDir = null;
+    }
+  }
+
   return {
-    keyDir: process.env.SUPERDEX_KEY_DIR || path.join(defaultRoot, 'keys'),
+    keyDir: resolvedKeyDir || path.join(defaultRoot, 'keys'),
     cacheDir: process.env.SUPERDEX_CACHE_DIR || path.join(defaultRoot, 'cache'),
   };
 }
@@ -70,6 +88,7 @@ function handleReadRequest(state, config, req, codeHash = null, extra = {}) {
       quarantinedSigners: state.quarantinedUntilRound,
       heir: state.heir,
       lastWillActive: state.lastWillActive,
+      safeEnclave: extra.safeEnclave || null,
       codeHash,
     };
   }
@@ -117,6 +136,7 @@ function handleReadRequest(state, config, req, codeHash = null, extra = {}) {
       availableAdaUtxoShards: availAdaUtxos.length,
       activeDepositIntentsCount: Object.keys(state.depositIntents || {}).length,
       delayedWithdrawalsCount: (state.delayedWithdrawals || []).length,
+      safeEnclave: extra.safeEnclave || null,
     };
   }
   return { ok: false, error: `unsupported_read_query:${type}` };
@@ -268,7 +288,16 @@ async function runHotPocketRound(ctx, {
     nodePublicKey: ctx.publicKey ? String(ctx.publicKey).toLowerCase() : null,
     lclSeqNo: Number(ctx.lclSeqNo || 0),
     unlSize: ctx.unl && typeof ctx.unl.list === 'function' ? ctx.unl.list().length : null,
+    safeEnclave: inspectKeyDirPosture(resolvedKeyDir, config.safeEnclave || {}),
   };
+
+  // hpcore-0.6.6 consensus_fallback execution: cluster stalled below quorum — heal peers & return without mutating state.json!
+  if (ctx.mode === 'consensus_fallback') {
+    const nonConsensusRounds = Number(ctx.nonConsensusRounds ?? ctx.non_consensus_rounds ?? 0);
+    await ensureGenesisMeshPeers(ctx, config, resolvedKeyDir, { force: true }).catch(() => {});
+    logger(`consensus_fallback lcl=${ctx.lclSeqNo} non_consensus_rounds=${nonConsensusRounds}`);
+    return { fallback: true, nonConsensusRounds };
+  }
 
   // Collect connected users sorted deterministically by publicKey
   const users = (ctx.users ? ctx.users.list() : [])
@@ -529,10 +558,13 @@ async function startHotPocketContract() {
   const stateDir = process.cwd();
   const { keyDir, cacheDir } = resolveRuntimeDirs(stateDir);
 
+  const rpcSecrets = loadEnclaveRpcSecrets(config.safeEnclave?.rpcSecretsPath || null);
+  const mergedRpcConfig = mergeRpcConfigSecrets(config.rpc || {}, rpcSecrets, process.env);
+
   const bridge = new SuperDexLiveBridge({
     keyDir,
     cacheDir,
-    rpcConfig: config.rpc || {},
+    rpcConfig: mergedRpcConfig,
     timeoutMs: Number(config.nplTimeoutMs ?? 4000),
   });
 

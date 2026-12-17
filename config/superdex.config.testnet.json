@@ -129,6 +129,11 @@
   "streamMaxSlices": 100,
   "streamIntervalRounds": 1,
   "streamMaxConsecutiveSkips": 3,
+  "safeEnclave": {
+    "requireKek": false,
+    "kekPath": "/run/secrets/superdex_kek",
+    "rpcSecretsPath": "/run/secrets/superdex_rpc"
+  },
   "nplTimeoutMs": 6000,
   "rpc": {
     "pollEveryRounds": 2,

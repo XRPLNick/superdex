@@ -7,6 +7,7 @@ const matcher = require('./core/matcher');
 const vaults = require('./core/vaults');
 const superdex = require('./core/superdex');
 const frost = require('./crypto/frost');
+const enclave = require('./crypto/enclave');
 const bitcoinTaproot = require('./chains/bitcoin-taproot');
 const txCodecs = require('./chains/tx-codecs');
 const nplVote = require('./bridge/npl-vote');
@@ -32,6 +33,7 @@ module.exports = {
   vaults,
   superdex,
   frost,
+  enclave,
   bitcoinTaproot,
   txCodecs,
   nplVote,

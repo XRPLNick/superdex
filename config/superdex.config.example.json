@@ -129,5 +129,10 @@
   "streamMaxSlices": 100,
   "streamIntervalRounds": 1,
   "streamMaxConsecutiveSkips": 3,
+  "safeEnclave": {
+    "requireKek": false,
+    "kekPath": "/run/secrets/superdex_kek",
+    "rpcSecretsPath": "/run/secrets/superdex_rpc"
+  },
   "expectedCodeHash": null
 }

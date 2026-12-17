@@ -16,6 +16,7 @@ const {
   loadKeyShare,
   selectRotatedQuorum,
 } = require('../crypto/frost');
+const { writeSealedJsonAtomic, readSealedJson } = require('../crypto/enclave');
 const {
   buildCsvRecoveryScript,
   computeTapLeafHash,
@@ -151,15 +152,15 @@ function bftAgree(votes, threshold) {
 // ---------------------------------------------------------------------------
 // Per-Node Local L1 MultiSign Ed25519 Key (0o600 outside consensus stateDir)
 // ---------------------------------------------------------------------------
-function ensureLocalL1Signer(keyDir) {
+function ensureLocalL1Signer(keyDir, enclaveOpts = {}) {
   fs.mkdirSync(keyDir, { recursive: true, mode: 0o700 });
   const file = path.join(keyDir, 'l1-signer.json');
-  if (fs.existsSync(file)) {
-    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const existing = readSealedJson(file, { ...enclaveOpts, expectedLabel: 'l1-signer.json' });
+  if (existing) {
     return {
-      ...raw,
-      privKey: Buffer.from(raw.privKeyHex, 'hex'),
-      pubKey: Buffer.from(raw.pubKeyHex, 'hex'),
+      ...existing,
+      privKey: Buffer.from(existing.privKeyHex, 'hex'),
+      pubKey: Buffer.from(existing.pubKeyHex, 'hex'),
     };
   }
   const privKey = crypto.randomBytes(32);
@@ -170,10 +171,7 @@ function ensureLocalL1Signer(keyDir) {
     xrplAccount: deriveClassicAddressFromEd25519Pub(pubKey),
     stellarAddress: encodeStellarPublicKey(pubKey),
   };
-  const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(record, null, 2), { mode: 0o600 });
-  fs.chmodSync(tmp, 0o600);
-  fs.renameSync(tmp, file);
+  writeSealedJsonAtomic(file, record, { ...enclaveOpts, label: 'l1-signer.json' });
   return { ...record, privKey, pubKey };
 }
 
@@ -318,15 +316,16 @@ async function runLiveFrostDkgOverNpl({
  * in `keyDir` (strictly outside HotPocket's consensus `stateDir`).
  */
 async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, timeoutMs = 5000 }) {
-  const l1Signer = ensureLocalL1Signer(keyDir);
+  const enclaveOpts = config?.safeEnclave && typeof config.safeEnclave === 'object' ? { ...config.safeEnclave } : {};
+  const l1Signer = ensureLocalL1Signer(keyDir, enclaveOpts);
   const membersHash = membersDigest(broker.members, config);
   const rawThreshold = Number(config.quorumThreshold ?? Math.max(2, Math.ceil((2 * broker.members.length) / 3)));
   const threshold = Math.min(broker.members.length, Math.max(1, rawThreshold));
   const metaFile = path.join(keyDir, 'cluster-meta.json');
 
-  let btcPkg = loadKeyShare(keyDir, 'btc-schnorr.json');
-  let edPkg = loadKeyShare(keyDir, 'ed25519.json');
-  let meta = fs.existsSync(metaFile) ? JSON.parse(fs.readFileSync(metaFile, 'utf8')) : null;
+  let btcPkg = loadKeyShare(keyDir, 'btc-schnorr.json', enclaveOpts);
+  let edPkg = loadKeyShare(keyDir, 'ed25519.json', enclaveOpts);
+  let meta = readSealedJson(metaFile, { ...enclaveOpts, expectedLabel: 'cluster-meta.json' });
   const localReady = Boolean(btcPkg && edPkg && meta && meta.membersHash === membersHash);
 
   const statusVotes = await broker.vote(
@@ -476,8 +475,8 @@ async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, timeoutMs =
     ADA: adaVaultAddress,
   };
 
-  saveKeyShareAtomic(keyDir, 'btc-schnorr.json', btcPkg);
-  saveKeyShareAtomic(keyDir, 'ed25519.json', edPkg);
+  saveKeyShareAtomic(keyDir, 'btc-schnorr.json', btcPkg, enclaveOpts);
+  saveKeyShareAtomic(keyDir, 'ed25519.json', edPkg, enclaveOpts);
   const nextMeta = {
     membersHash,
     threshold,
@@ -487,9 +486,7 @@ async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, timeoutMs =
     adaAddressHex,
     peerL1Signers,
   };
-  const tmpMeta = `${metaFile}.${process.pid}.tmp`;
-  fs.writeFileSync(tmpMeta, JSON.stringify(nextMeta, null, 2), { mode: 0o600 });
-  fs.renameSync(tmpMeta, metaFile);
+  writeSealedJsonAtomic(metaFile, nextMeta, { ...enclaveOpts, label: 'cluster-meta.json' });
 
   return {
     ready: true,

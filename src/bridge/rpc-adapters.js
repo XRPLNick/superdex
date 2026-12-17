@@ -119,10 +119,34 @@ async function jsonRpcCall(urlStr, method, params, { authHeader = null, timeoutM
 function isLocalDaemonUrl(urlStr) {
   try {
     const host = new URL(urlStr).hostname.toLowerCase();
-    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]' || host.endsWith('.local');
   } catch {
     return false;
   }
+}
+
+/**
+ * Deep-merges node-local `/run/secrets/superdex_rpc` overrides into `baseRpc` in RAM
+ * without ever mutating `config` inside HotPocket's replicated `contract_fs`.
+ */
+function mergeRpcConfigSecrets(baseRpc = {}, secretRpc = {}, env = process.env) {
+  const out = JSON.parse(JSON.stringify(baseRpc || {}));
+  if (secretRpc && typeof secretRpc === 'object' && !Array.isArray(secretRpc)) {
+    for (const [k, v] of Object.entries(secretRpc)) {
+      if (k === 'useHostXahauLocal') continue;
+      if (v && typeof v === 'object' && !Array.isArray(v) && out[k] && typeof out[k] === 'object' && !Array.isArray(out[k])) {
+        out[k] = { ...out[k], ...v };
+      } else {
+        out[k] = v;
+      }
+    }
+  }
+  if (secretRpc?.useHostXahauLocal === true && env?.XAHAU_NODE && isLocalDaemonUrl(env.XAHAU_NODE)) {
+    out.xah = out.xah || {};
+    const existing = normalizeEndpointList(out.xah.rpcUrls, out.xah.rpcUrl);
+    out.xah.rpcUrls = normalizeEndpointList([env.XAHAU_NODE, ...existing], null);
+  }
+  return out;
 }
 
 /**
@@ -2309,6 +2333,7 @@ module.exports = {
   httpRequest,
   jsonRpcCall,
   isLocalDaemonUrl,
+  mergeRpcConfigSecrets,
   normalizeEndpointList,
   crossVerifyEndpoints,
   resolveCanonicalIntentResults,

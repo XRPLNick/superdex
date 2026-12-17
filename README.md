@@ -53,7 +53,8 @@ The entire exchange executes inside a single deterministic HotPocket round loop 
 | **Streaming Sub-Swaps** | Splits large trades across consecutive deterministic HotPocket rounds to cut slip fees and let arbitrageurs rebalance pools between sub-swaps. |
 | **Zero-Backend SDK & Web Terminal** | Browser + Node ES2020 SDK ([`sdk/superdex-client.js`](sdk/superdex-client.js)) and static Swiss-Modernist terminal ([`web/index.html`](web/index.html)) with direct multi-validator `wss://` BFT quorum reads, client-side Ed25519 signing, and native wallet deep-link URIs for all 9 L1 chains. |
 | **Threshold FROST & MultiSig** | RFC 9591 `schnorr_FROST` (`BTC`/`LTC` Taproot `P2TR`) and `ed25519_FROST` (`SOL`, `ALGO`, `NEAR`, `ADA`) with per-share `FROST.verifyShare` blame, automatic quarantine, and deterministic `(lclSeqNo + attempt)` signer rotation. |
-| **Local-First Multi-Provider Quorum** | Prioritizes `127.0.0.1` / `localhost` Sovereign Mesh daemons ahead of public RPC failovers and supports multi-endpoint cross-verification (`crossVerifyEndpoints`) so no single public RPC provider can forge L1 state. |
+| **Safe Enclave & `hpcore-0.6.6`** | Envelope-encrypts FROST & L1 key shares at rest (`AES-256-GCM` + `HKDF-SHA256`) using Docker Swarm `/run/secrets/superdex_kek` inside an isolated `--vol--keys` volume, verifies RSA-PSS `hostHardening` Integrity Checks (pinned AppArmor SHA-256 + `ptrace_scope=3` + optional SEV-SNP/TDX) before libsodium `crypto_box_seal_open` Swarm unlock, and handles `hpcore-0.6.6` `consensus_fallback` safely. |
+| **Local-First Multi-Provider Quorum** | Prioritizes `127.0.0.1` / `localhost` / `*.local` (`xahau.local`, `xrpl.local`) daemons and node-local `/run/secrets/superdex_rpc` credentials ahead of public RPC failovers, with multi-endpoint cross-verification (`crossVerifyEndpoints`). |
 | **Deposit Intents & Token Guards** | Signed `register_deposit_intent` one-time fallback supports memo-less `BTC`/`LTC`/`NEAR` wallets cleanly; strict `mint`, `asaId`, `tokenContract`, and `issuer` verification defeats spoofed stablecoin deposits and XRPL `tfPartialPayment` attacks. |
 | **Zero Oracles, Zero HTTP** | Prices strictly from capital-committed CLOB orders and AMM reserves after L1 confirmation; zero `http.createServer` or `net.createServer` listeners anywhere in `src/`. |
 | **TVL, Velocity & 7-Day Succession** | Enforces hard `maxVaultTvl` auto-refunds, a sliding `20%/hr` (`maxHourlyOutflowBps`) outbound circuit breaker, UTXO self-change replay defense (`BTC`/`LTC`/`ADA`), and immutable quorum-voted **7-day opt-out `Heir` succession**. |
@@ -93,7 +94,7 @@ Full verification walkthrough and secret-free JSON receipts: [docs/proof.md](doc
 
 ```bash
 npm install
-npm test                  # 37/37 unit, 9-chain crypto, multi-hop, SDK, red-team & HotPocket runtime tests
+npm test                  # 42/42 unit, 9-chain crypto, Safe Enclave, multi-hop, SDK, red-team & HotPocket tests
 npm run demo              # End-to-end 5-of-7 deterministic simulation
 npm run build:sashimono   # Sealed Node-20 bundle + deterministic Sashimono bundle.zip
 npm run build:web         # Zero-Node-polyfill browser bundle -> web/superdex-browser.js
@@ -117,14 +118,16 @@ npm run deploy:testnet:verify                           # 5-node hpcore + bitcoi
 npm run evernode:hosts -- --network mainnet --count 7   # Xahau Registry discovery + BGP ASN/subnet audit
 ```
 
-### Deploy to Evernode Mainnet
+### Deploy to Evernode Mainnet (Standard & Safe Enclave)
 
 ```bash
-npm run mainnet:init       # Generate local wallets & ASN-diverse host plan (gitignored output)
-npm run mainnet:preflight  # Verify balances, trust lines, host diversity & bundle SHA-256
-npm run mainnet:deploy     # Lease Evernode Mainnet instances & lock BFT cluster
-npm run mainnet:retire     # Apply SignerListSet & permanently disable vault master keys
-npm run mainnet:teardown   # Cleanly terminate Evernode Mainnet leases & reclaim reserves
+npm run mainnet:init            # Generate local wallets & ASN-diverse host plan (gitignored output)
+npm run mainnet:preflight       # Verify balances, trust lines, host diversity & bundle SHA-256
+npm run mainnet:deploy          # Lease Evernode Mainnet instances & lock BFT cluster
+npm run mainnet:deploy:enclave  # Deploy on evrPanel Safe Enclave (hpcore-0.6.6, --seclevel--high, --vol--keys, --extend--all)
+npm run mainnet:unlock          # Verify RSA-PSS AppArmor/Yama Integrity Check, unseal SWMKEY & rotate superdex_kek
+npm run mainnet:retire          # Apply SignerListSet & permanently disable vault master keys
+npm run mainnet:teardown        # Cleanly terminate Evernode Mainnet leases & reclaim reserves
 ```
 
 ## Packages
@@ -132,12 +135,12 @@ npm run mainnet:teardown   # Cleanly terminate Evernode Mainnet leases & reclaim
 | Directory | Contents |
 |---|---|
 | [`src/core/`](src/core/) | Pure `BigInt` math (`amounts.js`), slip-based `AMM`, price-time `CLOB`, atomic multi-hop `matcher.js`, `vaults.js` (`BTC`/`LTC`/`ADA` UTXO shards, asset resolution, breakers), and deterministic `superdex.js` state machine |
-| [`src/chains/`](src/chains/) · [`src/crypto/`](src/crypto/) | BIP-341 Taproot `BTC`/`LTC` (`bitcoin-taproot.js`), Solana Legacy/SPL/ATA (`solana.js`), Algorand MsgPack/ASA (`algorand.js`), NEAR Borsh/NEP-141 (`near.js`), Conway `#6.258` CBOR (`cardano.js`), XRPL/Xahau/Stellar codecs (`tx-codecs.js`), and RFC 9591 `schnorr_FROST` + `ed25519_FROST` (`frost.js`) |
+| [`src/chains/`](src/chains/) · [`src/crypto/`](src/crypto/) | BIP-341 Taproot `BTC`/`LTC` (`bitcoin-taproot.js`), Solana Legacy/SPL/ATA (`solana.js`), Algorand MsgPack/ASA (`algorand.js`), NEAR Borsh/NEP-141 (`near.js`), Conway `#6.258` CBOR (`cardano.js`), XRPL/Xahau/Stellar codecs (`tx-codecs.js`), RFC 9591 `schnorr_FROST` + `ed25519_FROST` (`frost.js`), and Safe Enclave envelope crypto + attestation (`enclave.js`) |
 | [`src/bridge/`](src/bridge/) | 9-chain NPL DKG & FROST orchestration (`npl-bus.js`, `mesh-bridge.js`), IPv4 `/16` / IPv6 `/48` / ASN quorum guard, and local-first multi-provider L1 RPC adapters (`rpc-adapters.js`) |
 | [`sdk/`](sdk/) · [`web/`](web/) | Universal browser + Node Ed25519 Client SDK & BFT quorum reader (`sdk/superdex-client.js`) and static Swiss-Modernist serverless trading terminal (`web/index.html`, `web/superdex-browser.js`) |
 | [`config/`](config/) · [`scripts/`](scripts/) | Hardened `hp.cfg.override`, 9-chain / 15-asset config templates, deterministic contract bundler (`build-contract.js`), and browser bundler (`build-web.js`) |
 | [`deploy/`](deploy/) | Local Podman `hpcore`, Testnet compose stack, Sashimono bundler, master-key retirement, and Mainnet lifecycle runners |
-| [`sim/`](sim/) · [`test/`](test/) | 5-of-7 in-process cluster simulator (`npm run demo`) and 37-test unit, 9-chain crypto, multi-hop, SDK, and red-team regression suite (`npm test`) |
+| [`sim/`](sim/) · [`test/`](test/) | 5-of-7 in-process cluster simulator (`npm run demo`) and 42-test unit, 9-chain crypto, Safe Enclave, multi-hop, SDK, and red-team regression suite (`npm test`) |
 | [`proofs/`](proofs/) · [`docs/`](docs/) | Machine-readable Mainnet receipts, verification guide ([docs/proof.md](docs/proof.md)), and Swiss-Modernist brand assets ([docs/brand/](docs/brand/)) |
 
 ## Documentation
@@ -151,7 +154,7 @@ npm run mainnet:teardown   # Cleanly terminate Evernode Mainnet leases & reclaim
 | [Hardened HotPocket Config](config/hp.cfg.override) | Private NPL & consensus P2P lockdown (`msg_forwarding: false`, `peer_discovery.enabled: false`, rate limits) |
 
 > [!WARNING]
-> **Experimental Research Software & Honest Security Bound** — SuperDex has **not** undergone a formal third-party security audit and was verified live using micro-TVL canary funds. Native L1 threshold custody (`4-of-5` / `5-of-7`) depends on an honest majority of independent Evernode validators: `maxVaultTvl`, `maxHourlyOutflowBps`, `OP_CSV` recovery leaves, and strict ASN/subnet diversity contain blast radius, but cannot prevent a colluding supermajority (`>= M` of `N` hosts). Size `maxVaultTvl` conservatively and never deposit funds you cannot afford to lose.
+> **Experimental Research Software & Honest Security Bound** — SuperDex has **not** undergone a formal third-party security audit and was verified live using micro-TVL canary funds. Native L1 threshold custody (`4-of-5` / `5-of-7`) depends on an honest majority of independent Evernode validators: `maxVaultTvl`, `maxHourlyOutflowBps`, `OP_CSV` recovery leaves, and strict ASN/subnet diversity contain blast radius, and evrPanel Safe Enclave (`authz.py`, AppArmor/Yama `ptrace_scope=3`, Swarm `--autolock`, and `/run/secrets/superdex_kek` envelope sealing) closes casual/remote host-admin snooping — while full protection against adversarial bare-metal/hypervisor root access additionally requires hardware Confidential Compute (`AMD SEV-SNP` / `Intel TDX`, enforceable via `--require-tee`). Size `maxVaultTvl` conservatively and never deposit funds you cannot afford to lose.
 
 ## License
 
