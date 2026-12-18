@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SuperDex — Autonomous 9-Chain Native BFT Terminal</title>
+  <title>SuperDex — Autonomous 10-Chain Native BFT Terminal</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Crect width='128' height='128' rx='24' fill='%23080B10'/%3E%3Cpath d='M83.94 32.75L73.05 21.86A14.20 14.20 0 0 0 52.97 21.86L35.72 39.11A14.20 14.20 0 0 0 35.72 59.19L64.99 88.47L74.61 78.85L46.89 51.13A2.80 2.80 0 0 1 46.89 47.17L61.03 33.03A2.80 2.80 0 0 1 64.99 33.03L74.32 42.36Z' fill='%23F8FAFC'/%3E%3Cpath d='M44.06 95.25L54.95 106.14A14.20 14.20 0 0 0 75.03 106.14L92.28 88.89A14.20 14.20 0 0 0 92.28 68.81L63.01 39.53L53.39 49.15L81.11 76.87A2.80 2.80 0 0 1 81.11 80.83L66.97 94.97A2.80 2.80 0 0 1 63.01 94.97L53.68 85.64Z' fill='%2310B981'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
@@ -18,14 +18,14 @@
         </svg>
         <div class="brand-text">
           <span class="brand-wordmark">SuperDex</span>
-          <span class="brand-kicker">9 NATIVE L1s · 15 COMPLIANT ASSETS · ZERO-BACKEND BFT</span>
+          <span class="brand-kicker">10 NATIVE L1s · 16 ASSETS · ZERO-BACKEND BFT</span>
         </div>
       </div>
 
       <div class="mode-switch" role="tablist" aria-label="Execution Mode">
         <button id="btn-mode-sandbox" class="mode-btn active" type="button" role="tab" aria-selected="true">
           <span class="status-dot emerald"></span>
-          9-Chain BFT Sandbox
+          10-Chain BFT Sandbox
         </button>
         <button id="btn-mode-live" class="mode-btn" type="button" role="tab" aria-selected="false">
           <span class="status-dot muted" id="live-status-dot"></span>
@@ -92,7 +92,8 @@ wss://node-5.superdex.evernode.local:8081</textarea>
 
         <!-- Preset Multi-Hop Routes -->
         <div class="preset-strip" id="preset-strip" aria-label="Quick multi-hop routes">
-          <button type="button" class="preset-chip active" data-from="EVR" data-to="USDC_SOL" data-amount="5000">EVR → BTC → USDC_SOL</button>
+          <button type="button" class="preset-chip active" data-from="XMR" data-to="RLUSD" data-amount="10">XMR → BTC → RLUSD</button>
+          <button type="button" class="preset-chip" data-from="EVR" data-to="USDC_SOL" data-amount="5000">EVR → BTC → USDC_SOL</button>
           <button type="button" class="preset-chip" data-from="EVR" data-to="RLUSD" data-amount="5000">EVR → BTC → RLUSD</button>
           <button type="button" class="preset-chip" data-from="XRP" data-to="XLM" data-amount="1000">XRP → ADA → XLM</button>
           <button type="button" class="preset-chip" data-from="LTC" data-to="RLUSD" data-amount="10">LTC → BTC → RLUSD</button>

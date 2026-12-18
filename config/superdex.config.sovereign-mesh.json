@@ -4,6 +4,7 @@
   "quorumSize": 7,
   "btcNetwork": "mainnet",
   "ltcNetwork": "mainnet",
+  "xmrNetwork": "mainnet",
   "adaNetwork": "mainnet",
   "ilpAddressPrefix": "g.superdex",
   "ilpDefaultAsset": "XAH",
@@ -13,6 +14,7 @@
   "assets": {
     "BTC": { "chain": "BTC", "decimals": 8, "maxVaultTvl": "5000000000", "minFreeOutflowAtomic": "5000000" },
     "LTC": { "chain": "LTC", "decimals": 8, "maxVaultTvl": "250000000000", "minFreeOutflowAtomic": "50000000" },
+    "XMR": { "chain": "XMR", "decimals": 12, "maxVaultTvl": "1000000000000000", "minFreeOutflowAtomic": "5000000000000" },
     "SOL": { "chain": "SOL", "decimals": 9, "maxVaultTvl": "10000000000000", "minFreeOutflowAtomic": "2000000000" },
     "ALGO": { "chain": "ALGO", "decimals": 6, "maxVaultTvl": "10000000000000", "minFreeOutflowAtomic": "2000000000" },
     "NEAR": { "chain": "NEAR", "decimals": 8, "maxVaultTvl": "10000000000000", "minFreeOutflowAtomic": "2000000000" },
@@ -71,6 +73,7 @@
   "confirmations": {
     "BTC": { "standard": 3, "whale": 6, "whaleThresholdAtomic": "100000000" },
     "LTC": { "standard": 6, "whale": 12, "whaleThresholdAtomic": "5000000000" },
+    "XMR": { "standard": 10, "whale": 10, "whaleThresholdAtomic": "50000000000000" },
     "SOL": { "standard": 1, "whale": 1, "whaleThresholdAtomic": "0" },
     "ALGO": { "standard": 1, "whale": 1, "whaleThresholdAtomic": "0" },
     "NEAR": { "standard": 1, "whale": 1, "whaleThresholdAtomic": "0" },
@@ -101,6 +104,11 @@
     "USDC_SOL/USDC_ALGO",
     "EURC_SOL/USDC_SOL",
     "LTC/BTC",
+    "XMR/BTC",
+    "XMR/RLUSD",
+    "XMR/USDC_SOL",
+    "XMR/XRP",
+    "EVR/XMR",
     "ALGO/USDC_ALGO",
     "ALGO/XRP",
     "NEAR/USDC_SOL"
@@ -118,7 +126,8 @@
     },
     "ada": { "koiosUrls": ["http://127.0.0.1:8053/api/v1"], "cardanoNodePort": 3001 },
     "sol": { "rpcUrls": ["http://127.0.0.1:8899"] },
-    "near": { "rpcUrls": ["http://127.0.0.1:3030"] }
+    "near": { "rpcUrls": ["http://127.0.0.1:3030"] },
+    "xmr": { "rpcUrls": ["http://127.0.0.1:18081"] }
   },
   "ammBaseFeeBps": 15,
   "protocolTreasuryShareBps": 2000,
@@ -137,6 +146,11 @@
   "adaFeePerByteLovelace": 45,
   "adaTargetUtxoShards": 4,
   "adaMinShardLovelace": 5000000,
+  "xmrFeePerBytePiconero": 20000,
+  "xmrFeeQuantizationMask": 10000,
+  "xmrTargetOutputShards": 4,
+  "xmrMinShardPiconero": "100000000000",
+  "xmrDustLimitPiconero": "1000000",
   "heirNoticeWindowMs": 604800000,
   "lastWillTriggerLedgers": 1800,
   "leaseRenewalThresholdLedgers": 7200,

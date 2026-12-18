@@ -14,8 +14,68 @@
  */
 
 const { ed25519 } = require('@noble/curves/ed25519.js');
+const { keccak_256 } = require('@noble/hashes/sha3.js');
 
-const SUPPORTED_CHAINS = ['BTC', 'LTC', 'SOL', 'ALGO', 'NEAR', 'ADA', 'XRP', 'XAH', 'XLM'];
+const SUPPORTED_CHAINS = ['BTC', 'LTC', 'XMR', 'SOL', 'ALGO', 'NEAR', 'ADA', 'XRP', 'XAH', 'XLM'];
+
+const XMR_B58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+const XMR_DECODED_BLOCK_SIZES = { 0: 0, 2: 1, 3: 2, 5: 3, 6: 4, 7: 5, 9: 6, 10: 7, 11: 8 };
+const XMR_VALID_PREFIXES = new Set([18, 19, 42, 24, 25, 36, 53, 54, 63]);
+const XMR_INTEGRATED_PREFIXES = new Set([19, 25, 54]);
+
+/**
+ * Browser-safe (zero Node Buffer) Monero CryptoNote Base58 + Keccak-256 checksum
+ * and Ed25519 curve-point validator (`4...`/`8...` Mainnet, `5...`/`7...` Stagenet, `9...`/`B...` Testnet).
+ */
+function isValidMoneroAddress(address) {
+  try {
+    const s = String(address || '').trim();
+    if (s.length < 95 || s.length > 106) return false;
+    const chunks = [];
+    let totalLen = 0;
+    for (let off = 0; off < s.length; off += 11) {
+      const blk = s.slice(off, Math.min(off + 11, s.length));
+      const outLen = XMR_DECODED_BLOCK_SIZES[blk.length];
+      if (outLen === undefined) return false;
+      let num = 0n;
+      for (let i = 0; i < blk.length; i++) {
+        const digit = XMR_B58_ALPHABET.indexOf(blk[i]);
+        if (digit < 0) return false;
+        num = num * 58n + BigInt(digit);
+      }
+      if (num > ((1n << BigInt(outLen * 8)) - 1n)) return false;
+      const bytes = new Uint8Array(outLen);
+      for (let i = outLen - 1; i >= 0; i--) {
+        bytes[i] = Number(num & 0xffn);
+        num >>= 8n;
+      }
+      chunks.push(bytes);
+      totalLen += outLen;
+    }
+    const raw = new Uint8Array(totalLen);
+    let p = 0;
+    for (const c of chunks) {
+      raw.set(c, p);
+      p += c.length;
+    }
+    if (raw.length < 69) return false;
+    const payload = raw.subarray(0, raw.length - 4);
+    const checksum = raw.subarray(raw.length - 4);
+    const expected = keccak_256(payload);
+    for (let i = 0; i < 4; i++) {
+      if (checksum[i] !== expected[i]) return false;
+    }
+    const prefix = payload[0];
+    if (!XMR_VALID_PREFIXES.has(prefix)) return false;
+    const expectedBodyLen = XMR_INTEGRATED_PREFIXES.has(prefix) ? 73 : 65;
+    if (payload.length !== expectedBodyLen) return false;
+    ed25519.Point.fromBytes(payload.subarray(1, 33));
+    ed25519.Point.fromBytes(payload.subarray(33, 65));
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 const SUPERDEX_COMPLIANT_CATALOG = {
   BTC: {
@@ -37,6 +97,16 @@ const SUPERDEX_COMPLIANT_CATALOG = {
     finality: '6 confs (12 whale)',
     badges: ['CFTC Commodity', 'P2TR Taproot', 'U.S. Compliant'],
     memoMode: 'OP_RETURN / Intent',
+  },
+  XMR: {
+    symbol: 'XMR',
+    name: 'Monero',
+    chain: 'XMR',
+    decimals: 12,
+    custody: 'RFC 9591 ed25519_FROST (CLSAG + Bulletproofs+)',
+    finality: '10 confs (~20m RingCT)',
+    badges: ['RingCT Privacy', 'FROST-CLSAG', 'Bulletproofs+'],
+    memoMode: 'Subaddress (8...) Intent',
   },
   SOL: {
     symbol: 'SOL',
@@ -397,6 +467,23 @@ function buildL1DepositUri({
     };
   }
 
+  if (normChain === 'XMR') {
+    const qs = new URLSearchParams();
+    if (amt) qs.set('tx_amount', amt);
+    qs.set('recipient_name', 'SuperDex Vault');
+    if (cleanMemo) qs.set('tx_description', cleanMemo);
+    return {
+      chain: 'XMR',
+      uri: `monero:${addr}?${qs.toString()}`,
+      vaultAddress: addr,
+      memo: cleanMemo,
+      memoHex,
+      supportsNativeMemoInUri: false,
+      intentRecommended: true,
+      note: 'Call signed register_deposit_intent (chain: "XMR") to receive a dedicated 8... subaddress, then send XMR (10-conf RingCT finality).',
+    };
+  }
+
   if (normChain === 'SOL') {
     const qs = new URLSearchParams();
     if (amt) qs.set('amount', amt);
@@ -691,5 +778,6 @@ module.exports = {
   buildSwapMemo,
   buildCreditMemo,
   buildL1DepositUri,
+  isValidMoneroAddress,
   SuperDexQuorumClient,
 };

@@ -5,6 +5,7 @@ const PRICE_SCALE = 10n ** 12n;
 const DEFAULT_ASSETS = {
   BTC: { chain: 'BTC', decimals: 8 },
   LTC: { chain: 'LTC', decimals: 8 },
+  XMR: { chain: 'XMR', decimals: 12 },
   SOL: { chain: 'SOL', decimals: 9 },
   ALGO: { chain: 'ALGO', decimals: 6 },
   NEAR: { chain: 'NEAR', decimals: 8 },

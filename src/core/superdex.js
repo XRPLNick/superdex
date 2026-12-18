@@ -40,7 +40,12 @@ const {
   recordConfirmedAdaUtxo,
   selectAdaUtxosForPayout,
   buildAdaSweepSelection,
+  recordConfirmedXmrOutput,
+  matureXmrChangeOutput,
+  selectXmrOutputsForPayout,
+  buildXmrSweepSelection,
 } = require('./vaults');
+const { decodeMoneroAddress } = require('../chains/monero');
 const { verifyPayChannelClaim, verifyEverlinkChannelBind } = require('../chains/tx-codecs');
 const {
   deserializeIlpPacket,
@@ -78,6 +83,7 @@ function createInitialState(config = {}, {
   vaultScriptPubKeyHex = null,
   vaultLtcScriptPubKeyHex = null,
   vaultAdaAddressHex = null,
+  xmrSubaddressPool = {},
   signerList = null,
 } = {}) {
   return {
@@ -88,10 +94,12 @@ function createInitialState(config = {}, {
     nextOrderSeq: 0,
     nextIntentSeq: 0,
     nextStreamSeq: 0,
+    nextXmrSubaddrMinor: 1,
     vaultAddresses: { ...vaultAddresses },
     vaultScriptPubKeyHex: vaultScriptPubKeyHex ? vaultScriptPubKeyHex.toLowerCase() : null,
     vaultLtcScriptPubKeyHex: vaultLtcScriptPubKeyHex ? vaultLtcScriptPubKeyHex.toLowerCase() : null,
     vaultAdaAddressHex: vaultAdaAddressHex ? vaultAdaAddressHex.toLowerCase() : null,
+    xmrSubaddressPool: { ...xmrSubaddressPool },
     signerList: signerList ? { ...signerList } : null,
     vaultTotals: {},
     balances: {},
@@ -105,6 +113,7 @@ function createInitialState(config = {}, {
     btcUtxos: {},
     ltcUtxos: {},
     adaUtxos: {},
+    xmrOutputs: {},
     payChannels: {},
     ilpStreams: {},
     everlinkPeers: {},
@@ -350,6 +359,48 @@ function emitOutboundPayoutOrDelay(state, config, intents, outputs, {
     return { emitted: true, intent };
   }
 
+  if (chain === 'XMR') {
+    const sel = selectXmrOutputsForPayout(state, config, {
+      recipientAddress: destAddr,
+      amountPiconero: amt,
+    });
+    if (!sel.ok) {
+      const queued = {
+        id: makeIntentId(state, 'delay-xmr'),
+        asset: 'XMR',
+        destChain: 'XMR',
+        destAddr,
+        amount: amt.toString(),
+        reason: `${reason}:${sel.error}`,
+        trader,
+        queuedAtMs: timestampMs,
+      };
+      state.delayedWithdrawals.push(queued);
+      outputs.push({ type: 'xmr_payout_deferred', id: queued.id, error: sel.error });
+      return { emitted: false, queued: true, id: queued.id };
+    }
+    if (alreadyAccountedInVault) {
+      const totalSpend = amt + BigInt(sel.feePiconero);
+      const curVault = getVaultTotal(state, 'XMR');
+      adjustVaultTotal(state, 'XMR', -(totalSpend > curVault ? curVault : totalSpend));
+    }
+    const intent = {
+      id: makeIntentId(state, 'xmr-pay'),
+      type: 'xmr_frost_payout',
+      chain: 'XMR',
+      asset: 'XMR',
+      destAddr,
+      amount: amt.toString(),
+      reason,
+      trader,
+      inputs: sel.inputs,
+      outputs: sel.outputs,
+      feePiconero: sel.feePiconero,
+    };
+    intents.push(intent);
+    return { emitted: true, intent };
+  }
+
   if (alreadyAccountedInVault) {
     adjustVaultTotal(state, asset, -amt);
   }
@@ -458,13 +509,41 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
     if (!addedAda) return;
   }
 
+  // For Monero RingCT deposits, record owned stealth enote (ignoring already-tracked self-change enotes)
+  if (chain === 'XMR') {
+    const addedXmr = recordConfirmedXmrOutput(state, {
+      txid,
+      vout,
+      globalIndex: dep.globalIndex ?? null,
+      amountPiconero: amount,
+      outPubKeyHex: dep.outPubKeyHex || '',
+      txPubKeyHex: dep.txPubKeyHex || '',
+      subaddrMajor: dep.subaddrMajor ?? 0,
+      subaddrMinor: dep.subaddrMinor ?? 0,
+      commitmentMaskHex: dep.commitmentMaskHex || null,
+      commitmentHex: dep.commitmentHex || null,
+      blockHeight,
+    });
+    if (!addedXmr) return;
+  }
+
+  // Resolve pre-registered subaddress intent (Monero) so refundAddr is available even on cap/wind-down refunds
+  const xmrSubIntentKey =
+    chain === 'XMR' && Number(dep.subaddrMinor || 0) > 0
+      ? `XMR:subaddr:${Number(dep.subaddrMinor)}`
+      : null;
+  const xmrSubReg = xmrSubIntentKey && state.depositIntents?.[xmrSubIntentKey]
+    ? state.depositIntents[xmrSubIntentKey]
+    : null;
+  const effectiveSender = senderAddr || xmrSubReg?.refundAddr || null;
+
   // Pause new deposits during Heir opt-out window or Last Will wind-down
   if ((state.heir && state.heir.status !== 'cancelled') || state.lastWillActive) {
-    if (senderAddr) {
+    if (effectiveSender) {
       emitOutboundPayoutOrDelay(state, config, intents, outputs, {
         asset,
         destChain: chain,
-        destAddr: senderAddr,
+        destAddr: effectiveSender,
         amount,
         timestampMs: round.timestampMs,
         reason: 'refund_winddown_active',
@@ -479,11 +558,11 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
   // Enforce hard maxVaultTvl cap (refund excess without inflating vault risk)
   const capCheck = checkVaultDepositCap(state, config, asset, amount);
   if (!capCheck.allowed) {
-    if (senderAddr) {
+    if (effectiveSender) {
       emitOutboundPayoutOrDelay(state, config, intents, outputs, {
         asset,
         destChain: chain,
-        destAddr: senderAddr,
+        destAddr: effectiveSender,
         amount,
         timestampMs: round.timestampMs,
         reason: 'refund_max_vault_tvl_exceeded',
@@ -514,22 +593,35 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
     }
   }
 
-  // Prefer inline L1 memo; fall back to one-time pre-registered hpws deposit intent for memo-less wallets (BTC/LTC/NEAR)
+  // Prefer inline L1 memo; fall back to one-time pre-registered subaddress (XMR) or sender intent (BTC/LTC/NEAR)
   let parsed = parseSuperDexMemo(memo);
+  let matchedIntent = null;
+  if (!parsed && xmrSubIntentKey && state.depositIntents?.[xmrSubIntentKey]) {
+    const reg = state.depositIntents[xmrSubIntentKey];
+    if (reg && Number(reg.expiresAtRound) >= state.lastRound) {
+      parsed = parseSuperDexMemo(reg.memo);
+      if (parsed) {
+        matchedIntent = reg;
+        delete state.depositIntents[xmrSubIntentKey];
+      }
+    }
+  }
   if (!parsed && senderAddr && state.depositIntents) {
     const intentKey = `${chain}:${senderAddr}`;
     const reg = state.depositIntents[intentKey];
     if (reg && Number(reg.expiresAtRound) >= state.lastRound) {
       parsed = parseSuperDexMemo(reg.memo);
       if (parsed) {
+        matchedIntent = reg;
         delete state.depositIntents[intentKey];
       }
     }
   }
+  const refundTarget = effectiveSender || matchedIntent?.refundAddr || null;
+  const depositTrader = matchedIntent?.trader || senderAddr || `l1:${chain}:${txid}`;
   if (!parsed) {
-    const owner = senderAddr || `l1:${chain}:${txid}`;
-    creditBalance(state, owner, asset, amount);
-    outputs.push({ type: 'deposit_credited', txid, owner, asset, amount: amount.toString() });
+    creditBalance(state, depositTrader, asset, amount);
+    outputs.push({ type: 'deposit_credited', txid, owner: depositTrader, asset, amount: amount.toString() });
     return;
   }
 
@@ -554,11 +646,11 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
       hasCandidateRoute = findCandidateSwapPaths(state, config, asset, parsed.outAsset, maxHops).length > 0;
     }
     if (!hasCandidateRoute) {
-      if (senderAddr) {
+      if (refundTarget) {
         emitOutboundPayoutOrDelay(state, config, intents, outputs, {
           asset,
           destChain: chain,
-          destAddr: senderAddr,
+          destAddr: refundTarget,
           amount,
           timestampMs: round.timestampMs,
           reason: 'refund_unsupported_pair',
@@ -574,7 +666,7 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
       state.nextStreamSeq = (state.nextStreamSeq || 0) + 1;
       const stream = enqueueStreamingSwap(state, config, {
         id: `stream-${state.nextStreamSeq}`,
-        trader: senderAddr || `l1:${txid}`,
+        trader: depositTrader,
         inputAsset: asset,
         outputAsset: parsed.outAsset,
         route: parsed.route || null,
@@ -585,7 +677,7 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
         destChain: parsed.destChain,
         destAddr: parsed.destAddr,
         refundChain: chain,
-        refundAddr: senderAddr,
+        refundAddr: refundTarget,
         fundedFromVault: true,
       });
       outputs.push({
@@ -602,7 +694,7 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
 
     // One-shot cross-chain swap (direct or multi-hop) priced STRICTLY at confirmation round (zero 0-conf free option!)
     const swapRes = executeMultiHopSwap(state, config, {
-      trader: senderAddr || `l1:${txid}`,
+      trader: depositTrader,
       inputAsset: asset,
       outputAsset: parsed.outAsset,
       route: parsed.route || null,
@@ -613,11 +705,11 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
     });
 
     if (!swapRes.ok) {
-      if (senderAddr) {
+      if (refundTarget) {
         emitOutboundPayoutOrDelay(state, config, intents, outputs, {
           asset,
           destChain: chain,
-          destAddr: senderAddr,
+          destAddr: refundTarget,
           amount,
           timestampMs: round.timestampMs,
           reason: `refund_${swapRes.error}`,
@@ -636,11 +728,11 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
     }
 
     // Refund any partial unconsumed input if liquidity ran out before remainingIn == 0
-    if (swapRes.amountInRemaining > 0n && senderAddr) {
+    if (swapRes.amountInRemaining > 0n && refundTarget) {
       emitOutboundPayoutOrDelay(state, config, intents, outputs, {
         asset,
         destChain: chain,
-        destAddr: senderAddr,
+        destAddr: refundTarget,
         amount: swapRes.amountInRemaining,
         timestampMs: round.timestampMs,
         reason: 'swap_unfilled_remainder_refund',
@@ -656,7 +748,7 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
       amount: swapRes.amountOut,
       timestampMs: round.timestampMs,
       reason: `swap_settlement:${txid}`,
-      trader: senderAddr,
+      trader: depositTrader,
       alreadyAccountedInVault: true,
     });
 
@@ -843,9 +935,31 @@ function finalizeHeirOrLastWill(state, config, intents, outputs, round) {
       }
     }
 
+    // Sweep Monero RingCT enotes directly to heir's Monero vault address
+    if (state.heir.vaultAddresses?.XMR) {
+      const xmrSweep = buildXmrSweepSelection(state, config, {
+        destinationAddress: state.heir.vaultAddresses.XMR,
+      });
+      if (xmrSweep.ok) {
+        state.vaultTotals.XMR = '0';
+        intents.push({
+          id: makeIntentId(state, 'heir-xmr-sweep'),
+          type: 'xmr_frost_sweep',
+          chain: 'XMR',
+          asset: 'XMR',
+          destAddr: state.heir.vaultAddresses.XMR,
+          amount: xmrSweep.sweepPiconero,
+          feePiconero: xmrSweep.feePiconero,
+          inputs: xmrSweep.inputs,
+          outputs: xmrSweep.outputs,
+          reason: 'heir_succession_xmr_sweep',
+        });
+      }
+    }
+
     // Sweep account-based chain vaults (tokens first so native gas coins pay L1 fees before sweeping)
     const acctAssets = Object.entries(state.vaultTotals)
-      .filter(([asset]) => asset !== 'BTC' && asset !== 'LTC' && asset !== 'ADA')
+      .filter(([asset]) => asset !== 'BTC' && asset !== 'LTC' && asset !== 'ADA' && asset !== 'XMR')
       .sort(([a], [b]) => {
         const ca = config?.assets?.[a] || {};
         const cb = config?.assets?.[b] || {};
@@ -926,6 +1040,9 @@ function processRound(prevState, config, round) {
   const state = cloneState(prevState);
   if (!state.adaUtxos) state.adaUtxos = {};
   if (!state.ltcUtxos) state.ltcUtxos = {};
+  if (!state.xmrOutputs) state.xmrOutputs = {};
+  if (!state.xmrSubaddressPool) state.xmrSubaddressPool = {};
+  if (!state.nextXmrSubaddrMinor) state.nextXmrSubaddrMinor = 1;
   if (!state.depositIntents) state.depositIntents = {};
   if (!state.ilpStreams) state.ilpStreams = {};
   if (!state.everlinkPeers) state.everlinkPeers = {};
@@ -990,6 +1107,25 @@ function processRound(prevState, config, round) {
       delete state.pendingDeposits[txKey];
       recordBoundedReplay(state.processedTxs, txKey, maxProcessedTxs);
       handleConfirmedDeposit(state, config, intents, outputs, obs, round);
+    } else if (obs.type === 'xmr_change_matured') {
+      const reqConfs = getRequiredConfirmations(config, 'XMR', obs.amountAtomic || '0');
+      const confs = Number(obs.confirmations ?? 0);
+      if (confs >= reqConfs) {
+        const matured = matureXmrChangeOutput(state, {
+          txid: obs.txid,
+          vout: obs.vout,
+          globalIndex: obs.globalIndex,
+          blockHeight: obs.blockHeight || 0,
+        });
+        if (matured) {
+          outputs.push({
+            type: 'xmr_change_matured',
+            txid: String(obs.txid).toLowerCase(),
+            vout: Number(obs.vout),
+            globalIndex: String(obs.globalIndex),
+          });
+        }
+      }
     } else if (obs.type === 'lease_status') {
       state.nodeLeases[obs.nodeId] = {
         nodeId: obs.nodeId,
@@ -1658,36 +1794,89 @@ function processRound(prevState, config, round) {
         const senderAddr = String(input.senderAddr || '').trim();
         const memo = String(input.memo || '').trim();
         if (!SUPPORTED_CHAINS.includes(chain)) throw new Error(`unsupported_chain:${chain}`);
-        if (!senderAddr || senderAddr.length < 2 || senderAddr.length > 130) throw new Error('invalid_sender_addr');
         const parsedMemo = parseSuperDexMemo(memo);
         if (!parsedMemo) throw new Error('invalid_superdex_memo');
         const ttl = Math.min(5000, Math.max(5, Number(input.ttlRounds ?? 500)));
-        const key = `${chain}:${senderAddr}`;
         // Prune expired and enforce bounded map size
         for (const [k, entry] of Object.entries(state.depositIntents)) {
           if (Number(entry?.expiresAtRound || 0) < state.lastRound) delete state.depositIntents[k];
         }
-        const keys = Object.keys(state.depositIntents);
-        const maxIntents = Number(config.maxDepositIntents ?? 2000);
-        if (keys.length >= maxIntents && !state.depositIntents[key]) {
-          keys.sort((a, b) => Number(state.depositIntents[a].registeredRound || 0) - Number(state.depositIntents[b].registeredRound || 0));
-          delete state.depositIntents[keys[0]];
+
+        // Native Monero subaddress allocation (Monero ring signatures hide sender addresses on-chain)
+        if (chain === 'XMR' && !senderAddr) {
+          let refundAddr = input.refundAddr ? String(input.refundAddr).trim() : null;
+          if (refundAddr) {
+            decodeMoneroAddress(refundAddr);
+          }
+          const poolEntries = Object.keys(state.xmrSubaddressPool || {})
+            .map((k) => Number(k))
+            .filter((n) => Number.isInteger(n) && n > 0)
+            .sort((a, b) => a - b);
+          if (poolEntries.length === 0) throw new Error('xmr_subaddress_pool_unavailable');
+          let chosenMinor = null;
+          const startMinor = Number(state.nextXmrSubaddrMinor || 1);
+          for (const m of poolEntries) {
+            if (m >= startMinor && !state.depositIntents[`XMR:subaddr:${m}`]) {
+              chosenMinor = m;
+              break;
+            }
+          }
+          if (chosenMinor === null) {
+            for (const m of poolEntries) {
+              if (!state.depositIntents[`XMR:subaddr:${m}`]) {
+                chosenMinor = m;
+                break;
+              }
+            }
+          }
+          if (chosenMinor === null) throw new Error('xmr_subaddress_pool_exhausted');
+          state.nextXmrSubaddrMinor = chosenMinor + 1;
+          const depositAddress = state.xmrSubaddressPool[String(chosenMinor)];
+          const key = `XMR:subaddr:${chosenMinor}`;
+          state.depositIntents[key] = {
+            trader: input.trader || `xmr_sub_${chosenMinor}`,
+            chain: 'XMR',
+            subaddrMinor: chosenMinor,
+            depositAddress,
+            refundAddr,
+            memo,
+            registeredRound: state.lastRound,
+            expiresAtRound: state.lastRound + ttl,
+          };
+          outputs.push({
+            type: 'deposit_intent_registered',
+            trader: input.trader || `xmr_sub_${chosenMinor}`,
+            chain: 'XMR',
+            subaddrMinor: chosenMinor,
+            depositAddress,
+            refundAddr,
+            expiresAtRound: state.lastRound + ttl,
+          });
+        } else {
+          if (!senderAddr || senderAddr.length < 2 || senderAddr.length > 130) throw new Error('invalid_sender_addr');
+          const key = `${chain}:${senderAddr}`;
+          const keys = Object.keys(state.depositIntents);
+          const maxIntents = Number(config.maxDepositIntents ?? 2000);
+          if (keys.length >= maxIntents && !state.depositIntents[key]) {
+            keys.sort((a, b) => Number(state.depositIntents[a].registeredRound || 0) - Number(state.depositIntents[b].registeredRound || 0));
+            delete state.depositIntents[keys[0]];
+          }
+          state.depositIntents[key] = {
+            trader: input.trader || senderAddr,
+            chain,
+            senderAddr,
+            memo,
+            registeredRound: state.lastRound,
+            expiresAtRound: state.lastRound + ttl,
+          };
+          outputs.push({
+            type: 'deposit_intent_registered',
+            trader: input.trader || senderAddr,
+            chain,
+            senderAddr,
+            expiresAtRound: state.lastRound + ttl,
+          });
         }
-        state.depositIntents[key] = {
-          trader: input.trader || senderAddr,
-          chain,
-          senderAddr,
-          memo,
-          registeredRound: state.lastRound,
-          expiresAtRound: state.lastRound + ttl,
-        };
-        outputs.push({
-          type: 'deposit_intent_registered',
-          trader: input.trader || senderAddr,
-          chain,
-          senderAddr,
-          expiresAtRound: state.lastRound + ttl,
-        });
       } else if (input.action === 'withdraw') {
         const amt = toBigInt(input.amount, 'withdrawAmount');
         debitBalance(state, input.trader, input.asset, amt);
@@ -1890,6 +2079,44 @@ function processRound(prevState, config, round) {
         } else if (r.status === 'rejected_pre_broadcast') {
           for (const inp of r.inputs || []) {
             if (next.adaUtxos[inp.key]) next.adaUtxos[inp.key].status = 'available';
+          }
+        }
+      }
+
+      if (r.type === 'xmr_frost_payout' || r.type === 'xmr_frost_sweep') {
+        if (!next.xmrOutputs) next.xmrOutputs = {};
+        if (r.status === 'submitted' || r.status === 'confirmed') {
+          for (const inp of r.inputs || []) {
+            if (next.xmrOutputs[inp.key]) next.xmrOutputs[inp.key].status = 'spent';
+          }
+          const changeOutputs = Array.isArray(r.outputMeta) ? r.outputMeta : (Array.isArray(r.outputs) ? r.outputs : []);
+          if (r.txid && changeOutputs.length > 0) {
+            changeOutputs.forEach((out, idx) => {
+              const voutIdx = out.vout !== undefined ? Number(out.vout) : idx;
+              const val = BigInt(out.valuePiconero || '0');
+              if (out.isChange && val > 0n) {
+                const gIdx = out.globalIndex !== undefined && out.globalIndex !== null ? out.globalIndex : null;
+                recordConfirmedXmrOutput(next, {
+                  txid: r.txid,
+                  vout: voutIdx,
+                  globalIndex: gIdx,
+                  amountPiconero: val,
+                  outPubKeyHex: out.outPubKeyHex || '',
+                  txPubKeyHex: out.txPubKeyHex || '',
+                  subaddrMajor: out.subaddrMajor ?? 0,
+                  subaddrMinor: out.subaddrMinor ?? 0,
+                  commitmentMaskHex: out.commitmentMaskHex || null,
+                  commitmentHex: out.commitmentHex || null,
+                  blockHeight: r.blockHeight || 0,
+                  status: gIdx !== null ? 'available' : 'awaiting_maturity',
+                });
+                recordBoundedReplay(next.processedTxs, `XMR:${String(r.txid).toLowerCase()}:${voutIdx}`, maxProcessedTxs);
+              }
+            });
+          }
+        } else if (r.status === 'rejected_pre_broadcast') {
+          for (const inp of r.inputs || []) {
+            if (next.xmrOutputs[inp.key]) next.xmrOutputs[inp.key].status = 'available';
           }
         }
       }

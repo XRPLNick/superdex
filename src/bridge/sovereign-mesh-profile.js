@@ -14,6 +14,7 @@ const net = require('net');
 const SOVEREIGN_MESH_DAEMON_PORTS = Object.freeze({
   BTC: Object.freeze({ daemon: 'bitcoind', host: '127.0.0.1', port: 38332, protocol: 'http', rpcUser: 'mesh' }),
   LTC: Object.freeze({ daemon: 'litecoind', host: '127.0.0.1', port: 19332, protocol: 'http', rpcUser: 'mesh' }),
+  XMR: Object.freeze({ daemon: 'monerod', host: '127.0.0.1', port: 18081, protocol: 'http' }),
   XAH: Object.freeze({ daemon: 'xahaud', host: '127.0.0.1', port: 16005, protocol: 'http', safeEnclaveUrl: 'https://xahau.local' }),
   XRP: Object.freeze({ daemon: 'rippled', host: '127.0.0.1', port: 15005, protocol: 'http', safeEnclaveUrl: 'https://xrpl.local' }),
   ALGO: Object.freeze({ daemon: 'algod', host: '127.0.0.1', port: 18080, protocol: 'http' }),
@@ -32,6 +33,7 @@ const PUBLIC_FALLBACKS = Object.freeze({
     sol: ['https://api.mainnet-beta.solana.com'],
     algo: ['https://mainnet-api.algonode.cloud'],
     near: ['https://rpc.mainnet.near.org'],
+    xmr: ['https://xmr-node.cakewallet.com:18081', 'http://node.sethforprivacy.com:18089'],
     stellarPassphrase: 'Public Global Stellar Network ; September 2015',
     xahNetworkId: 21337,
   },
@@ -43,6 +45,7 @@ const PUBLIC_FALLBACKS = Object.freeze({
     sol: ['https://api.devnet.solana.com'],
     algo: ['https://testnet-api.algonode.cloud'],
     near: ['https://rpc.testnet.near.org'],
+    xmr: ['http://stagenet.xmr-tw.org:38081', 'http://node.monerodevs.org:38089'],
     stellarPassphrase: 'Test SDF Network ; September 2015',
     xahNetworkId: 21338,
   },
@@ -66,6 +69,7 @@ function buildSovereignMeshRpcConfig({
 
   const btcPort = p('BTC', SOVEREIGN_MESH_DAEMON_PORTS.BTC.port);
   const ltcPort = p('LTC', SOVEREIGN_MESH_DAEMON_PORTS.LTC.port);
+  const xmrPort = p('XMR', SOVEREIGN_MESH_DAEMON_PORTS.XMR.port);
   const xahPort = p('XAH', SOVEREIGN_MESH_DAEMON_PORTS.XAH.port);
   const xrpPort = p('XRP', SOVEREIGN_MESH_DAEMON_PORTS.XRP.port);
   const algoPort = p('ALGO', SOVEREIGN_MESH_DAEMON_PORTS.ALGO.port);
@@ -147,6 +151,13 @@ function buildSovereignMeshRpcConfig({
         ...(includePublicFallbacks ? netInfo.near : []),
       ],
       ...(overrides.near || {}),
+    },
+    xmr: {
+      rpcUrls: [
+        `http://${host}:${xmrPort}`,
+        ...(includePublicFallbacks ? netInfo.xmr : []),
+      ],
+      ...(overrides.xmr || {}),
     },
   };
 

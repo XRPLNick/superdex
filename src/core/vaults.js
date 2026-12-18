@@ -6,9 +6,13 @@ const {
   rawAddressBytesFromCardanoBech32,
   estimateCardanoFeeLovelace,
 } = require('../chains/cardano');
+const {
+  decodeMoneroAddress,
+  estimateMoneroFeePiconero,
+} = require('../chains/monero');
 
 const ONE_HOUR_MS = 3600 * 1000;
-const SUPPORTED_CHAINS = ['BTC', 'LTC', 'SOL', 'ALGO', 'NEAR', 'ADA', 'XRP', 'XAH', 'XLM'];
+const SUPPORTED_CHAINS = ['BTC', 'LTC', 'XMR', 'SOL', 'ALGO', 'NEAR', 'ADA', 'XRP', 'XAH', 'XLM'];
 
 /**
  * Resolves an on-ledger asset code / mint / ASA ID / issuer to the canonical SuperDex
@@ -99,13 +103,15 @@ function getRequiredConfirmations(config, chain, amountAtomic) {
   const amt = toBigInt(amountAtomic, 'amountAtomic');
   const rule = config?.confirmations?.[chain];
   if (!rule) {
-    return chain === 'BTC' ? 3 : 1;
+    if (chain === 'BTC') return 3;
+    if (chain === 'XMR') return 10;
+    return 1;
   }
   const whaleThreshold = toBigInt(rule.whaleThresholdAtomic || '0', 'whaleThresholdAtomic');
   if (whaleThreshold > 0n && amt >= whaleThreshold) {
-    return Math.max(1, Number(rule.whale ?? 6));
+    return Math.max(1, Number(rule.whale ?? (chain === 'XMR' ? 10 : 6)));
   }
-  return Math.max(1, Number(rule.standard ?? (chain === 'BTC' ? 3 : 1)));
+  return Math.max(1, Number(rule.standard ?? (chain === 'BTC' ? 3 : chain === 'XMR' ? 10 : 1)));
 }
 
 function getVaultTotal(state, asset) {
@@ -707,6 +713,224 @@ function buildLtcSweepSelection(state, config, { destinationAddress, destination
   };
 }
 
+// ---------------------------------------------------------------------------
+// Multi-Shard Monero RingCT Enote Management (10-Conf Maturity + FROST-CLSAG)
+// ---------------------------------------------------------------------------
+function recordConfirmedXmrOutput(state, {
+  txid,
+  vout,
+  globalIndex = null,
+  amountPiconero,
+  outPubKeyHex,
+  txPubKeyHex,
+  subaddrMajor = 0,
+  subaddrMinor = 0,
+  commitmentMaskHex = null,
+  commitmentHex = null,
+  blockHeight = 0,
+  status = null,
+}) {
+  if (!state.xmrOutputs) state.xmrOutputs = {};
+  const cleanTxid = String(txid).toLowerCase();
+  const key = `${cleanTxid}:${Number(vout)}`;
+  if (state.xmrOutputs[key]) return false;
+  const hasGlobalIdx = globalIndex !== null && globalIndex !== undefined;
+  state.xmrOutputs[key] = {
+    key,
+    txid: cleanTxid,
+    vout: Number(vout),
+    globalIndex: hasGlobalIdx ? toBigInt(globalIndex, 'globalIndex').toString() : null,
+    amountPiconero: toBigInt(amountPiconero, 'amountPiconero').toString(),
+    outPubKeyHex: String(outPubKeyHex || '').toLowerCase(),
+    txPubKeyHex: String(txPubKeyHex || '').toLowerCase(),
+    subaddrMajor: Number(subaddrMajor || 0),
+    subaddrMinor: Number(subaddrMinor || 0),
+    commitmentMaskHex: commitmentMaskHex ? String(commitmentMaskHex).toLowerCase() : null,
+    commitmentHex: commitmentHex ? String(commitmentHex).toLowerCase() : null,
+    blockHeight: Number(blockHeight || 0),
+    status: status || (hasGlobalIdx ? 'available' : 'awaiting_maturity'),
+  };
+  return true;
+}
+
+function matureXmrChangeOutput(state, { txid, vout, globalIndex, blockHeight = 0 }) {
+  if (!state.xmrOutputs) state.xmrOutputs = {};
+  const key = `${String(txid).toLowerCase()}:${Number(vout)}`;
+  const rec = state.xmrOutputs[key];
+  if (!rec || rec.status !== 'awaiting_maturity') return false;
+  if (globalIndex === null || globalIndex === undefined) return false;
+  rec.globalIndex = toBigInt(globalIndex, 'globalIndex').toString();
+  if (blockHeight) rec.blockHeight = Number(blockHeight);
+  rec.status = 'available';
+  return true;
+}
+
+function selectXmrOutputsForPayout(state, config, {
+  recipientAddress,
+  amountPiconero,
+  vaultAddress = null,
+}) {
+  const targetAmt = toBigInt(amountPiconero, 'amountPiconero');
+  const dustLimit = BigInt(config?.xmrDustLimitPiconero ?? 1_000_000n);
+  const feePerByte = BigInt(config?.xmrFeePerBytePiconero ?? 20_000n);
+  const quantizationMask = BigInt(config?.xmrFeeQuantizationMask ?? 10_000n);
+  const targetShards = Number(config?.xmrTargetOutputShards ?? 4);
+  const minShard = BigInt(config?.xmrMinShardPiconero ?? 100_000_000_000n); // 0.1 XMR
+  const feeOpts = { feePerBytePiconero: feePerByte, quantizationMask };
+
+  if (targetAmt < dustLimit) {
+    return { ok: false, error: 'xmr_amount_below_dust' };
+  }
+
+  try {
+    decodeMoneroAddress(recipientAddress);
+  } catch {
+    return { ok: false, error: 'invalid_xmr_recipient_address' };
+  }
+
+  const vaultAddr = vaultAddress || state.vaultAddresses?.XMR || null;
+
+  const available = Object.values(state.xmrOutputs || {})
+    .filter((u) => u.status === 'available' && u.globalIndex !== null && u.globalIndex !== undefined)
+    .sort((a, b) => {
+      const va = BigInt(a.amountPiconero);
+      const vb = BigInt(b.amountPiconero);
+      if (va !== vb) return va > vb ? -1 : 1;
+      return a.key < b.key ? -1 : 1;
+    });
+
+  const selected = [];
+  let sumIn = 0n;
+  for (const enote of available) {
+    selected.push(enote);
+    sumIn += BigInt(enote.amountPiconero);
+    // Monero HF12+ enforces >= 2 outputs; estimate fee for 2 outputs (recipient + change/0-dummy)
+    const fee2 = estimateMoneroFeePiconero(selected.length, 2, feeOpts);
+    if (sumIn >= targetAmt + fee2) {
+      break;
+    }
+  }
+
+  const fee2Out = estimateMoneroFeePiconero(selected.length, 2, feeOpts);
+  if (selected.length === 0 || sumIn < targetAmt + fee2Out) {
+    return { ok: false, error: 'insufficient_xmr_outputs', availablePiconero: sumIn.toString() };
+  }
+
+  const remainingAvailable = available.length - selected.length;
+  const outputs = [{
+    address: recipientAddress,
+    valuePiconero: targetAmt.toString(),
+    isChange: false,
+  }];
+
+  let feePiconero = fee2Out;
+  const change2 = sumIn - targetAmt - fee2Out;
+
+  if (vaultAddr && change2 >= dustLimit) {
+    const fee3Out = estimateMoneroFeePiconero(selected.length, 3, feeOpts);
+    const change3 = sumIn - targetAmt - fee3Out;
+    // Maintain >= targetShards unlocked enotes to avoid Monero's 10-block (~20m) output lock stalls
+    if (remainingAvailable < targetShards && change3 >= 2n * minShard) {
+      const half = change3 / 2n;
+      const otherHalf = change3 - half;
+      outputs.push(
+        { address: vaultAddr, valuePiconero: half.toString(), isChange: true },
+        { address: vaultAddr, valuePiconero: otherHalf.toString(), isChange: true }
+      );
+      feePiconero = fee3Out;
+    } else {
+      outputs.push({
+        address: vaultAddr,
+        valuePiconero: change2.toString(),
+        isChange: true,
+      });
+      feePiconero = fee2Out;
+    }
+  } else {
+    // Emit a 0-piconero dummy change output (Monero HF12+ requires >= 2 outputs) and absorb sub-dust into fee
+    if (vaultAddr) {
+      outputs.push({ address: vaultAddr, valuePiconero: '0', isChange: true, isDummy: true });
+    }
+    feePiconero = sumIn - targetAmt;
+  }
+
+  for (const u of selected) u.status = 'spent_pending';
+
+  return {
+    ok: true,
+    inputs: selected.map((u) => ({
+      key: u.key,
+      txid: u.txid,
+      vout: u.vout,
+      globalIndex: u.globalIndex,
+      amountPiconero: u.amountPiconero,
+      outPubKeyHex: u.outPubKeyHex,
+      txPubKeyHex: u.txPubKeyHex,
+      subaddrMajor: u.subaddrMajor,
+      subaddrMinor: u.subaddrMinor,
+      commitmentMaskHex: u.commitmentMaskHex,
+      commitmentHex: u.commitmentHex,
+    })),
+    outputs,
+    feePiconero: feePiconero.toString(),
+    totalInPiconero: sumIn.toString(),
+  };
+}
+
+function buildXmrSweepSelection(state, config, { destinationAddress }) {
+  const dustLimit = BigInt(config?.xmrDustLimitPiconero ?? 1_000_000n);
+  const feePerByte = BigInt(config?.xmrFeePerBytePiconero ?? 20_000n);
+  const quantizationMask = BigInt(config?.xmrFeeQuantizationMask ?? 10_000n);
+  try {
+    decodeMoneroAddress(destinationAddress);
+  } catch {
+    return { ok: false, error: 'invalid_xmr_destination_address' };
+  }
+
+  const available = Object.values(state.xmrOutputs || {})
+    .filter((u) => u.status === 'available' && u.globalIndex !== null && u.globalIndex !== undefined)
+    .sort((a, b) => (a.key < b.key ? -1 : 1));
+
+  if (available.length === 0) return { ok: false, error: 'no_xmr_outputs_to_sweep' };
+
+  let totalIn = 0n;
+  for (const u of available) totalIn += BigInt(u.amountPiconero);
+  const feePiconero = estimateMoneroFeePiconero(available.length, 2, {
+    feePerBytePiconero: feePerByte,
+    quantizationMask,
+  });
+  const sweepPiconero = totalIn - feePiconero;
+  if (sweepPiconero < dustLimit) return { ok: false, error: 'sweep_below_dust' };
+
+  for (const u of available) u.status = 'spent_pending';
+
+  const outputs = [
+    { address: destinationAddress, valuePiconero: sweepPiconero.toString(), isChange: false },
+    { address: state.vaultAddresses?.XMR || destinationAddress, valuePiconero: '0', isChange: true, isDummy: true },
+  ];
+
+  return {
+    ok: true,
+    inputs: available.map((u) => ({
+      key: u.key,
+      txid: u.txid,
+      vout: u.vout,
+      globalIndex: u.globalIndex,
+      amountPiconero: u.amountPiconero,
+      outPubKeyHex: u.outPubKeyHex,
+      txPubKeyHex: u.txPubKeyHex,
+      subaddrMajor: u.subaddrMajor,
+      subaddrMinor: u.subaddrMinor,
+      commitmentMaskHex: u.commitmentMaskHex,
+      commitmentHex: u.commitmentHex,
+    })),
+    outputs,
+    feePiconero: feePiconero.toString(),
+    totalInPiconero: totalIn.toString(),
+    sweepPiconero: sweepPiconero.toString(),
+  };
+}
+
 module.exports = {
   ONE_HOUR_MS,
   SUPPORTED_CHAINS,
@@ -728,4 +952,8 @@ module.exports = {
   recordConfirmedAdaUtxo,
   selectAdaUtxosForPayout,
   buildAdaSweepSelection,
+  recordConfirmedXmrOutput,
+  matureXmrChangeOutput,
+  selectXmrOutputsForPayout,
+  buildXmrSweepSelection,
 };

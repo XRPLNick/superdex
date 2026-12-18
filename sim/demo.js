@@ -7,6 +7,7 @@ const { SuperDexClusterSim } = require('./cluster-sim');
 const { priceFromHumanDecimal, formatAtomicToDecimal } = require('../src/core/amounts');
 const { taprootAddressFromOutputPubX } = require('../src/chains/bitcoin-taproot');
 const { cardanoEnterpriseAddressFromEd25519Pub } = require('../src/chains/cardano');
+const { deriveMoneroSubaddress, bytesLEToScalar } = require('../src/chains/monero');
 const {
   deriveClassicAddressFromEd25519Pub,
   signPayChannelClaim,
@@ -18,6 +19,9 @@ function makeUserWallet(label) {
   const edPub = Buffer.from(ed25519.getPublicKey(edPriv));
   const btcPriv = crypto.randomBytes(32);
   const btcPubX = Buffer.from(schnorr.getPublicKey(btcPriv));
+  const xmrSpendPub = Buffer.from(ed25519.Point.BASE.multiply(bytesLEToScalar(crypto.randomBytes(32))).toBytes());
+  const xmrViewPriv = bytesLEToScalar(crypto.randomBytes(32));
+  const xmrSub = deriveMoneroSubaddress({ spendPubKey: xmrSpendPub, viewPrivKey: xmrViewPriv, major: 0, minor: 1, network: 'mainnet' });
   return {
     label,
     edPriv,
@@ -27,6 +31,7 @@ function makeUserWallet(label) {
     xlmAddr: encodeStellarPublicKey(edPub),
     btcAddr: taprootAddressFromOutputPubX(btcPubX, 'mainnet'),
     adaAddr: cardanoEnterpriseAddressFromEd25519Pub(edPub, 'mainnet').address,
+    xmrAddr: xmrSub.address,
   };
 }
 
@@ -47,7 +52,8 @@ function main() {
   console.log(`    Xahau Vault (XAH)  : ${cluster.xahVaultAccount}`);
   console.log(`    XRPL Vault  (XRP)  : ${cluster.xrpVaultAccount}`);
   console.log(`    Stellar Vault (XLM): ${cluster.xlmVaultAddress}`);
-  console.log(`    Cardano Vault (ADA): ${cluster.adaVaultAddress} (5-of-7 ed25519_FROST Conway CBOR)\n`);
+  console.log(`    Cardano Vault (ADA): ${cluster.adaVaultAddress} (5-of-7 ed25519_FROST Conway CBOR)`);
+  console.log(`    Monero Vault  (XMR): ${cluster.xmrVaultAddress.slice(0, 32)}... (5-of-7 FROST-CLSAG + Bulletproofs+)\n`);
 
   const mm = makeUserWallet('market-maker');
   const alice = makeUserWallet('alice');
@@ -122,6 +128,11 @@ function main() {
     senderAddr: mm.adaAddr,
     confirmations: 6,
   });
+  cluster.submitXmrDeposit({
+    amountPiconero: 500_000_000_000_000n, // 500 XMR
+    memo: `SDEX1:CREDIT:${mm.label}`,
+    confirmations: 10,
+  });
   cluster.submitStellarDeposit({
     txHash: crypto.randomBytes(32).toString('hex'),
     sourceAccount: mm.xlmAddr,
@@ -186,6 +197,13 @@ function main() {
         pair: 'ADA/XLM',
         baseAmount: '40000000000',    // 40,000 ADA
         quoteAmount: '1000000000000', // 100,000 XLM
+      },
+      {
+        action: 'add_liquidity',
+        trader: mm.label,
+        pair: 'XMR/BTC',
+        baseAmount: '400000000000000', // 400 XMR
+        quoteAmount: '100000000',      // 1.0 BTC
       },
       {
         action: 'place_order',
@@ -260,8 +278,40 @@ function main() {
   console.log(`    BTC Taproot Tx     : txid=${btcPayout.txid.slice(0, 16)}... (${btcPayout.vbytes} vB, BIP-340 Schnorr verified=${btcPayout.verified})`);
   console.log(`    Anti-Abort Blame   : Caught ${qEvs.length} malicious signer(s) via FROST.verifyShare -> quarantined until round ${qEvs[0].untilRound} (5 honest nodes signed cleanly!)\n`);
 
-  // Step 5: Atomic Multi-Hop Cross-Chain Swaps (EVR -> BTC -> RLUSD, XRP -> ADA -> XLM, XRP -> ADA)
-  console.log('[5] Atomic Multi-Hop Cross-Chain Swaps (EVR -> BTC -> RLUSD & XRP -> ADA -> XLM + ADA FROST)');
+  // Step 5: Atomic Multi-Hop Cross-Chain Swaps (EVR -> BTC -> RLUSD, XRP -> ADA -> XLM, XMR -> BTC -> RLUSD, RLUSD -> XMR)
+  console.log('[5] Atomic Multi-Hop Cross-Chain Swaps (EVR -> BTC -> RLUSD, XMR -> BTC -> RLUSD, RLUSD -> XMR FROST-CLSAG)');
+  const xmrRegRound = cluster.stepRound({
+    userInputs: [
+      {
+        action: 'register_deposit_intent',
+        trader: alice.label,
+        chain: 'XMR',
+        memo: `SDEX1:SWAP:XMR>BTC>RLUSD:XRP:${alice.xrplAddr}:1000000`,
+        refundAddr: alice.xmrAddr,
+      },
+    ],
+  });
+  const xmrRegEv = xmrRegRound.outputs.find((o) => o.type === 'deposit_intent_registered' && o.chain === 'XMR');
+  cluster.submitXmrDeposit({
+    amountPiconero: 10_000_000_000_000n, // 10 XMR sent to allocated 8... subaddress!
+    subaddrMinor: xmrRegEv.subaddrMinor,
+    confirmations: 10,
+  });
+  cluster.submitXrplDeposit({
+    chain: 'XRP',
+    tx: {
+      TransactionType: 'Payment',
+      Account: bob.xrplAddr,
+      Destination: cluster.xrpVaultAccount,
+      Amount: { value: '500.000000', currency: '524C555344000000000000000000000000000000', issuer: cluster.config.assets.RLUSD.issuer },
+      hash: crypto.randomBytes(32).toString('hex').toUpperCase(),
+      Memos: [{ Memo: { MemoData: Buffer.from(`SDEX1:SWAP:RLUSD>BTC>XMR:XMR:${bob.xmrAddr}:100000000000`).toString('hex') } }],
+    },
+    meta: {
+      TransactionResult: 'tesSUCCESS',
+      delivered_amount: { value: '500.000000', currency: '524C555344000000000000000000000000000000', issuer: cluster.config.assets.RLUSD.issuer },
+    },
+  });
   cluster.submitXrplDeposit({
     chain: 'XAH',
     tx: {
@@ -303,14 +353,19 @@ function main() {
   });
 
   const multiHopRound = cluster.stepRound();
-  const evrToRlusd = multiHopRound.outputs.find((o) => o.type === 'cross_chain_swap_executed' && o.outputAsset === 'RLUSD');
+  const evrToRlusd = multiHopRound.outputs.find((o) => o.type === 'cross_chain_swap_executed' && o.inputAsset === 'EVR' && o.outputAsset === 'RLUSD');
+  const xmrToRlusd = multiHopRound.outputs.find((o) => o.type === 'cross_chain_swap_executed' && o.inputAsset === 'XMR' && o.outputAsset === 'RLUSD');
+  const rlusdToXmr = multiHopRound.outputs.find((o) => o.type === 'cross_chain_swap_executed' && o.outputAsset === 'XMR');
   const xrpToXlm = multiHopRound.outputs.find((o) => o.type === 'cross_chain_swap_executed' && o.outputAsset === 'XLM');
   const xrpToAda = multiHopRound.outputs.find((o) => o.type === 'cross_chain_swap_executed' && o.outputAsset === 'ADA');
   const rlusdTx = cluster.xrpVerifiedTxs[cluster.xrpVerifiedTxs.length - 1];
   const xlmTx = cluster.xlmVerifiedTxs[cluster.xlmVerifiedTxs.length - 1];
   const adaTx = cluster.adaVerifiedPayouts[cluster.adaVerifiedPayouts.length - 1];
+  const xmrTx = cluster.xmrVerifiedPayouts[cluster.xmrVerifiedPayouts.length - 1];
 
   console.log(`    EVR -> BTC -> RLUSD: 250 EVR -> ${formatAtomicToDecimal(evrToRlusd.amountOut, 6)} RLUSD via [${evrToRlusd.route.join(' -> ')}] in 1 round (XRPL tx=${rlusdTx.txHash.slice(0, 14)}..., verified=${rlusdTx.verified})`);
+  console.log(`    XMR -> BTC -> RLUSD: 10 XMR (subaddr #${xmrRegEv.subaddrMinor} ${xmrRegEv.depositAddress.slice(0, 14)}...) -> ${formatAtomicToDecimal(xmrToRlusd.amountOut, 6)} RLUSD in 1 round`);
+  console.log(`    RLUSD -> XMR (CLSAG): 500 RLUSD -> ${formatAtomicToDecimal(rlusdToXmr.amountOut, 12)} XMR (RingCT v2 txid=${xmrTx.txid.slice(0, 14)}..., ${xmrTx.byteLength}B, FROST-CLSAG+BPP+ verified=${xmrTx.verified})`);
   console.log(`    XRP -> ADA -> XLM  : 1,000 XRP -> ${formatAtomicToDecimal(xrpToXlm.amountOut, 7)} XLM via [${xrpToXlm.route.join(' -> ')}] in 1 round (Stellar tx=${xlmTx.txHash.slice(0, 14)}..., verified=${xlmTx.verified})`);
   console.log(`    XRP -> ADA (FROST) : 500 XRP -> ${formatAtomicToDecimal(xrpToAda.amountOut, 6)} ADA settled to ${alice.adaAddr.slice(0, 22)}... (Conway txid=${adaTx.txid.slice(0, 14)}..., ${adaTx.byteLength}B, ed25519_FROST verified=${adaTx.verified})\n`);
 
@@ -336,6 +391,7 @@ function main() {
     heirPubKeyHex: heirWallet.edPubHex,
     vaultAddresses: {
       BTC: heirWallet.btcAddr,
+      XMR: heirWallet.xmrAddr,
       ADA: heirWallet.adaAddr,
       XAH: heirWallet.xrplAddr,
       XRP: heirWallet.xrplAddr,
@@ -343,14 +399,16 @@ function main() {
     },
   });
   cluster.stepRound();
-  // Advance 7 full days (opt-out window expires) -> sweeps BTC Taproot + ADA ed25519_FROST UTXOs + account vaults!
+  // Advance 7 full days (opt-out window expires) -> sweeps BTC Taproot + ADA + XMR FROST-CLSAG vaults!
   const sweepRound = cluster.stepRound({ advanceMs: 604_800_000 + 1000 });
   const heirEv = sweepRound.outputs.find((o) => o.type === 'heir_succession_executed');
   const btcSweep = cluster.btcVerifiedPayouts.find((p) => p.type === 'btc_taproot_sweep');
   const adaSweep = cluster.adaVerifiedPayouts.find((p) => p.type === 'ada_frost_sweep');
+  const xmrSweep = cluster.xmrVerifiedPayouts.find((p) => p.type === 'xmr_frost_sweep');
   console.log(`    Heir Succession    : ${heirEv.heirClusterId} executed after 7-day opt-out window`);
   console.log(`    BTC Taproot Sweep  : ${formatAtomicToDecimal(btcSweep.amount, 8)} BTC swept to ${heirWallet.btcAddr} (txid=${btcSweep.txid.slice(0, 16)}..., verified=${btcSweep.verified})`);
   console.log(`    ADA FROST Sweep    : ${formatAtomicToDecimal(adaSweep.amount, 6)} ADA swept to ${heirWallet.adaAddr.slice(0, 26)}... (txid=${adaSweep.txid.slice(0, 16)}..., verified=${adaSweep.verified})`);
+  console.log(`    XMR CLSAG Sweep    : ${formatAtomicToDecimal(xmrSweep.amount, 12)} XMR swept to ${heirWallet.xmrAddr.slice(0, 26)}... (txid=${xmrSweep.txid.slice(0, 16)}..., verified=${xmrSweep.verified})`);
   console.log('\n========================================================================');
   console.log('  Demo complete — all cryptographic proofs & BFT invariants verified!   ');
   console.log('========================================================================');

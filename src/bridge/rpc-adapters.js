@@ -39,6 +39,14 @@ const {
   assembleSignedNearTx,
 } = require('../chains/near');
 const {
+  XMR_DEFAULT_RING_SIZE,
+  parseRawMoneroTx,
+  buildSubaddressLookup,
+  scanMoneroTransactionOutputs,
+  hashToEc,
+  pointToBytes,
+} = require('../chains/monero');
+const {
   buildXrplPayment,
   buildXrplPayChannelClaim,
   buildStellarPaymentTx,
@@ -53,6 +61,7 @@ const {
   bftAgree,
   ensureClusterFrostKeys,
   signFrostOverNpl,
+  signMoneroFrostClsagOverNpl,
   collectMultiSignOverNpl,
 } = require('./npl-bus');
 
@@ -1510,6 +1519,376 @@ class NearRpcAdapter {
 }
 
 // ---------------------------------------------------------------------------
+// 3f. Local-First Monero Daemon (`monerod`) RingCT v2 Adapter (Zero Wallet RPC)
+// ---------------------------------------------------------------------------
+class MoneroDaemonRpcAdapter {
+  constructor({
+    rpcUrls = null,
+    rpcUrl = null,
+    spendPubKeyHex,
+    viewPrivKeyHex,
+    maxSubaddrMinor = 128,
+    indexFilePath = null,
+    startHeight = null,
+    maxBlocksPerRound = 20,
+    verifyQuorumSources = false,
+    timeoutMs = 6000,
+  }) {
+    this.urls = normalizeEndpointList(rpcUrls, rpcUrl);
+    if (this.urls.length === 0) throw new Error('MoneroDaemonRpcAdapter requires rpcUrls or rpcUrl');
+    this.spendPubKey = Buffer.from(String(spendPubKeyHex).trim(), 'hex');
+    this.viewPrivKey = Buffer.from(String(viewPrivKeyHex).trim(), 'hex');
+    this.maxSubaddrMinor = Number(maxSubaddrMinor || 128);
+    this.subaddressLookup = buildSubaddressLookup({
+      spendPubKey: this.spendPubKey,
+      viewPrivKey: this.viewPrivKey,
+      maxMajor: 0,
+      maxMinor: this.maxSubaddrMinor,
+    });
+    this.cacheFile = indexFilePath;
+    this.startHeight = startHeight;
+    this.maxBlocksPerRound = Number(maxBlocksPerRound || 20);
+    this.verifyQuorumSources = Boolean(verifyQuorumSources);
+    this.timeoutMs = timeoutMs;
+    this.state = {
+      lastHeight: -1,
+      blockHashes: {}, // height -> hash
+      ownedOutputs: {}, // "txid:vout" -> { txid, vout, globalIndex, amountPiconero, outPubKeyHex, txPubKeyHex, subaddrMajor, subaddrMinor, commitmentMaskHex, commitmentHex, memo, blockHeight }
+    };
+    if (this.cacheFile && fs.existsSync(this.cacheFile)) {
+      try {
+        const saved = JSON.parse(fs.readFileSync(this.cacheFile, 'utf8'));
+        if (saved && typeof saved === 'object') {
+          this.state = {
+            lastHeight: Number(saved.lastHeight ?? -1),
+            blockHashes: saved.blockHashes && typeof saved.blockHashes === 'object' ? saved.blockHashes : {},
+            ownedOutputs: saved.ownedOutputs && typeof saved.ownedOutputs === 'object' ? saved.ownedOutputs : {},
+          };
+        }
+      } catch {
+        // start fresh cache if corrupted
+      }
+    }
+  }
+
+  _saveCache() {
+    if (!this.cacheFile) return;
+    fs.mkdirSync(path.dirname(this.cacheFile), { recursive: true });
+    const tmp = `${this.cacheFile}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, this.cacheFile);
+  }
+
+  async _jsonRpc(method, params = {}, minAgree = 1) {
+    const reqAgree = this.verifyQuorumSources ? Math.max(minAgree, 2) : minAgree;
+    return crossVerifyEndpoints(
+      this.urls,
+      async (base) => jsonRpcCall(`${base}/json_rpc`, method, params, { timeoutMs: this.timeoutMs }),
+      reqAgree
+    );
+  }
+
+  async _postEndpoint(subpath, payload, minAgree = 1) {
+    const reqAgree = this.verifyQuorumSources ? Math.max(minAgree, 2) : minAgree;
+    return crossVerifyEndpoints(
+      this.urls,
+      async (base) => {
+        const res = await httpRequest(`${base}${subpath}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          timeoutMs: this.timeoutMs,
+        });
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          throw new Error(`monerod ${subpath} HTTP ${res.statusCode}: ${res.text.slice(0, 120)}`);
+        }
+        return JSON.parse(res.text);
+      },
+      reqAgree
+    );
+  }
+
+  async syncAndObserve(knownSelfChangeKeys = new Set()) {
+    const info = await this._jsonRpc('get_info', {});
+    const tipHeight = Number(info?.height ?? 0) - 1; // monerod height = count of blocks (top block index is height - 1)
+    if (!Number.isInteger(tipHeight) || tipHeight < 0) return [];
+
+    let nextHeight;
+    if (this.state.lastHeight >= 0) {
+      nextHeight = this.state.lastHeight + 1;
+    } else if (this.startHeight !== null && this.startHeight !== undefined) {
+      nextHeight = Number(this.startHeight);
+    } else {
+      nextHeight = tipHeight;
+    }
+
+    let dirty = false;
+    const endHeight = Math.min(tipHeight, nextHeight + this.maxBlocksPerRound - 1);
+
+    for (let h = nextHeight; h <= endHeight; h++) {
+      const blk = await this._jsonRpc('get_block', { height: h });
+      const header = blk?.block_header || {};
+      const hash = String(header.hash || '').toLowerCase();
+      const prevHash = String(header.prev_hash || '').toLowerCase();
+
+      // Reorg defense: roll back if prev_hash disagrees with cached parent block hash
+      if (h > 0 && this.state.blockHashes[h - 1] && prevHash && this.state.blockHashes[h - 1] !== prevHash) {
+        const rollbackTo = Math.max(0, h - 2);
+        for (const k of Object.keys(this.state.blockHashes)) {
+          if (Number(k) > rollbackTo) delete this.state.blockHashes[k];
+        }
+        for (const [ok, rec] of Object.entries(this.state.ownedOutputs)) {
+          if (Number(rec.blockHeight) > rollbackTo) delete this.state.ownedOutputs[ok];
+        }
+        this.state.lastHeight = rollbackTo;
+        dirty = true;
+        h = rollbackTo;
+        continue;
+      }
+
+      this.state.blockHashes[h] = hash;
+      this.state.lastHeight = h;
+      dirty = true;
+
+      let txHashes = Array.isArray(blk?.tx_hashes) ? blk.tx_hashes : [];
+      if (txHashes.length === 0 && typeof blk?.json === 'string') {
+        try {
+          const parsedBlk = JSON.parse(blk.json);
+          if (Array.isArray(parsedBlk?.tx_hashes)) txHashes = parsedBlk.tx_hashes;
+        } catch {
+          txHashes = [];
+        }
+      }
+
+      if (txHashes.length > 0) {
+        const txsResp = await this._postEndpoint('/get_transactions', {
+          txs_hashes: txHashes,
+          decode_as_json: false,
+        });
+        const txs = Array.isArray(txsResp?.txs) ? txsResp.txs : [];
+        for (const t of txs) {
+          if (t?.in_pool === true || t?.double_spend_seen === true) continue;
+          const rawHex = String(t?.as_hex || '').trim().toLowerCase();
+          if (!rawHex) continue;
+          let parsed;
+          try {
+            parsed = parseRawMoneroTx(rawHex);
+          } catch {
+            continue;
+          }
+          const claimedHash = String(t?.tx_hash || '').toLowerCase();
+          if (claimedHash && parsed.txid !== claimedHash) continue;
+
+          const outIndices = Array.isArray(t?.output_indices) ? t.output_indices : [];
+          const owned = scanMoneroTransactionOutputs({
+            rawTxOrParsed: parsed,
+            viewPrivKey: this.viewPrivKey,
+            spendPubKey: this.spendPubKey,
+            subaddressLookup: this.subaddressLookup,
+          });
+          for (const o of owned) {
+            const gIdx = outIndices[o.vout] !== undefined ? String(outIndices[o.vout]) : null;
+            const key = `${o.txid}:${o.vout}`;
+            this.state.ownedOutputs[key] = {
+              txid: o.txid,
+              vout: o.vout,
+              globalIndex: gIdx,
+              amountPiconero: o.amountPiconero.toString(),
+              outPubKeyHex: o.outPubKeyHex,
+              txPubKeyHex: o.txPubKeyHex,
+              subaddrMajor: o.subaddrMajor,
+              subaddrMinor: o.subaddrMinor,
+              commitmentMaskHex: o.commitmentMaskHex,
+              commitmentHex: o.commitmentHex,
+              memo: o.memo,
+              blockHeight: h,
+            };
+          }
+        }
+      }
+    }
+
+    // Prune old blockHash entries (> 200 blocks old) to keep cache compact
+    for (const k of Object.keys(this.state.blockHashes)) {
+      if (Number(k) < tipHeight - 200) {
+        delete this.state.blockHashes[k];
+        dirty = true;
+      }
+    }
+    if (dirty) this._saveCache();
+
+    const selfSet = knownSelfChangeKeys instanceof Set ? knownSelfChangeKeys : new Set(knownSelfChangeKeys || []);
+    const observations = [];
+    for (const rec of Object.values(this.state.ownedOutputs)) {
+      const confirmations = Math.max(1, tipHeight - Number(rec.blockHeight) + 1);
+      const key = `${rec.txid}:${rec.vout}`;
+      if (selfSet.has(key)) {
+        if (rec.globalIndex !== null && rec.globalIndex !== undefined) {
+          observations.push({
+            type: 'xmr_change_matured',
+            chain: 'XMR',
+            txid: rec.txid,
+            vout: rec.vout,
+            globalIndex: rec.globalIndex,
+            amountAtomic: rec.amountPiconero,
+            blockHeight: rec.blockHeight,
+            confirmations,
+          });
+        }
+        continue;
+      }
+      observations.push({
+        type: 'l1_deposit',
+        chain: 'XMR',
+        asset: 'XMR',
+        txid: rec.txid,
+        vout: rec.vout,
+        globalIndex: rec.globalIndex,
+        amountAtomic: rec.amountPiconero,
+        confirmations,
+        blockHeight: rec.blockHeight,
+        memo: rec.memo || null,
+        senderAddr: null,
+        outPubKeyHex: rec.outPubKeyHex,
+        txPubKeyHex: rec.txPubKeyHex,
+        subaddrMajor: rec.subaddrMajor,
+        subaddrMinor: rec.subaddrMinor,
+        commitmentMaskHex: rec.commitmentMaskHex,
+        commitmentHex: rec.commitmentHex,
+      });
+    }
+    return observations;
+  }
+
+  async buildDecoyRings(inputs, prfSeed32, ringSize = XMR_DEFAULT_RING_SIZE) {
+    let unlockedCount = 0;
+    try {
+      const hist = await this._jsonRpc('get_output_histogram', {
+        amounts: [0],
+        min_count: 0,
+        max_count: 0,
+        unlocked: true,
+        recent_cutoff: 0,
+      });
+      const entry = Array.isArray(hist?.histogram) ? hist.histogram[0] : null;
+      unlockedCount = Number(entry?.unlocked_instances || entry?.total_instances || 0);
+    } catch {
+      unlockedCount = 0;
+    }
+
+    const ringsByInputKey = {};
+    for (let idx = 0; idx < inputs.length; idx++) {
+      const inp = inputs[idx];
+      const realIdx = BigInt(inp.globalIndex);
+      const chosenSet = new Set([realIdx.toString()]);
+      const decoyIndices = [];
+
+      if (unlockedCount >= ringSize + 4) {
+        let ctr = 0;
+        while (decoyIndices.length < ringSize - 1 && ctr < 500) {
+          const h = crypto
+            .createHmac('sha256', prfSeed32)
+            .update(`decoy:${inp.key}:${ctr++}`)
+            .digest();
+          const randU64 = h.readBigUInt64LE(0);
+          const cand = Number(randU64 % BigInt(unlockedCount));
+          const candStr = String(cand);
+          if (!chosenSet.has(candStr)) {
+            chosenSet.add(candStr);
+            decoyIndices.push(cand);
+          }
+        }
+        const outsResp = await this._postEndpoint('/get_outs', {
+          outputs: decoyIndices.map((index) => ({ amount: 0, index })),
+          get_txid: false,
+        });
+        const fetched = Array.isArray(outsResp?.outs) ? outsResp.outs : [];
+        if (fetched.length === decoyIndices.length) {
+          const ring = decoyIndices.map((gi, i) => ({
+            globalIndex: String(gi),
+            dest: String(fetched[i].key).toLowerCase(),
+            mask: String(fetched[i].mask).toLowerCase(),
+          }));
+          ring.push({
+            globalIndex: realIdx.toString(),
+            dest: String(inp.outPubKeyHex).toLowerCase(),
+            mask: String(inp.commitmentHex).toLowerCase(),
+          });
+          ring.sort((a, b) => (BigInt(a.globalIndex) < BigInt(b.globalIndex) ? -1 : 1));
+          ringsByInputKey[inp.key] = ring;
+          continue;
+        }
+      }
+
+      // Deterministic fallback decoys if daemon histogram is small/unavailable (unit/sim)
+      ringsByInputKey[inp.key] = buildDeterministicFallbackRing(inp, prfSeed32, ringSize);
+    }
+    return ringsByInputKey;
+  }
+
+  async broadcastTx(rawHex, expectedTxid = null) {
+    let lastErr = 'monero_broadcast_failed';
+    for (const base of this.urls) {
+      try {
+        const res = await httpRequest(`${base}/send_raw_transaction`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ tx_as_hex: rawHex, do_not_relay: false }),
+          timeoutMs: Math.max(this.timeoutMs, 10000),
+        });
+        const parsed = JSON.parse(res.text || '{}');
+        if (
+          res.statusCode === 200 &&
+          parsed.status === 'OK' &&
+          !parsed.double_spend &&
+          !parsed.invalid_input &&
+          !parsed.invalid_output &&
+          !parsed.fee_too_low &&
+          !parsed.not_rct
+        ) {
+          return { ok: true, txid: expectedTxid };
+        }
+        const reason = String(parsed.reason || parsed.status || res.text).toLowerCase();
+        if (reason.includes('already') || reason.includes('double spend')) {
+          return { ok: true, txid: expectedTxid, duplicate: true };
+        }
+        lastErr = `monerod send_raw_transaction rejected: ${parsed.reason || parsed.status || res.statusCode}`;
+      } catch (err) {
+        lastErr = err.message;
+      }
+    }
+    return { ok: false, error: lastErr };
+  }
+}
+
+function buildDeterministicFallbackRing(inp, prfSeed32, ringSize = XMR_DEFAULT_RING_SIZE) {
+  const realIdx = BigInt(inp.globalIndex ?? 1000);
+  const ring = [
+    {
+      globalIndex: realIdx.toString(),
+      dest: String(inp.outPubKeyHex).toLowerCase(),
+      mask: String(inp.commitmentHex).toLowerCase(),
+    },
+  ];
+  const used = new Set([realIdx.toString()]);
+  let cand = realIdx > BigInt(ringSize * 4) ? realIdx - BigInt(ringSize * 3) : 1n;
+  for (let i = 0; ring.length < ringSize; i++) {
+    while (used.has(cand.toString())) cand += 1n;
+    used.add(cand.toString());
+    const dHash = crypto.createHmac('sha256', prfSeed32).update(`syn-dest:${inp.key}:${i}`).digest();
+    const mHash = crypto.createHmac('sha256', prfSeed32).update(`syn-mask:${inp.key}:${i}`).digest();
+    ring.push({
+      globalIndex: cand.toString(),
+      dest: pointToBytes(hashToEc(dHash)).toString('hex'),
+      mask: pointToBytes(hashToEc(mHash)).toString('hex'),
+    });
+    cand += 3n;
+  }
+  ring.sort((a, b) => (BigInt(a.globalIndex) < BigInt(b.globalIndex) ? -1 : 1));
+  return ring;
+}
+
+// ---------------------------------------------------------------------------
 // 4. Live SuperDex Multi-Chain Bridge (Per-Node Local Daemons + NPL BFT Voting)
 // ---------------------------------------------------------------------------
 class SuperDexLiveBridge {
@@ -1653,6 +2032,21 @@ class SuperDexLiveBridge {
         timeoutMs: Math.max(this.timeoutMs, 6000),
       });
     }
+    if (
+      (this.rpcConfig.xmr?.rpcUrl || this.rpcConfig.xmr?.rpcUrls?.length) &&
+      this.keys?.edPkg?.groupPubKey &&
+      this.keys?.xmrViewPrivHex &&
+      !this.adapters.xmr
+    ) {
+      this.adapters.xmr = new MoneroDaemonRpcAdapter({
+        ...this.rpcConfig.xmr,
+        spendPubKeyHex: Buffer.from(this.keys.edPkg.groupPubKey).toString('hex'),
+        viewPrivKeyHex: this.keys.xmrViewPrivHex,
+        maxSubaddrMinor: Number(config?.xmrSubaddressPoolSize ?? 128),
+        indexFilePath: path.join(this.cacheDir, 'xmr-monerod-cache.json'),
+        timeoutMs: Math.max(this.timeoutMs, 6000),
+      });
+    }
   }
 
   _consumeLocalPendingBlame() {
@@ -1703,6 +2097,9 @@ class SuperDexLiveBridge {
         state.vaultAddresses.BTC !== keys.vaultAddresses.BTC ||
         !state.vaultAddresses?.LTC ||
         state.vaultAddresses.LTC !== keys.vaultAddresses.LTC ||
+        !state.vaultAddresses?.XMR ||
+        state.vaultAddresses.XMR !== keys.vaultAddresses.XMR ||
+        Object.keys(state.xmrSubaddressPool || {}).length === 0 ||
         !state.vaultAddresses?.SOL ||
         state.vaultAddresses.SOL !== keys.vaultAddresses.SOL ||
         !state.vaultAddresses?.ALGO ||
@@ -1719,6 +2116,7 @@ class SuperDexLiveBridge {
           vaultScriptPubKeyHex: keys.btcScriptPubKeyHex,
           vaultLtcScriptPubKeyHex: keys.ltcScriptPubKeyHex || keys.btcScriptPubKeyHex,
           vaultAdaAddressHex: keys.adaAddressHex || null,
+          xmrSubaddressPool: keys.xmrSubaddressPool || {},
           signerList: keys.signerList || null,
         };
       }
@@ -1755,6 +2153,14 @@ class SuperDexLiveBridge {
     }
     if (shouldPoll && this.adapters.near) {
       pollTasks.push(this.adapters.near.observeDeposits().then((o) => localObs.push(...o)).catch(() => {}));
+    }
+    if (shouldPoll && this.adapters.xmr) {
+      const pendingChangeKeys = new Set(
+        Object.values(state.xmrOutputs || {})
+          .filter((u) => u && u.status === 'awaiting_maturity')
+          .map((u) => u.key)
+      );
+      pollTasks.push(this.adapters.xmr.syncAndObserve(pendingChangeKeys).then((o) => localObs.push(...o)).catch(() => {}));
     }
     await Promise.all(pollTasks);
 
@@ -2283,6 +2689,81 @@ class SuperDexLiveBridge {
           }
         }
         localResults.push({ intentId: intent.id, type: intent.type, status, txid: assembled.txid, error: errMsg });
+      } else if (intent.type === 'xmr_frost_payout' || intent.type === 'xmr_frost_sweep') {
+        const quarantinedIds = Object.keys(state.quarantinedUntilRound || {});
+        const xmrNetwork = config.xmrNetwork || (config.btcNetwork && config.btcNetwork !== 'mainnet' ? 'stagenet' : 'mainnet');
+        const prfSeed = crypto
+          .createHmac('sha256', Buffer.from(this.keys.xmrViewPrivHex, 'hex'))
+          .update(`ring-seed:${state.clusterId || 'superdex'}:${ctx.lclSeqNo}:${intent.id}`)
+          .digest();
+
+        let localRings = {};
+        if (this.adapters.xmr) {
+          try {
+            localRings = await this.adapters.xmr.buildDecoyRings(intent.inputs, prfSeed, XMR_DEFAULT_RING_SIZE);
+          } catch {
+            for (const inp of intent.inputs) {
+              localRings[inp.key] = buildDeterministicFallbackRing(inp, prfSeed, XMR_DEFAULT_RING_SIZE);
+            }
+          }
+        } else {
+          for (const inp of intent.inputs) {
+            localRings[inp.key] = buildDeterministicFallbackRing(inp, prfSeed, XMR_DEFAULT_RING_SIZE);
+          }
+        }
+
+        const ringVotes = await broker.vote(`xmr-rings-${ctx.lclSeqNo}-${intent.id}`, localRings, {
+          expected: broker.members.length,
+          timeoutMs: this.timeoutMs,
+        });
+        const agreedRings = bftAgree(ringVotes, threshold);
+        const ringsByInputKey = agreedRings.agreed ? agreedRings.value : localRings;
+
+        const res = await signMoneroFrostClsagOverNpl({
+          ctx,
+          broker,
+          keyPkg: this.keys.edPkg,
+          xmrViewPrivHex: this.keys.xmrViewPrivHex,
+          intent,
+          ringsByInputKey,
+          network: xmrNetwork,
+          clusterId: state.clusterId || config.clusterId || 'superdex-v1',
+          lclSeqNo: ctx.lclSeqNo,
+          quarantinedIds,
+          tag: `${ctx.lclSeqNo}-${intent.id}`,
+          timeoutMs: this.timeoutMs,
+          faultMode: this.frostFaultMode,
+        });
+        if (res.blamedSigners.length > 0) this._saveLocalPendingBlame(res.blamedSigners);
+        if (!res.ok) {
+          localResults.push({
+            intentId: intent.id,
+            type: intent.type,
+            status: 'rejected_pre_broadcast',
+            error: res.error,
+            inputs: intent.inputs,
+          });
+          continue;
+        }
+        let status = 'submitted';
+        let errMsg = null;
+        if (this.adapters.xmr) {
+          const bc = await this.adapters.xmr.broadcastTx(res.rawHex, res.txid);
+          if (!bc.ok) {
+            status = 'rejected_pre_broadcast';
+            errMsg = bc.error;
+          }
+        }
+        localResults.push({
+          intentId: intent.id,
+          type: intent.type,
+          status,
+          txid: res.txid,
+          error: errMsg,
+          inputs: intent.inputs,
+          outputs: intent.outputs,
+          outputMeta: res.outputMeta,
+        });
       }
     }
 
@@ -2354,5 +2835,6 @@ module.exports = {
   SolanaRpcAdapter,
   AlgorandRpcAdapter,
   NearRpcAdapter,
+  MoneroDaemonRpcAdapter,
   SuperDexLiveBridge,
 };

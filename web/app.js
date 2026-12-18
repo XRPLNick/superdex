@@ -4,7 +4,7 @@
   const { amounts, amm, orderbook, matcher, client } = window.SuperDexSDK;
 
   // -------------------------------------------------------------------------
-  // Authoritative 9-Chain / 15-Compliant-Asset Config (mirrors superdex.config.example.json)
+  // Authoritative 10-Chain / 16-Asset Config (mirrors superdex.config.example.json)
   // -------------------------------------------------------------------------
   const SANDBOX_CONFIG = {
     clusterId: 'superdex-mainnet-v1',
@@ -17,6 +17,11 @@
     assets: client.SUPERDEX_COMPLIANT_CATALOG,
     pairs: [
       'BTC/USDC_SOL',
+      'XMR/BTC',
+      'XMR/RLUSD',
+      'XMR/USDC_SOL',
+      'XMR/XRP',
+      'EVR/XMR',
       'SOL/USDC_SOL',
       'EVR/BTC',
       'BTC/RLUSD',
@@ -42,10 +47,11 @@
     ],
   };
 
-  // Deterministic preview threshold vault addresses across all 9 native L1s
+  // Deterministic preview threshold vault addresses across all 10 native L1s
   const DEFAULT_VAULT_ADDRESSES = {
     BTC: 'bc1p5q8u7y3k4m9x2v6n8r0p4l2w7s9d5f3h1j6c8t2a4e9g0q5u7y3s2x4k8m',
     LTC: 'ltc1p5q8u7y3k4m9x2v6n8r0p4l2w7s9d5f3h1j6c8t2a4e9g0q5u7y3s9v7q2a',
+    XMR: '47qqKMW3XHm2vxHGrAG8Ya1J4SqfnyMybcsNKvYyRWrE6dvRR5aZiumgKcA7aJPTmLh7RJe2R2uXHXmRW6uorHXi54jgNLg',
     SOL: 'Sdx9Vault4o5FrostEd25519PubkeySolana11111111',
     ALGO: 'SDEX9FROSTALGOVLT5X7M2K9P4N8Q3R6W2Y5Z8A4C7E2G9J3L6M8N2P4QA',
     NEAR: '4e9a7c2b1f6d803e5a91b4c72d8e3f6019a4b7c2d5e8f1036a9b2c5d8e1f4a7b',
@@ -58,6 +64,7 @@
   const SAMPLE_DEST_ADDRESSES = {
     BTC: 'bc1p0trader8dest9taproot5example2address4vault7settlement0k8p3x',
     LTC: 'ltc1p0trader8dest9taproot5example2address4vault7settlement0r9m2a',
+    XMR: '89PPDmVnFWH6KCzgo2KH56RfRup5o3eewWg8tY8KwzW9btqtLZfovBg9SDR994zx9MHtAuse2MKDN4ADcePGZbWsB7NpYMs',
     SOL: '7EcDhSYGxXyscszYEp35KHN8vvw3svAuLKTzXwCFLtV',
     ALGO: 'VCMJKWOY5P5P7SKMZFFOCEROPJCZOTIJMNIYNUCKH7LRO45JMJP6UYBIJA',
     NEAR: 'trader.near',
@@ -72,6 +79,7 @@
   const SEED_USD_PRICES = {
     BTC: 95000,
     LTC: 110,
+    XMR: 215,
     SOL: 180,
     ALGO: 0.35,
     NEAR: 5.5,
@@ -167,7 +175,7 @@
     const lpOwner = 'institutional_lp_quorum';
     const makerOwner = 'clob_market_maker';
 
-    // Seed LP & Maker inventories across all 15 compliant assets
+    // Seed LP & Maker inventories across all 16 assets
     for (const [asset, usdPrice] of Object.entries(SEED_USD_PRICES)) {
       const lpAmtUsd = 15_000_000;
       const makerAmtUsd = 3_000_000;

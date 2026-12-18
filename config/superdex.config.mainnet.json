@@ -3,6 +3,7 @@
   "quorumThreshold": 4,
   "quorumSize": 5,
   "btcNetwork": "mainnet",
+  "xmrNetwork": "mainnet",
   "adaNetwork": "mainnet",
   "vaultAccounts": {
     "XAH": null,
@@ -12,6 +13,7 @@
   "recoveryPubXHex": null,
   "assets": {
     "BTC": { "chain": "BTC", "decimals": 8, "maxVaultTvl": "500000", "minFreeOutflowAtomic": "100000" },
+    "XMR": { "chain": "XMR", "decimals": 12, "maxVaultTvl": "10000000000000", "minFreeOutflowAtomic": "2000000000000" },
     "XAH": { "chain": "XAH", "decimals": 6, "maxVaultTvl": "250000000", "minFreeOutflowAtomic": "25000000" },
     "XRP": { "chain": "XRP", "decimals": 6, "maxVaultTvl": "100000000", "minFreeOutflowAtomic": "20000000" },
     "XLM": { "chain": "XLM", "decimals": 7, "maxVaultTvl": "10000000000", "minFreeOutflowAtomic": "2000000000" },
@@ -21,6 +23,7 @@
   },
   "confirmations": {
     "BTC": { "standard": 1, "whale": 3, "whaleThresholdAtomic": "100000" },
+    "XMR": { "standard": 10, "whale": 10, "whaleThresholdAtomic": "5000000000000" },
     "XAH": { "standard": 1, "whale": 1, "whaleThresholdAtomic": "0" },
     "XRP": { "standard": 1, "whale": 1, "whaleThresholdAtomic": "0" },
     "XLM": { "standard": 1, "whale": 1, "whaleThresholdAtomic": "0" },
@@ -31,6 +34,10 @@
     "BTC/XRP",
     "BTC/XAH",
     "BTC/RLUSD",
+    "XMR/BTC",
+    "XMR/RLUSD",
+    "XMR/XRP",
+    "EVR/XMR",
     "EVR/BTC",
     "XAH/XRP",
     "XRP/RLUSD",
@@ -88,6 +95,13 @@
     "ada": {
       "koiosUrls": [
         "https://api.koios.rest/api/v1"
+      ],
+      "startHeight": null
+    },
+    "xmr": {
+      "rpcUrls": [
+        "https://xmr-node.cakewallet.com:18081",
+        "http://node.sethforprivacy.com:18089"
       ],
       "startHeight": null
     }

@@ -29,6 +29,30 @@ const {
   parseRawCardanoTx,
 } = require('../src/chains/cardano');
 const {
+  XMR_DEFAULT_RING_SIZE,
+  encodeMoneroAddress,
+  deriveMoneroSubaddress,
+  bytesLEToScalar,
+  scalarToBytesLE,
+  pointToBytes,
+  pointFromBytes,
+  hashToEc,
+  generateKeyDerivation,
+  derivationToScalar,
+  deriveSubaddressSecretScalar,
+  genCommitmentMask,
+  pedersenCommit,
+  computePartialKeyImageWithDleq,
+  verifyPartialKeyImageDleq,
+  aggregateThresholdKeyImage,
+  createFrostClsagNonceCommit,
+  prepareUnsignedMoneroRingCtTx,
+  computeFrostClsagSignShare,
+  verifyFrostClsagSignShare,
+  finalizeMoneroFrostClsagTx,
+  verifyMoneroRingCtTx,
+} = require('../src/chains/monero');
+const {
   deriveClassicAddressFromEd25519Pub,
   buildXrplPayment,
   buildXrplPayChannelClaim,
@@ -158,8 +182,31 @@ class SuperDexClusterSim {
     this.adaVaultAddress = this.adaVault.address;
     this.adaVaultAddressHex = this.adaVault.addressHex;
 
+    // UNL-private Monero view key + primary `4...` vault + public `8...` subaddress pool
+    let xmrViewScalar = 0n;
+    while (xmrViewScalar === 0n) xmrViewScalar = bytesLEToScalar(crypto.randomBytes(32));
+    this.xmrViewPrivKey = scalarToBytesLE(xmrViewScalar);
+    this.xmrViewPubKey = pointToBytes(ed25519.Point.BASE.multiply(xmrViewScalar));
+    this.xmrVaultAddress = encodeMoneroAddress({
+      network: 'mainnet',
+      spendPubKey: this.edFrost.groupPubKey,
+      viewPubKey: this.xmrViewPubKey,
+      isSubaddress: false,
+    });
+    this.xmrSubaddressPool = {};
+    for (let minor = 1; minor <= 32; minor++) {
+      this.xmrSubaddressPool[String(minor)] = deriveMoneroSubaddress({
+        spendPubKey: this.edFrost.groupPubKey,
+        viewPrivKey: this.xmrViewPrivKey,
+        major: 0,
+        minor,
+        network: 'mainnet',
+      }).address;
+    }
+
     this.vaultAddresses = {
       BTC: this.btcVaultAddress,
+      XMR: this.xmrVaultAddress,
       XAH: this.xahVaultAccount,
       XRP: this.xrpVaultAccount,
       XLM: this.xlmVaultAddress,
@@ -170,8 +217,11 @@ class SuperDexClusterSim {
     this.btcHeight = 880_000;
     this.btcLastBlockHash = crypto.randomBytes(32).toString('hex');
     this.adaHeight = 14_340_000;
+    this.xmrHeight = 3_830_000;
+    this.xmrNextGlobalIdx = 170_400_000n;
     this.btcVerifiedPayouts = [];
     this.adaVerifiedPayouts = [];
+    this.xmrVerifiedPayouts = [];
     this.xahVerifiedTxs = [];
     this.xrpVerifiedTxs = [];
     this.xlmVerifiedTxs = [];
@@ -189,6 +239,7 @@ class SuperDexClusterSim {
       vaultAddresses: this.vaultAddresses,
       vaultScriptPubKeyHex: this.btcVaultScriptPubKeyHex,
       vaultAdaAddressHex: this.adaVaultAddressHex,
+      xmrSubaddressPool: this.xmrSubaddressPool,
     });
   }
 
@@ -315,6 +366,54 @@ class SuperDexClusterSim {
     };
     this.pendingL1Observations.push(obs);
     return { txid: parsed.txid, rawHex: assembled.rawHex, blockHeight: this.adaHeight, obs };
+  }
+
+  /**
+   * Simulates a real RingCT v2 stealth output sent to the cluster's primary (`4...`) or
+   * allocated subaddress (`8...`, `subaddrMinor > 0`) Monero vault.
+   */
+  submitXmrDeposit({ amountPiconero, subaddrMajor = 0, subaddrMinor = 0, memo = null, confirmations = 10 }) {
+    this.xmrHeight += 1;
+    const sub = deriveMoneroSubaddress({
+      spendPubKey: this.edFrost.groupPubKey,
+      viewPrivKey: this.xmrViewPrivKey,
+      major: subaddrMajor,
+      minor: subaddrMinor,
+      network: 'mainnet',
+    });
+    let rScalar = 0n;
+    while (rScalar === 0n) rScalar = bytesLEToScalar(crypto.randomBytes(32));
+    const txPubKey = sub.isSubaddress
+      ? pointToBytes(pointFromBytes(sub.spendPubKey).multiply(rScalar))
+      : pointToBytes(ed25519.Point.BASE.multiply(rScalar));
+    const deriv = generateKeyDerivation(sub.viewPubKey, rScalar);
+    const hs = derivationToScalar(deriv, 0);
+    const outPubKey = pointToBytes(ed25519.Point.BASE.multiply(hs).add(pointFromBytes(sub.spendPubKey)));
+    const mask = genCommitmentMask(scalarToBytesLE(hs));
+    const commitment = pointToBytes(pedersenCommit(mask, BigInt(amountPiconero)));
+    const txid = crypto.randomBytes(32).toString('hex');
+    const globalIndex = (this.xmrNextGlobalIdx++).toString();
+
+    this.pendingL1Observations.push({
+      type: 'l1_deposit',
+      chain: 'XMR',
+      asset: 'XMR',
+      txid,
+      vout: 0,
+      globalIndex,
+      amountAtomic: BigInt(amountPiconero).toString(),
+      confirmations,
+      blockHeight: this.xmrHeight,
+      memo,
+      senderAddr: null,
+      outPubKeyHex: outPubKey.toString('hex'),
+      txPubKeyHex: txPubKey.toString('hex'),
+      subaddrMajor,
+      subaddrMinor,
+      commitmentMaskHex: scalarToBytesLE(mask).toString('hex'),
+      commitmentHex: commitment.toString('hex'),
+    });
+    return { txid, globalIndex, blockHeight: this.xmrHeight, depositAddress: sub.address };
   }
 
   queueObservation(obs) {
@@ -570,6 +669,156 @@ class SuperDexClusterSim {
         inputs: intent.inputs,
         outputs: intent.outputs,
         blockHeight: this.adaHeight,
+      };
+    }
+
+    if (intent.type === 'xmr_frost_payout' || intent.type === 'xmr_frost_sweep') {
+      const quarantinedIds = new Set(Object.keys(state.quarantinedUntilRound || {}));
+      const activePkgs = this.edFrost.packages.filter((p) => !quarantinedIds.has(p.id));
+      const chosenPkgs = activePkgs.slice(0, this.quorumMin);
+      const selectedIds = chosenPkgs.map((p) => p.id);
+
+      const prfSeed = crypto.createHmac('sha256', this.xmrViewPrivKey).update(`sim-ring:${intent.id}`).digest();
+      const enrichedInputs = intent.inputs.map((inp) => {
+        const realIdx = BigInt(inp.globalIndex);
+        const ring = [{ globalIndex: realIdx.toString(), dest: inp.outPubKeyHex, mask: inp.commitmentHex }];
+        for (let k = 1; k < XMR_DEFAULT_RING_SIZE; k++) {
+          const gi = (realIdx - BigInt(k * 7)).toString();
+          ring.push({
+            globalIndex: gi,
+            dest: pointToBytes(hashToEc(crypto.createHmac('sha256', prfSeed).update(`d:${inp.key}:${k}`).digest())).toString('hex'),
+            mask: pointToBytes(hashToEc(crypto.createHmac('sha256', prfSeed).update(`m:${inp.key}:${k}`).digest())).toString('hex'),
+          });
+        }
+        ring.sort((a, b) => (BigInt(a.globalIndex) < BigInt(b.globalIndex) ? -1 : 1));
+        return { ...inp, ring };
+      });
+
+      const keyImagesByInputKey = new Map();
+      const commitsByInputKey = new Map();
+      const noncesByInputAndId = new Map();
+      const partialKiByInputKey = new Map();
+
+      for (const inp of enrichedInputs) {
+        const pKiMap = new Map();
+        const cMap = new Map();
+        const nMap = new Map();
+        for (const pkg of chosenPkgs) {
+          const kiPart = computePartialKeyImageWithDleq({
+            signingShareBytes: pkg.secret.signingShare,
+            verifyingShareBytes: pkg.public.verifyingShares[pkg.id],
+            outputPubKey32: inp.outPubKeyHex,
+            signerId: pkg.id,
+          });
+          if (!verifyPartialKeyImageDleq({
+            verifyingShareBytes: pkg.public.verifyingShares[pkg.id],
+            outputPubKey32: inp.outPubKeyHex,
+            partialKeyImageBytes: kiPart.partialKeyImage,
+            dleqProof: kiPart.dleqProof,
+            signerId: pkg.id,
+          })) {
+            throw new Error(`DLEQ failed for signer ${pkg.id}`);
+          }
+          pKiMap.set(pkg.id, kiPart.partialKeyImage);
+          const nc = createFrostClsagNonceCommit({ outputPubKey32: inp.outPubKeyHex });
+          cMap.set(pkg.id, nc.commit);
+          nMap.set(pkg.id, nc.nonces);
+        }
+        const deriv = generateKeyDerivation(inp.txPubKeyHex, this.xmrViewPrivKey);
+        const hs = derivationToScalar(deriv, inp.vout);
+        const subOff = deriveSubaddressSecretScalar(this.xmrViewPrivKey, inp.subaddrMajor || 0, inp.subaddrMinor || 0);
+        keyImagesByInputKey.set(inp.key, aggregateThresholdKeyImage({
+          outputPubKey32: inp.outPubKeyHex,
+          outputDerivationScalar: hs,
+          subaddrOffsetScalar: subOff,
+          selectedIds,
+          partialKeyImagesById: pKiMap,
+        }));
+        commitsByInputKey.set(inp.key, cMap);
+        noncesByInputAndId.set(inp.key, nMap);
+        partialKiByInputKey.set(inp.key, pKiMap);
+      }
+
+      const prepared = prepareUnsignedMoneroRingCtTx({
+        inputs: enrichedInputs,
+        outputs: intent.outputs.map((o) => ({
+          address: o.address,
+          amountPiconero: BigInt(o.valuePiconero),
+          isChange: Boolean(o.isChange),
+        })),
+        feePiconero: BigInt(intent.feePiconero),
+        viewPrivKey: this.xmrViewPrivKey,
+        spendPubKey: this.edFrost.groupPubKey,
+        network: 'mainnet',
+        prfKey32: this.xmrViewPrivKey,
+        contextTag: `sim:${this.roundSeq}:${intent.id}`,
+        keyImagesByInputKey,
+        commitsByInputKey,
+        selectedIds,
+      });
+
+      const sharesByInputKey = new Map();
+      for (const cCtx of prepared.clsagContexts) {
+        const sMap = new Map();
+        for (const pkg of chosenPkgs) {
+          const sh = computeFrostClsagSignShare({
+            signingShareBytes: pkg.secret.signingShare,
+            signerId: pkg.id,
+            selectedIds,
+            nonces: noncesByInputAndId.get(cCtx.inputKey).get(pkg.id),
+            bindingRho: cCtx.rhosById.get(pkg.id),
+            cReal: cCtx.cReal,
+            muP: cCtx.muP,
+          });
+          if (!verifyFrostClsagSignShare({
+            verifyingShareBytes: pkg.public.verifyingShares[pkg.id],
+            partialKeyImageBytes: partialKiByInputKey.get(cCtx.inputKey).get(pkg.id),
+            outputPubKey32: cCtx.outputPubKeyHex,
+            commit: commitsByInputKey.get(cCtx.inputKey).get(pkg.id),
+            bindingRho: cCtx.rhosById.get(pkg.id),
+            signerId: pkg.id,
+            selectedIds,
+            cReal: cCtx.cReal,
+            muP: cCtx.muP,
+            shareScalarBytes: sh,
+          })) {
+            throw new Error(`FROST-CLSAG share verify failed for ${pkg.id}`);
+          }
+          sMap.set(pkg.id, sh);
+        }
+        sharesByInputKey.set(cCtx.inputKey, sMap);
+      }
+
+      const finalized = finalizeMoneroFrostClsagTx({ prepared, sharesByInputKey, selectedIds });
+      const check = verifyMoneroRingCtTx({
+        rawTxOrParsed: finalized.rawHex,
+        inputRings: prepared.clsagContexts.map((c) => c.ring),
+      });
+      if (!check.ok) throw new Error(`Monero RingCT verify failed: ${check.error}`);
+
+      const outputMetaWithIdx = finalized.outputMeta.map((m) => ({
+        ...m,
+        globalIndex: (this.xmrNextGlobalIdx++).toString(),
+      }));
+      this.xmrVerifiedPayouts.push({
+        intentId: intent.id,
+        type: intent.type,
+        txid: finalized.txid,
+        byteLength: finalized.rawBytes.length,
+        destAddr: intent.destAddr,
+        amount: intent.amount,
+        feePiconero: intent.feePiconero,
+        verified: true,
+      });
+      return {
+        intentId: intent.id,
+        type: intent.type,
+        status: 'confirmed',
+        txid: finalized.txid,
+        inputs: intent.inputs,
+        outputs: intent.outputs,
+        outputMeta: outputMetaWithIdx,
+        blockHeight: ++this.xmrHeight,
       };
     }
 

@@ -9,6 +9,7 @@ const superdex = require('./core/superdex');
 const frost = require('./crypto/frost');
 const enclave = require('./crypto/enclave');
 const bitcoinTaproot = require('./chains/bitcoin-taproot');
+const monero = require('./chains/monero');
 const txCodecs = require('./chains/tx-codecs');
 const ilpStream = require('./chains/ilp-stream');
 const nplVote = require('./bridge/npl-vote');
@@ -38,6 +39,7 @@ module.exports = {
   frost,
   enclave,
   bitcoinTaproot,
+  monero,
   txCodecs,
   ilpStream,
   nplVote,

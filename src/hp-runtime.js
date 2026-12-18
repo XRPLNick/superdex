@@ -202,6 +202,9 @@ function handleReadRequest(state, config, req, codeHash = null, extra = {}) {
     const availUtxos = Object.values(state.btcUtxos || {}).filter((u) => u.status === 'available');
     const availLtcUtxos = Object.values(state.ltcUtxos || {}).filter((u) => u.status === 'available');
     const availAdaUtxos = Object.values(state.adaUtxos || {}).filter((u) => u.status === 'available');
+    const availXmrOutputs = Object.values(state.xmrOutputs || {}).filter(
+      (u) => u.status === 'available' && u.globalIndex !== null && u.globalIndex !== undefined
+    );
     return {
       ok: true,
       type: 'vaults',
@@ -211,6 +214,8 @@ function handleReadRequest(state, config, req, codeHash = null, extra = {}) {
       availableBtcUtxoShards: availUtxos.length,
       availableLtcUtxoShards: availLtcUtxos.length,
       availableAdaUtxoShards: availAdaUtxos.length,
+      availableXmrOutputShards: availXmrOutputs.length,
+      availableXmrSubaddresses: Object.keys(state.xmrSubaddressPool || {}).length,
       activeDepositIntentsCount: Object.keys(state.depositIntents || {}).length,
       activeIlpStreamsCount: Object.values(state.ilpStreams || {}).filter((s) => s.status === 'open').length,
       delayedWithdrawalsCount: (state.delayedWithdrawals || []).length,
@@ -600,6 +605,9 @@ async function runHotPocketRound(ctx, {
         preState.vaultScriptPubKeyHex = prep.vaultInit.vaultScriptPubKeyHex;
         if (prep.vaultInit.vaultLtcScriptPubKeyHex) preState.vaultLtcScriptPubKeyHex = prep.vaultInit.vaultLtcScriptPubKeyHex;
         if (prep.vaultInit.vaultAdaAddressHex) preState.vaultAdaAddressHex = prep.vaultInit.vaultAdaAddressHex;
+        if (prep.vaultInit.xmrSubaddressPool && Object.keys(prep.vaultInit.xmrSubaddressPool).length > 0) {
+          preState.xmrSubaddressPool = { ...(preState.xmrSubaddressPool || {}), ...prep.vaultInit.xmrSubaddressPool };
+        }
         if (prep.vaultInit.signerList) preState.signerList = prep.vaultInit.signerList;
         writeJsonAtomic(stateFile, preState);
       }

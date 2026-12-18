@@ -32,6 +32,26 @@ const { solanaAddressFromEd25519Pub } = require('../chains/solana');
 const { encodeAlgorandAddress } = require('../chains/algorand');
 const { nearImplicitAccountFromEd25519Pub } = require('../chains/near');
 const {
+  encodeMoneroAddress,
+  deriveMoneroSubaddress,
+  bytesLEToScalar,
+  scalarToBytesLE,
+  pointFromBytes,
+  pointToBytes,
+  isPrimeSubgroupPoint,
+  computePartialKeyImageWithDleq,
+  verifyPartialKeyImageDleq,
+  aggregateThresholdKeyImage,
+  createFrostClsagNonceCommit,
+  prepareUnsignedMoneroRingCtTx,
+  computeFrostClsagSignShare,
+  verifyFrostClsagSignShare,
+  finalizeMoneroFrostClsagTx,
+  generateKeyDerivation,
+  derivationToScalar,
+  deriveSubaddressSecretScalar,
+} = require('../chains/monero');
+const {
   deriveClassicAddressFromEd25519Pub,
   encodeStellarPublicKey,
   signXrplMultiSign,
@@ -312,6 +332,134 @@ async function runLiveFrostDkgOverNpl({
 }
 
 /**
+ * Ensures the cluster holds a UNL-private Monero view key `a` sealed strictly
+ * inside `keyDir/xmr-view.json` (never stored in replicated `state.json` and
+ * never derivable from public spend key `B`).
+ */
+async function ensureClusterXmrViewKey({
+  ctx,
+  broker,
+  keyDir,
+  membersHash,
+  enclaveOpts = {},
+  config = {},
+  timeoutMs = 5000,
+}) {
+  const Fn = ed25519.Point.Fn;
+  const viewFile = path.join(keyDir, 'xmr-view.json');
+
+  if (config?.vaultAccounts?.XMR_VIEW_KEY_HEX) {
+    const aScalar = bytesLEToScalar(Buffer.from(config.vaultAccounts.XMR_VIEW_KEY_HEX, 'hex'));
+    if (aScalar === 0n) throw new Error('Invalid zero XMR_VIEW_KEY_HEX');
+    const aBytes = scalarToBytesLE(aScalar);
+    const APt = ed25519.Point.BASE.multiply(aScalar);
+    const rec = {
+      membersHash,
+      viewPrivHex: aBytes.toString('hex'),
+      viewPubHex: pointToBytes(APt).toString('hex'),
+    };
+    writeSealedJsonAtomic(viewFile, rec, { ...enclaveOpts, label: 'xmr-view.json' });
+    return rec;
+  }
+
+  const existing = readSealedJson(viewFile, { ...enclaveOpts, expectedLabel: 'xmr-view.json' });
+  const localHave = Boolean(existing && existing.membersHash === membersHash && existing.viewPrivHex && existing.viewPubHex);
+  const vkCheck = await broker.vote(
+    `xmr-vk-check-${ctx.lclSeqNo}`,
+    { ready: localHave, viewPubHex: localHave ? existing.viewPubHex : null },
+    { expected: broker.members.length, timeoutMs }
+  );
+  if (localHave && vkCheck.every((v) => v.data?.ready === true && v.data?.viewPubHex === existing.viewPubHex)) {
+    return existing;
+  }
+
+  const members = broker.members;
+  const n = members.length;
+  const sessionId = `xmr-vk-${ctx.lclSeqNo}-${membersHash.slice(0, 8)}`;
+
+  // Generate random non-zero local contribution a_i and commitment A_i = a_i * G
+  let myShareScalar = 0n;
+  while (myShareScalar === 0n) myShareScalar = bytesLEToScalar(crypto.randomBytes(32));
+  const myShareBytes = scalarToBytesLE(myShareScalar);
+  const myCommitHex = pointToBytes(ed25519.Point.BASE.multiply(myShareScalar)).toString('hex');
+  const eph = generateEphemeralX25519KeyPair();
+
+  const v1 = await broker.vote(
+    `xmr-vk1-${sessionId}`,
+    { commitHex: myCommitHex, x25519PubHex: toHex(eph.publicKey) },
+    { expected: n, timeoutMs }
+  );
+  const r1ByMember = new Map();
+  for (const v of v1) {
+    if (!v.data?.commitHex || !v.data?.x25519PubHex) continue;
+    r1ByMember.set(v.sender, {
+      commitHex: String(v.data.commitHex).toLowerCase(),
+      x25519Pub: toU8(v.data.x25519PubHex),
+    });
+  }
+  if (r1ByMember.size !== n) {
+    throw new Error(`XMR view-key round 1 incomplete: ${r1ByMember.size}/${n}`);
+  }
+
+  const others = members.filter((m) => m !== ctx.publicKey);
+  const encryptedShares = {};
+  for (const peer of others) {
+    const peerInfo = r1ByMember.get(peer);
+    encryptedShares[peer] = encryptDkgShare({
+      senderId: ctx.publicKey,
+      receiverId: peer,
+      senderX25519Priv: eph.secretKey,
+      receiverX25519Pub: peerInfo.x25519Pub,
+      shareBytes: myShareBytes,
+      sessionId,
+    });
+  }
+
+  const v2 = await broker.vote(
+    `xmr-vk2-${sessionId}`,
+    { shares: encryptedShares },
+    { expected: n, timeoutMs }
+  );
+
+  let sumScalar = myShareScalar;
+  for (const peer of others) {
+    const peerInfo = r1ByMember.get(peer);
+    const msg = v2.find((x) => x.sender === peer);
+    const env = msg?.data?.shares?.[ctx.publicKey];
+    if (!env) throw new Error(`XMR view-key round 2 missing share from ${peer.slice(0, 10)}`);
+    const plainBytes = decryptDkgShare({
+      envelope: env,
+      receiverX25519Priv: eph.secretKey,
+      senderX25519Pub: peerInfo.x25519Pub,
+      sessionId,
+    });
+    const peerScalar = bytesLEToScalar(plainBytes);
+    const checkCommit = pointToBytes(ed25519.Point.BASE.multiply(peerScalar)).toString('hex');
+    if (checkCommit !== peerInfo.commitHex) {
+      throw new Error(`XMR view-key commitment mismatch from ${peer.slice(0, 10)}`);
+    }
+    sumScalar = Fn.add(sumScalar, peerScalar);
+  }
+  if (sumScalar === 0n) sumScalar = 1n;
+
+  const viewPrivHex = scalarToBytesLE(sumScalar).toString('hex');
+  const viewPubHex = pointToBytes(ed25519.Point.BASE.multiply(sumScalar)).toString('hex');
+  const rec = { membersHash, viewPrivHex, viewPubHex };
+  writeSealedJsonAtomic(viewFile, rec, { ...enclaveOpts, label: 'xmr-view.json' });
+  return rec;
+}
+
+function buildPublicXmrSubaddressPool({ spendPubKey, viewPrivHex, network = 'mainnet', count = 64 }) {
+  const pool = {};
+  const viewPriv = Buffer.from(viewPrivHex, 'hex');
+  for (let minor = 1; minor <= count; minor++) {
+    const sub = deriveMoneroSubaddress({ spendPubKey, viewPrivKey: viewPriv, major: 0, minor, network });
+    pool[String(minor)] = sub.address;
+  }
+  return pool;
+}
+
+/**
  * Ensures the cluster holds matching 5-of-7 dual-curve FROST keys + per-node L1 MultiSign keys
  * in `keyDir` (strictly outside HotPocket's consensus `stateDir`).
  */
@@ -368,9 +516,35 @@ async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, timeoutMs =
 
   const adaNetwork = config.adaNetwork || (config.btcNetwork && config.btcNetwork !== 'mainnet' ? 'preprod' : 'mainnet');
   const ltcNetwork = config.ltcNetwork || (config.btcNetwork && config.btcNetwork !== 'mainnet' ? 'tltc' : 'ltc');
+  const xmrNetwork = config.xmrNetwork || (config.btcNetwork && config.btcNetwork !== 'mainnet' ? 'stagenet' : 'mainnet');
+  const subaddrCount = Math.max(8, Number(config.xmrSubaddressPoolSize ?? 64));
 
   if (clusterReady) {
     const mergedSigners = { ...(meta.peerL1Signers || {}), ...peerL1Signers };
+    const xmrView = await ensureClusterXmrViewKey({
+      ctx,
+      broker,
+      keyDir,
+      membersHash,
+      enclaveOpts,
+      config,
+      timeoutMs,
+    });
+    const xmrVaultAddress =
+      meta.vaultAddresses?.XMR ||
+      config.vaultAccounts?.XMR ||
+      encodeMoneroAddress({
+        network: xmrNetwork,
+        spendPubKey: edPkg.groupPubKey,
+        viewPubKey: Buffer.from(xmrView.viewPubHex, 'hex'),
+        isSubaddress: false,
+      });
+    const xmrSubaddressPool = buildPublicXmrSubaddressPool({
+      spendPubKey: edPkg.groupPubKey,
+      viewPrivHex: xmrView.viewPrivHex,
+      network: xmrNetwork,
+      count: subaddrCount,
+    });
     const adaDerived = cardanoEnterpriseAddressFromEd25519Pub(edPkg.groupPubKey, adaNetwork);
     const adaVaultAddress = meta.vaultAddresses?.ADA || config.vaultAccounts?.ADA || adaDerived.address;
     const adaAddressHex = meta.adaAddressHex || (
@@ -389,6 +563,7 @@ async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, timeoutMs =
     const vaultAddresses = {
       ...meta.vaultAddresses,
       LTC: ltcVaultAddress,
+      XMR: xmrVaultAddress,
       SOL: solVaultAddress,
       ALGO: algoVaultAddress,
       NEAR: nearVaultAddress,
@@ -406,6 +581,9 @@ async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, timeoutMs =
       btcScriptPubKeyHex: meta.btcScriptPubKeyHex,
       ltcScriptPubKeyHex,
       adaAddressHex,
+      xmrViewPrivHex: xmrView.viewPrivHex,
+      xmrViewPubHex: xmrView.viewPubHex,
+      xmrSubaddressPool,
       taproot: btcPkg.taproot,
     };
   }
@@ -443,12 +621,35 @@ async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, timeoutMs =
     sessionTag,
     timeoutMs,
   });
+  const xmrView = await ensureClusterXmrViewKey({
+    ctx,
+    broker,
+    keyDir,
+    membersHash,
+    enclaveOpts,
+    config,
+    timeoutMs,
+  });
 
   const btcVaultAddress = taprootAddressFromOutputPubX(btcPkg.taproot.outputPubX, config.btcNetwork || 'mainnet');
   const btcScriptPubKeyHex = buildTaprootVaultScriptPubKey(btcPkg.taproot.outputPubX).toString('hex');
   const ltcVaultAddress =
     config.vaultAccounts?.LTC || litecoinTaprootAddressFromOutputPubX(btcPkg.taproot.outputPubX, ltcNetwork);
   const ltcScriptPubKeyHex = btcScriptPubKeyHex;
+  const xmrVaultAddress =
+    config.vaultAccounts?.XMR ||
+    encodeMoneroAddress({
+      network: xmrNetwork,
+      spendPubKey: edPkg.groupPubKey,
+      viewPubKey: Buffer.from(xmrView.viewPubHex, 'hex'),
+      isSubaddress: false,
+    });
+  const xmrSubaddressPool = buildPublicXmrSubaddressPool({
+    spendPubKey: edPkg.groupPubKey,
+    viewPrivHex: xmrView.viewPrivHex,
+    network: xmrNetwork,
+    count: subaddrCount,
+  });
   const xahVaultAccount = config.vaultAccounts?.XAH || deriveClassicAddressFromEd25519Pub(edPkg.groupPubKey);
   const xrpVaultAccount =
     config.vaultAccounts?.XRP ||
@@ -466,6 +667,7 @@ async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, timeoutMs =
   const vaultAddresses = {
     BTC: btcVaultAddress,
     LTC: ltcVaultAddress,
+    XMR: xmrVaultAddress,
     SOL: solVaultAddress,
     ALGO: algoVaultAddress,
     NEAR: nearVaultAddress,
@@ -484,6 +686,7 @@ async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, timeoutMs =
     btcScriptPubKeyHex,
     ltcScriptPubKeyHex,
     adaAddressHex,
+    xmrViewPubHex: xmrView.viewPubHex,
     peerL1Signers,
   };
   writeSealedJsonAtomic(metaFile, nextMeta, { ...enclaveOpts, label: 'cluster-meta.json' });
@@ -500,6 +703,9 @@ async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, timeoutMs =
     btcScriptPubKeyHex,
     ltcScriptPubKeyHex,
     adaAddressHex,
+    xmrViewPrivHex: xmrView.viewPrivHex,
+    xmrViewPubHex: xmrView.viewPubHex,
+    xmrSubaddressPool,
     taproot: btcPkg.taproot,
   };
 }
@@ -638,6 +844,288 @@ async function signFrostOverNpl({
 }
 
 // ---------------------------------------------------------------------------
+// Live 2-Exchange Hardened Monero FROST-CLSAG Signing (DLEQ Key Images + Blame)
+// ---------------------------------------------------------------------------
+async function signMoneroFrostClsagOverNpl({
+  ctx,
+  broker,
+  keyPkg,
+  xmrViewPrivHex,
+  intent,
+  ringsByInputKey,
+  network = 'mainnet',
+  clusterId = 'superdex-v1',
+  lclSeqNo,
+  quarantinedIds = [],
+  tag,
+  timeoutMs = 5000,
+  faultMode = null,
+}) {
+  const { FROST } = getSuite('ed25519');
+  const members = broker.members;
+  const n = members.length;
+  const min = keyPkg.public.signers.min;
+  const idByMember = new Map(members.map((pub, idx) => [pub, FROST.Identifier.fromNumber(idx + 1)]));
+  const myId = keyPkg.secret.identifier;
+  const viewPrivBuf = Buffer.from(xmrViewPrivHex, 'hex');
+
+  const inputs = (intent.inputs || []).map((inp) => ({
+    ...inp,
+    ring: ringsByInputKey instanceof Map ? ringsByInputKey.get(inp.key) : ringsByInputKey[inp.key],
+  }));
+  if (inputs.length === 0 || inputs.some((i) => !Array.isArray(i.ring) || i.ring.length < 2)) {
+    return { ok: false, error: 'invalid_monero_input_rings', blamedSigners: [] };
+  }
+
+  const localExcluded = new Set(quarantinedIds);
+  const blamedSigners = [];
+
+  for (let attempt = 0; attempt < n; attempt++) {
+    // Exchange 1: DLEQ-verified partial key images + fresh in-RAM dual CLSAG nonces per input
+    const myNoncesByKey = new Map();
+    let payload1 = { id: myId, inputs: null };
+    if (!localExcluded.has(myId) && faultMode !== 'offline') {
+      const perInput = {};
+      for (const inp of inputs) {
+        const kiPart = computePartialKeyImageWithDleq({
+          signingShareBytes: keyPkg.secret.signingShare,
+          verifyingShareBytes: keyPkg.public.verifyingShares[myId],
+          outputPubKey32: inp.outPubKeyHex,
+          signerId: myId,
+        });
+        if (faultMode === 'bad_dleq') {
+          // Corrupt partial key image while keeping proof to test DLEQ anti-cheat detection
+          const badKi = Buffer.from(kiPart.partialKeyImage);
+          badKi[0] ^= 0x01;
+          kiPart.partialKeyImageHex = badKi.toString('hex');
+        }
+        const nonceObj = createFrostClsagNonceCommit({ outputPubKey32: inp.outPubKeyHex });
+        myNoncesByKey.set(inp.key, nonceObj.nonces);
+        perInput[inp.key] = {
+          partialKeyImageHex: kiPart.partialKeyImageHex,
+          dleqProof: kiPart.dleqProof,
+          commit: nonceObj.commit,
+        };
+      }
+      payload1 = { id: myId, inputs: perInput };
+    }
+
+    const v1 = await broker.vote(`xmr-s1-${tag}-${attempt}`, payload1, { expected: n, timeoutMs });
+    const validR1ById = new Map();
+    const r1Blame = [];
+
+    for (const v of v1) {
+      const expectedId = idByMember.get(v.sender);
+      if (!expectedId || localExcluded.has(expectedId)) continue;
+      if (!v.data || v.data.id !== expectedId || !v.data.inputs) continue;
+
+      let allInputsOk = true;
+      for (const inp of inputs) {
+        const entry = v.data.inputs[inp.key];
+        if (!entry || !entry.partialKeyImageHex || !entry.dleqProof || !entry.commit) {
+          allInputsOk = false;
+          break;
+        }
+        const dleqOk = verifyPartialKeyImageDleq({
+          verifyingShareBytes: keyPkg.public.verifyingShares[expectedId],
+          outputPubKey32: inp.outPubKeyHex,
+          partialKeyImageBytes: entry.partialKeyImageHex,
+          dleqProof: entry.dleqProof,
+          signerId: expectedId,
+        });
+        if (!dleqOk) {
+          allInputsOk = false;
+          r1Blame.push({ id: expectedId, reason: 'invalid_xmr_key_image_dleq', attempt });
+          break;
+        }
+        try {
+          const pts = [
+            pointFromBytes(entry.commit.hidingGHex),
+            pointFromBytes(entry.commit.bindingGHex),
+            pointFromBytes(entry.commit.hidingHpHex),
+            pointFromBytes(entry.commit.bindingHpHex),
+          ];
+          if (pts.some((pt) => !isPrimeSubgroupPoint(pt))) {
+            allInputsOk = false;
+            r1Blame.push({ id: expectedId, reason: 'invalid_xmr_nonce_commit', attempt });
+            break;
+          }
+        } catch {
+          allInputsOk = false;
+          r1Blame.push({ id: expectedId, reason: 'invalid_xmr_nonce_commit', attempt });
+          break;
+        }
+      }
+      if (allInputsOk) {
+        validR1ById.set(expectedId, v.data.inputs);
+      }
+    }
+
+    for (const b of r1Blame) {
+      blamedSigners.push(b);
+      localExcluded.add(b.id);
+    }
+
+    const selectedIds = selectRotatedQuorum([...validR1ById.keys()], min, lclSeqNo, attempt, localExcluded);
+    if (!selectedIds) {
+      return { ok: false, error: 'insufficient_honest_xmr_signers', blamedSigners };
+    }
+
+    // Aggregate threshold Key Images + prepare deterministic RingCT v2 + CLSAG ring challenges
+    const keyImagesByInputKey = new Map();
+    const commitsByInputKey = new Map();
+    const partialKiByInputKey = new Map();
+
+    for (const inp of inputs) {
+      const partialKiMap = new Map();
+      const commitMap = new Map();
+      for (const id of selectedIds) {
+        const e = validR1ById.get(id)[inp.key];
+        partialKiMap.set(id, Buffer.from(e.partialKeyImageHex, 'hex'));
+        commitMap.set(id, e.commit);
+      }
+      const deriv = generateKeyDerivation(inp.txPubKeyHex, viewPrivBuf);
+      const hs = derivationToScalar(deriv, inp.vout);
+      const subOff = deriveSubaddressSecretScalar(viewPrivBuf, inp.subaddrMajor || 0, inp.subaddrMinor || 0);
+      const aggI = aggregateThresholdKeyImage({
+        outputPubKey32: inp.outPubKeyHex,
+        outputDerivationScalar: hs,
+        subaddrOffsetScalar: subOff,
+        selectedIds,
+        partialKeyImagesById: partialKiMap,
+      });
+      keyImagesByInputKey.set(inp.key, aggI);
+      commitsByInputKey.set(inp.key, commitMap);
+      partialKiByInputKey.set(inp.key, partialKiMap);
+    }
+
+    const prepared = prepareUnsignedMoneroRingCtTx({
+      inputs,
+      outputs: (intent.outputs || []).map((o) => ({
+        address: o.address,
+        amountPiconero: BigInt(o.valuePiconero),
+        isChange: Boolean(o.isChange),
+      })),
+      feePiconero: BigInt(intent.feePiconero),
+      viewPrivKey: viewPrivBuf,
+      spendPubKey: keyPkg.groupPubKey,
+      network,
+      prfKey32: viewPrivBuf,
+      contextTag: `${clusterId}:${lclSeqNo}:${intent.id}:${attempt}`,
+      keyImagesByInputKey,
+      commitsByInputKey,
+      selectedIds,
+    });
+
+    // Exchange 2: Partial FROST-CLSAG shares for each input
+    let payload2 = { id: myId, shares: null };
+    if (selectedIds.includes(myId) && myNoncesByKey.size === inputs.length) {
+      if (faultMode === 'drop_round2') {
+        payload2 = { id: myId, shares: null };
+      } else {
+        const sharesObj = {};
+        for (const cCtx of prepared.clsagContexts) {
+          let sh = computeFrostClsagSignShare({
+            signingShareBytes: keyPkg.secret.signingShare,
+            signerId: myId,
+            selectedIds,
+            nonces: myNoncesByKey.get(cCtx.inputKey),
+            bindingRho: cCtx.rhosById.get(myId),
+            cReal: cCtx.cReal,
+            muP: cCtx.muP,
+          });
+          if (faultMode === 'corrupt_round2') {
+            const bad = Buffer.from(sh);
+            bad[0] ^= 0xff;
+            sh = bad;
+          }
+          sharesObj[cCtx.inputKey] = sh.toString('hex');
+        }
+        payload2 = { id: myId, shares: sharesObj };
+      }
+    }
+
+    // Wipe local nonces from memory immediately after producing Round-2 shares
+    myNoncesByKey.clear();
+
+    const v2 = await broker.vote(`xmr-s2-${tag}-${attempt}`, payload2, { expected: n, timeoutMs });
+    const sharesBySenderId = new Map();
+    for (const v of v2) {
+      const expectedId = idByMember.get(v.sender);
+      if (expectedId && v.data?.id === expectedId && v.data.shares && typeof v.data.shares === 'object') {
+        sharesBySenderId.set(expectedId, v.data.shares);
+      }
+    }
+
+    // Identifiable-abort share verification across BOTH G and H_p(P) for every selected signer
+    const sharesByInputKey = new Map();
+    for (const cCtx of prepared.clsagContexts) sharesByInputKey.set(cCtx.inputKey, new Map());
+
+    const roundBlame = [];
+    for (const id of selectedIds) {
+      const sObj = sharesBySenderId.get(id);
+      if (!sObj) {
+        roundBlame.push({ id, reason: 'missing_xmr_clsag_share', attempt });
+        continue;
+      }
+      let signerOk = true;
+      for (const cCtx of prepared.clsagContexts) {
+        const shHex = sObj[cCtx.inputKey];
+        if (typeof shHex !== 'string' || !/^[0-9a-f]{64}$/i.test(shHex)) {
+          signerOk = false;
+          break;
+        }
+        const ok = verifyFrostClsagSignShare({
+          verifyingShareBytes: keyPkg.public.verifyingShares[id],
+          partialKeyImageBytes: partialKiByInputKey.get(cCtx.inputKey).get(id),
+          outputPubKey32: cCtx.outputPubKeyHex,
+          commit: commitsByInputKey.get(cCtx.inputKey).get(id),
+          bindingRho: cCtx.rhosById.get(id),
+          signerId: id,
+          selectedIds,
+          cReal: cCtx.cReal,
+          muP: cCtx.muP,
+          shareScalarBytes: Buffer.from(shHex, 'hex'),
+        });
+        if (!ok) {
+          signerOk = false;
+          break;
+        }
+        sharesByInputKey.get(cCtx.inputKey).set(id, Buffer.from(shHex, 'hex'));
+      }
+      if (!signerOk) {
+        roundBlame.push({ id, reason: 'invalid_xmr_clsag_share', attempt });
+      }
+    }
+
+    if (roundBlame.length > 0) {
+      for (const b of roundBlame) {
+        blamedSigners.push(b);
+        localExcluded.add(b.id);
+      }
+      continue;
+    }
+
+    const finalized = finalizeMoneroFrostClsagTx({
+      prepared,
+      sharesByInputKey,
+      selectedIds,
+    });
+    return {
+      ok: true,
+      txid: finalized.txid,
+      rawHex: finalized.rawHex,
+      keyImages: finalized.keyImages,
+      outputMeta: finalized.outputMeta,
+      selectedIds,
+      blamedSigners,
+    };
+  }
+
+  return { ok: false, error: 'max_xmr_signing_attempts_exceeded', blamedSigners };
+}
+
+// ---------------------------------------------------------------------------
 // Live NPL MultiSign Collector (XRPL / Xahau SMT\0 & Stellar XDR Envelope)
 // ---------------------------------------------------------------------------
 async function collectMultiSignOverNpl({
@@ -745,7 +1233,9 @@ module.exports = {
   bftAgree,
   ensureLocalL1Signer,
   runLiveFrostDkgOverNpl,
+  ensureClusterXmrViewKey,
   ensureClusterFrostKeys,
   signFrostOverNpl,
+  signMoneroFrostClsagOverNpl,
   collectMultiSignOverNpl,
 };
