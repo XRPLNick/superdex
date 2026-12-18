@@ -222,6 +222,67 @@ function parseXrplDepositObservation({ chain = 'XAH', vaultAccount, tx, meta, va
 }
 
 /**
+ * Safely parses validated Xahau / XRPL `PaymentChannelCreate` or `PaymentChannelFund`
+ * transactions targeting `vaultAccount` into deterministic BFT `paychannel_state` observations.
+ */
+function parseXrplPayChannelObservation({ chain = 'XAH', vaultAccount, tx, meta, validated = true }) {
+  if (!validated || !tx || !meta) return null;
+  if (meta.TransactionResult !== 'tesSUCCESS') return null;
+  const txType = tx.TransactionType;
+  if (txType !== 'PaymentChannelCreate' && txType !== 'PaymentChannelFund') return null;
+
+  let chNode = null;
+  for (const entry of meta.AffectedNodes || []) {
+    const cand = entry.CreatedNode || entry.ModifiedNode;
+    if (cand && cand.LedgerEntryType === 'PayChannel') {
+      chNode = cand;
+      break;
+    }
+  }
+  if (!chNode) return null;
+
+  const fields = chNode.NewFields || chNode.FinalFields || {};
+  const dest = fields.Destination || tx.Destination;
+  if (dest !== vaultAccount) return null;
+
+  const channelIdHex = String(chNode.LedgerIndex || tx.Channel || '').trim().toUpperCase();
+  if (!/^[0-9A-F]{64}$/.test(channelIdHex)) return null;
+
+  const account = fields.Account || tx.Account;
+  const publicKeyHex = String(fields.PublicKey || tx.PublicKey || '').trim().toUpperCase();
+  if (!account || !publicKeyHex) return null;
+
+  const rawAmt = fields.Amount ?? tx.Amount;
+  if (typeof rawAmt !== 'string' && typeof rawAmt !== 'number' && typeof rawAmt !== 'bigint') return null;
+  let capacity;
+  try {
+    capacity = BigInt(String(rawAmt));
+  } catch {
+    return null;
+  }
+  if (capacity <= 0n) return null;
+
+  let trader = account;
+  const firstMemo = tx.Memos?.[0]?.Memo?.MemoData;
+  if (typeof firstMemo === 'string' && /^[0-9a-fA-F]+$/.test(firstMemo)) {
+    const memoStr = Buffer.from(firstMemo, 'hex').toString('utf8').trim();
+    const m = /^SDE?X1:CREDIT:([^\s:]{2,128})$/.exec(memoStr);
+    if (m) trader = m[1];
+  }
+
+  return {
+    type: 'paychannel_state',
+    channelIdHex,
+    chain,
+    asset: chain === 'XRP' ? 'XRP' : 'XAH',
+    trader,
+    account,
+    publicKeyHex,
+    capacityAtomic: capacity.toString(),
+  };
+}
+
+/**
  * Safely parses closed Stellar payment transactions into consensus observations using pure BigInt stroops.
  */
 function parseStellarDepositObservation({
@@ -258,5 +319,6 @@ module.exports = {
   verifySealedCodeHash,
   BitcoinVaultIndexer,
   parseXrplDepositObservation,
+  parseXrplPayChannelObservation,
   parseStellarDepositObservation,
 };

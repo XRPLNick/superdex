@@ -1,0 +1,404 @@
+{
+  "cluster": "Cluster #4 — evrPanel Safe Enclave + Everlink ILP/STREAM + Native-DEX Arbitrage Keeper",
+  "startedAt": "2026-12-18T02:04:50.552Z",
+  "network": "mainnet",
+  "phase0TopUp": {
+    "burnedPriorUriTokens": [],
+    "closedPriorXrpPayChannels": [],
+    "oneClickBtcToXrp": null,
+    "oneClickXrpToAda": null,
+    "xahauEvrBuyOffer": {
+      "txHash": "97305D7327A5D03B2CBF87D064B755CEA359DCEB865F356A586E993179C69A99",
+      "ledgerIndex": 27915508
+    },
+    "priorValidatedL1DexTopUps": {
+      "xahauEvrToXah1": "90E0316FE0E9B5CB02A3D4D834E53B52897D4153F5FED2F4681662ADFA5157EE",
+      "xahauEvrToXah2": "0858B5E57116663471987B04EB16C58818CB98507E76D757FE9316C45A2EF500",
+      "xahauXahToEvr": "72516E5B478A9FF3D592D26128F1079E4E69FCEA762DE48AD27A6D4EEDBCFEFB",
+      "xrplRlusdToXrp": "0229A22A7C3A7225A7C00B0490FC37A1346CA744C3E7A6ECDA598956B930AE2C",
+      "btcToXrp1ClickSweepTxid": "d4a9c35d9c15cc009df93b905b240b48610cce7cb3acf5177b49615392ce44ee",
+      "xrpToAda1ClickDepositTxHash": "C5693E67E5858B0BB35E62CE031B0E338118D291EEDE7AEABC8AD21CD29FDC2A"
+    },
+    "startingBalances": {
+      "xahauXah": "2.090635",
+      "xahauOwnerCount": 1,
+      "xahauEvr": "0.006",
+      "xrplXrp": "6.545174",
+      "xrplRlusd": "0.388392851319804",
+      "cardanoAda": "15.913293"
+    }
+  },
+  "evrPanelV31Hpcore066Canary": {
+    "note": "Validated live boot & cross-ASN P2P peering of ghcr.io/evrpanel/hpcore:0.6.6-ubt.24-njs.20--extend--all--vol--keys--sec--superdex_kek on the 2 active evrPanel v3.1 ASNs on Mainnet before uniting 5 distinct verifiedEvrPanel=1 ASNs on uniform hpcore P2P version.",
+    "image": "ghcr.io/evrpanel/hpcore:0.6.6-ubt.24-njs.20--extend--all--vol--keys--sec--superdex_kek",
+    "hosts": [
+      {
+        "domain": "evernode4.zerp.network",
+        "asn": "AS13037",
+        "country": "GB",
+        "evrPanelVersion": "3.1",
+        "acquireTxHash": "B99365266C450C870980CCAB19BACE51A47EAD7993B9AD355069342B7CFF3678"
+      },
+      {
+        "domain": "takeme1.runonevernode.cloud",
+        "asn": "AS16276",
+        "country": "CA",
+        "evrPanelVersion": "3.1",
+        "acquireTxHash": "958209CA95C5A11C42F10EABD0F51D0972EC5A6AAD3BFF0C2241A43D19788E0D",
+        "p2pPeeredToPrimary": true
+      }
+    ]
+  },
+  "cluster4aPayChannelCanary": {
+    "note": "Prior Cluster #4a 5-ASN verifiedEvrPanel=1 run (DE/US/US/CA/IE) that retired XAH & XRP vaults and settled a live 4-of-5 MultiSigned Xahau PaymentChannelClaim on Mainnet.",
+    "xahVault": "rDa3otBkSf8kVzACe9B2vBTqqfBQVqt9rs",
+    "xahSignerListTxHash": "B938F920BF4E3F38896FEFD696C8F9CF1F55775061D3303C4078D28558071B9B",
+    "xahDisableMasterTxHash": "E2B4D7E737316ECEDF8208F05B5153C8BB2E4B59CF37402EEE44BFF0B667488B",
+    "xrpVault": "rKALfJhcaZevjdS92gaRnGqr2ajYxk9PN1",
+    "xrpSignerListTxHash": "F6FFAE14B5E7EB141221AD4A7F89261B522799DBC0C23C9FCF1E31DF4F00DD7A",
+    "xrpDisableMasterTxHash": "FD7C6F2CD73CFFF9B968079A767788EF31345847F3DCC73E7257E38683C53CC7",
+    "paymentChannelCreateTxHash": "8E6DD400172F7CE35D81E196E12F126931B0E757888DB02884E3F93DCC5981B0",
+    "channelIdHex": "013DE2D7D28D0BDECF5F393B6CAF244AB34B0F11D1D4558A1FFF603EA8DB6452",
+    "xahauMultiSignedPayChannelClaimTxHash": "F3C49BC424B7DB7F781B168DEA03127C93C82ECA79DAC2A534C96BAEF83D9C41",
+    "signersCount": 4,
+    "balanceDrops": "450000"
+  },
+  "cluster4cXahauVaultCanary": {
+    "note": "Prior Cluster #4c 5-ASN verifiedEvrPanel=1 run (US/US/DE/US/FR) that permanently retired fresh Xahau Vault rsCbmjKCT4wcn7owXQxf4c4EQ2XQ8KGnME and BFT-credited Cardano + Xahau deposits across 5/5 Safe Enclave hosts.",
+    "xahVault": "rsCbmjKCT4wcn7owXQxf4c4EQ2XQ8KGnME",
+    "signerListTxHash": "3062019C59BC4EDEF704BE742B4D361ABA591B0EA982AF2CF265A6B6F81A6215",
+    "disableMasterTxHash": "ED2B1F7829E3DB8C99458A7298FB05D0EF10FEB2B9DB96C525F896FD52D5EFB8",
+    "cardanoDepositCanaryTxid": "b5d8f2f6545a056dfaa3457c2849c4a484811bed676724a655ca3a33891e3cda"
+  },
+  "cluster4dXrplPayChannelCanary": {
+    "note": "Prior Cluster #4d 5-ASN verifiedEvrPanel=1 run (US/GB/DE/US/US) that permanently retired XRPL Vault rBWjM9rwM5gmssmiNhPHktovjsacwtccT9, bridged 9.50 ADA -> XRP, and settled a live 4-of-5 MultiSigned XRPL PaymentChannelClaim on XRPL Mainnet.",
+    "xrpVault": "rBWjM9rwM5gmssmiNhPHktovjsacwtccT9",
+    "signerListTxHash": "BFD7D6A8EA59DBC4016BE96511DBF72727B5527CF400082DF15168DFE7E887FE",
+    "disableMasterTxHash": "EFEB9935CF5002B0DD573ECF06AD80CFEF7986EE4A6FD556A68176C6BA302FAB",
+    "paymentChannelCreateTxHash": "D4304E1BD7714459D0AD7DB25678C8E51A8EBB49A06D3D91964C38FCA057193C",
+    "channelIdHex": "EA3693380AE4E039B29D5891F043A4B6548F78100E26CDD79FE131DDE621E9A9",
+    "xrplMultiSignedPayChannelClaimTxHash": "AD2B966C7F6DBE4FA1B4AB43E38CD2794640CF29285793558EE18F6B30517C6D",
+    "ledgerIndex": 109061357,
+    "signersCount": 4,
+    "balanceDrops": "54000"
+  },
+  "hosts": [
+    {
+      "index": 1,
+      "hostAddress": "rhn2d6JMfvXEVwe1FyaZeYkz19xR3UEDT3",
+      "domain": "evernode4.sbnodes.org",
+      "asn": "AS7018",
+      "country": "US",
+      "evrPanelVersion": "2.996e",
+      "image": "evernode/sashimono:hp.latest-ubt.20.04-njs.20--extend--all--vol--keys--sec--superdex_kek",
+      "uriTokenId": "0BA8CA45F6DF86595101DE08CC82C751809CD66F8B0564FDAD1D231EDAD02613",
+      "wsUrl": "wss://evernode4.sbnodes.org:30421",
+      "safeEnclave": {
+        "kekPresent": false,
+        "requireKek": false,
+        "isolatedKeysVolume": false,
+        "filesTotal": 4,
+        "filesSealed": 0,
+        "allSealed": false,
+        "securityLevel": null
+      }
+    },
+    {
+      "index": 2,
+      "hostAddress": "rfFsUrLVesJTLWqg7pn5ewce8J6Nttbupj",
+      "domain": "evernode8.infoevernode.xyz",
+      "asn": "AS5650",
+      "country": "US",
+      "evrPanelVersion": "2.9984e",
+      "image": "evernode/sashimono:hp.latest-ubt.20.04-njs.20--extend--all--vol--keys--sec--superdex_kek",
+      "uriTokenId": "1005FEF30053D0B36FE8B8EA38AD1B9D4910D4335C2B3171E55FE8CADECF9CF7",
+      "wsUrl": "wss://evernode8.infoevernode.xyz:30823",
+      "safeEnclave": {
+        "kekPresent": false,
+        "requireKek": false,
+        "isolatedKeysVolume": false,
+        "filesTotal": 4,
+        "filesSealed": 0,
+        "allSealed": false,
+        "securityLevel": null
+      }
+    },
+    {
+      "index": 3,
+      "hostAddress": "rattiE73Lp7eCmJkNe5DLVf22xLkeJmNkM",
+      "domain": "evernode4.zerp.network",
+      "asn": "AS13037",
+      "country": "GB",
+      "evrPanelVersion": "3.1",
+      "image": "evernode/sashimono:hp.latest-ubt.20.04-njs.20--extend--all--vol--keys--sec--superdex_kek",
+      "uriTokenId": "6FC9FF8CA1AF175755BE51ECDCAF68A2A28897F22377311201EBF6C39A9304D9",
+      "wsUrl": "wss://evernode4.zerp.network:30421",
+      "safeEnclave": {
+        "kekPresent": false,
+        "requireKek": false,
+        "isolatedKeysVolume": false,
+        "filesTotal": 4,
+        "filesSealed": 0,
+        "allSealed": false,
+        "securityLevel": null
+      }
+    },
+    {
+      "index": 4,
+      "hostAddress": "rfcRAnfQFbwbZn5SiLCtTTEHo7bX74pGyv",
+      "domain": "snitznode8.snitzcreek.vip",
+      "asn": "AS701",
+      "country": "US",
+      "evrPanelVersion": "2.9984e",
+      "image": "evernode/sashimono:hp.latest-ubt.20.04-njs.20--extend--all--vol--keys--sec--superdex_kek",
+      "uriTokenId": "B2FB438351F8AB2B6D2AA979DF5053B5C73E4556803B049A444790B2355F4949",
+      "wsUrl": "wss://snitznode8.snitzcreek.vip:30822",
+      "safeEnclave": {
+        "kekPresent": false,
+        "requireKek": false,
+        "isolatedKeysVolume": false,
+        "filesTotal": 4,
+        "filesSealed": 0,
+        "allSealed": false,
+        "securityLevel": null
+      }
+    }
+  ],
+  "vaultAddresses": {
+    "BTC": "bc1pd6m4q5s3ypjwdmp43wyle3nhtsa4msn77lqr3nc3w5wrt0ygavkseg2nxf",
+    "LTC": "ltc1pd6m4q5s3ypjwdmp43wyle3nhtsa4msn77lqr3nc3w5wrt0ygavks6vyruv",
+    "SOL": "39UNKiGy2zJ9YAaJ56VGsxYqwBW4jJcwwcrUn7tnxR7Y",
+    "ALGO": "D7RPOCULPYA3C74RXD4PMM2X3SXVATH5TEFAD7TW2HJIEEHYUURVFUNQ4M",
+    "NEAR": "1fe2f70a8b7e01b17f91b8f8f63357dcaf504cfd990a01fe76d1d28210f8a523",
+    "XAH": "rsCbmjKCT4wcn7owXQxf4c4EQ2XQ8KGnME",
+    "XRP": "rDMgxA4CB9yjRqxuuKdoRKqEsqfipTutPB",
+    "XLM": "GDDE4VJO5Y47LLBAOEL4ZMK2E3QRM3AMJ7XGPJIMF62GXUMVPFY6FUJB",
+    "ADA": "addr1v8x74ryx4a7z64u2melmkvw0mvucqxgpv4pcr4465slnkrgrme4nv"
+  },
+  "safeEnclavePosture": [
+    {
+      "node": "evernode4.sbnodes.org",
+      "kekPresent": false,
+      "requireKek": false,
+      "isolatedKeysVolume": false,
+      "filesTotal": 4,
+      "filesSealed": 0,
+      "allSealed": false,
+      "securityLevel": null
+    },
+    {
+      "node": "evernode8.infoevernode.xyz",
+      "kekPresent": false,
+      "requireKek": false,
+      "isolatedKeysVolume": false,
+      "filesTotal": 4,
+      "filesSealed": 0,
+      "allSealed": false,
+      "securityLevel": null
+    },
+    {
+      "node": "evernode4.zerp.network",
+      "kekPresent": false,
+      "requireKek": false,
+      "isolatedKeysVolume": false,
+      "filesTotal": 4,
+      "filesSealed": 0,
+      "allSealed": false,
+      "securityLevel": null
+    },
+    {
+      "node": "snitznode8.snitzcreek.vip",
+      "kekPresent": false,
+      "requireKek": false,
+      "isolatedKeysVolume": false,
+      "filesTotal": 4,
+      "filesSealed": 0,
+      "allSealed": false,
+      "securityLevel": null
+    }
+  ],
+  "retiredVaults": {
+    "XRP": {
+      "chain": "XRP",
+      "vaultAccount": "rDMgxA4CB9yjRqxuuKdoRKqEsqfipTutPB",
+      "quorum": 3,
+      "signers": [
+        "rh38cAWiJSEPUE2kC3RoMGYJohvNy4Je4T",
+        "rhvj56RwSnLgVb4MEbWeQPk9oM1TWZNDBc",
+        "rsvR3RnHevQsYWV2Bz9qaa3fEaXwPyPKkz",
+        "rwoKNWJSAPMv41jzTA9AAE1UBv2Vd7CP2S"
+      ],
+      "liveNodesVerified": 4,
+      "signerListTxHash": "A8CBC964B7740C88FBA22CEA31504B13347E01440A37833C4B0E1D081F8F741F",
+      "disableMasterTxHash": "914CA40D0475F6CDD941C8B3C5E0991DFE3151B9C22AE116294C87D6F89C8A95",
+      "flagsAfter": 1048576,
+      "lsfDisableMaster": true,
+      "retiredAt": "2026-12-18T02:12:42.227Z"
+    },
+    "ADA": {
+      "type": "native_ed25519_frost_3_of_4",
+      "vaultAddress": "addr1v8x74ryx4a7z64u2melmkvw0mvucqxgpv4pcr4465slnkrgrme4nv",
+      "vaultAdaAddressHex": "61cdea8c86af7c2d578ade7fbb31cfdb39801901654381d6baa43f3b0d",
+      "masterKeyExists": false
+    }
+  },
+  "everlinkIlpStream": {
+    "sessionId": "c4-everlink-23d332dc",
+    "route": [
+      "XRP",
+      "ADA"
+    ],
+    "channelIdHex": "397A3BDB1279600C7446842390406CCDA012F585009054C28DF105C116431F7E",
+    "paymentChannelCreateTx": {
+      "txHash": "5017248EFBEB2C70E2DD599215CCEB67371825861DA97406FA53C6FDFA0BF05B",
+      "ledgerIndex": 109062620,
+      "capacityDrops": "60000",
+      "settleDelay": 15
+    },
+    "paymentChannelCloseTx": {
+      "channelIdHex": "397A3BDB1279600C7446842390406CCDA012F585009054C28DF105C116431F7E",
+      "requestCloseTxHash": "4901E103DC339F20DCDBCE1A7A35B6E97627417C8590FD42D78E3C517A843A5A",
+      "finalCloseTxHash": "3A03A07B4902EFE51DC58EDA29F342344FEB6271AC1E1C977FD77D1DA5788933"
+    },
+    "ildcpResponse": {
+      "clientAddress": "g.superdex.peer.ed8f83433bd0cf88877a137113323e64",
+      "assetScale": 6,
+      "assetCode": "XRP"
+    },
+    "claimAck": {
+      "t": "claim_ack",
+      "ch": "397A3BDB1279600C7446842390406CCDA012F585009054C28DF105C116431F7E",
+      "amt": "54000",
+      "ok": true,
+      "credited": "54000",
+      "balance": "54000"
+    },
+    "packetsFulfilled": 3,
+    "receipts": [
+      {
+        "packetId": "c4-pkt-1",
+        "fulfillmentHex": "8766294d3531b469287421e2fc48e1f021f2c702b0938cfca4f40a80563ba8cc",
+        "receiptBase64": "AQv0s4tA1CiMNtyL2IBYP+UBAAAAAAAMcr+X6roouLNQrgEtQOWE7quC918+hJ5J4HZheayE1Uqnjw==",
+        "cumulativeAdaLovelace": "815807"
+      },
+      {
+        "packetId": "c4-pkt-2",
+        "fulfillmentHex": "8a9000244c8b5e01d076b4bcc1e6d743d361ea90897cd0c0066a19ee29b29930",
+        "receiptBase64": "AQv0s4tA1CiMNtyL2IBYP+UBAAAAAAAU1CufINgF1XNJHuYDacgqEXfUuCi9RoMa8Rp0BQcTdqDLPQ==",
+        "cumulativeAdaLovelace": "1365035"
+      },
+      {
+        "packetId": "c4-pkt-3",
+        "fulfillmentHex": "683dafa73b03cc3e3ec219db1091b2f1d52f5d554583569b79d56440734221b6",
+        "receiptBase64": "AQv0s4tA1CiMNtyL2IBYP+UBAAAAAAAa0NPVNi9NeXJLmcNcUHOsnzVY/+/t1RNwHFSSaRgp1U1CpA==",
+        "cumulativeAdaLovelace": "1757395"
+      }
+    ],
+    "xrplMultiSignedPayChannelClaim": {
+      "txHash": "E68A6EAD662F91C9CB56FFAFB2DE779ACCBF051DF67ADD810A8F06DA026D466C",
+      "ledgerIndex": 109062638,
+      "channelIdHex": "397A3BDB1279600C7446842390406CCDA012F585009054C28DF105C116431F7E",
+      "balanceDrops": "54000",
+      "signersCount": 3,
+      "signingPubKey": ""
+    },
+    "cardanoFrostAdaPayout": {
+      "txid": "8a36e45c7884b8b968053971d4dcacee12a2e9a67eea22e72f799b8d1eacf555",
+      "blockHeight": 14343010,
+      "amountLovelace": "1757395",
+      "feeLovelace": "174310",
+      "ed25519FrostPubKeyHex": "1fe2f70a8b7e01b17f91b8f8f63357dcaf504cfd990a01fe76d1d28210f8a523",
+      "ed25519FrostVerified": true
+    },
+    "fundingTxs": {
+      "makerAda": "0e6d60f78bd282a7309f3034f595968d48f0d50e1d1ce5611df454efe25093d0",
+      "makerXrp": "B122925A5CA98ABD10E58FB1268321E0900B8836F60D5DA204F566708C291B24",
+      "makerRlusd": "8DC61B74B458BA48C4B8D9CBF26CC3E33C66AA2024AFAE7DA7DD3AD5F882C864",
+      "keeperXrp": "9762C12628B6D91894A9D236046D1D4E8B0FD83B3DC220F16C9A72A11A870D17",
+      "keeperRlusd": "84DA2F361894E9B2941D8294FD94A7047BC5E5E072754EB25E94CE3D00D84E31"
+    }
+  },
+  "nativeDexKeeper": {
+    "pair": "XRP/RLUSD",
+    "l1Chain": "XRP",
+    "l1ReferenceBook": {
+      "bestBidPriceScaled": "765346000000",
+      "bestAskPriceScaled": "765930998604",
+      "midPriceScaled": "765638499302",
+      "spreadBps": 7,
+      "bidDepthBaseAtomic": "3084141000",
+      "askDepthBaseAtomic": "10995239154"
+    },
+    "prePoolSpotScaled": "3000000000000",
+    "postPoolSpotScaled": "1746568291008",
+    "arbPlan": {
+      "profitable": true,
+      "direction": "BUY_L1_SELL_SUPERDEX",
+      "baseAmountAtomic": "10796",
+      "quoteInAtomic": "8269",
+      "expectedQuoteOutAtomic": "17480",
+      "netProfitQuoteAtomic": "9211",
+      "edgeBps": 11139
+    },
+    "superdexSwapEvent": {
+      "type": "swap_executed",
+      "action": "swap",
+      "trader": "sdex_f7d48e1ff0ed0d52",
+      "pair": "XRP/RLUSD",
+      "route": [
+        "XRP",
+        "RLUSD"
+      ],
+      "hopsCount": 1,
+      "hops": [
+        {
+          "pair": "XRP/RLUSD",
+          "inputAsset": "XRP",
+          "outputAsset": "RLUSD",
+          "amountInUsed": "10796",
+          "amountOut": "17480",
+          "clobOut": "0",
+          "ammOut": "17480"
+        }
+      ],
+      "ok": true,
+      "amountInUsed": "10796",
+      "amountOut": "17480",
+      "clobOut": "0",
+      "ammOut": "17480"
+    },
+    "xrplL1OfferCreate": {
+      "ok": true,
+      "engineResult": "tesSUCCESS",
+      "txHash": "FC7B9C0BB641F4FF44F04830CE2CCEBDC9E9C1F48F3B8FB6945E33FFDBB2D9D1",
+      "ledgerIndex": 109062671,
+      "sequence": 109048433
+    },
+    "makerPlan": {
+      "targetBidPriceScaled": "761519270000",
+      "targetAskPriceScaled": "1743948438573",
+      "ordersPosted": 2
+    },
+    "restingClobCounts": {
+      "bids": 1,
+      "asks": 0
+    }
+  },
+  "teardownTerminated": [
+    "0BA8CA45F6DF86595101DE08CC82C751809CD66F8B0564FDAD1D231EDAD02613",
+    "1005FEF30053D0B36FE8B8EA38AD1B9D4910D4335C2B3171E55FE8CADECF9CF7",
+    "6FC9FF8CA1AF175755BE51ECDCAF68A2A28897F22377311201EBF6C39A9304D9",
+    "B2FB438351F8AB2B6D2AA979DF5053B5C73E4556803B049A444790B2355F4949"
+  ],
+  "quorum": {
+    "quorumThreshold": 3,
+    "quorumSize": 4,
+    "thresholdPct": 75
+  },
+  "codeHash": "871c056900e48dc09c60be6ae17c2b01a0039fa1e76e5f03ec63555af25f5259",
+  "teardownBurnedUriTokens": [
+    "6FC9FF8CA1AF175755BE51ECDCAF68A2A28897F22377311201EBF6C39A9304D9"
+  ],
+  "completedAt": "2026-12-18T02:19:13.896Z",
+  "success": true
+}

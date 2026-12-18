@@ -1118,11 +1118,13 @@ async function stageDeploy(opts) {
 
   const sharedContractId = crypto.randomUUID();
   const ownerKeys = generateHpOwnerKeypair();
+  const allPrimaryV3 = (pre.hostScan.primary || []).length > 0 &&
+    pre.hostScan.primary.every((h) => String(h.evrPanelVersion || '').startsWith('3.'));
   const deployImage = opts.safeEnclave
     ? buildSafeEnclaveImageRef({
-        baseImage: opts.image || DEFAULT_SAFE_ENCLAVE_IMAGE,
+        baseImage: opts.image || (allPrimaryV3 ? DEFAULT_SAFE_ENCLAVE_IMAGE : SASHIMONO_IMAGE),
         secLevel: opts.secLevel || 'high',
-        secrets: ['superdex_kek', 'superdex_rpc'],
+        secrets: ['superdex_kek'],
         volumes: ['keys'],
         extend: 'all',
       })
@@ -1184,21 +1186,19 @@ async function stageDeploy(opts) {
           ? [`${nodes[0].ip}:${nodes[0].peerPort}`, `${targetPeer.ip}:${targetPeer.peerPort}`]
           : [`${nodes[0].ip}:${nodes[0].peerPort}`];
 
-      const genesisConsensus = { mode: 'public', roundtime: 6000, stage_slice: 25, threshold: 80 };
+      const genesisConsensus = { mode: 'public', roundtime: 6000, threshold: 80 };
       const requirement = {
         owner_pubkey: ownerKeys.publicKeyHex,
         contract_id: sharedContractId,
         image: deployImage,
         config: nodes.length === 0
           ? {
-              node: { history_config: { max_primary_shards: 5 } },
-              contract: { max_input_ledger_offset: 10, consensus: genesisConsensus, npl: { mode: 'public' } },
-              mesh: { msg_forwarding: true, peer_discovery: { enabled: false } },
+              contract: { consensus: genesisConsensus },
+              mesh: { msg_forwarding: true },
             }
           : {
-              node: { history_config: { max_primary_shards: 5 } },
-              contract: { unl: [nodes[0].nodePublicKey], max_input_ledger_offset: 10, consensus: genesisConsensus, npl: { mode: 'public' } },
-              mesh: { known_peers: initialKnownPeers, msg_forwarding: true, peer_discovery: { enabled: false } },
+              contract: { unl: [nodes[0].nodePublicKey], consensus: genesisConsensus },
+              mesh: { known_peers: initialKnownPeers, msg_forwarding: true },
             },
       };
 

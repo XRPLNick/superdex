@@ -46,6 +46,7 @@ const {
 const {
   BitcoinVaultIndexer,
   parseXrplDepositObservation,
+  parseXrplPayChannelObservation,
   parseStellarDepositObservation,
 } = require('./mesh-bridge');
 const {
@@ -557,6 +558,14 @@ class XrplRpcAdapter {
         config: this.config,
       });
       if (obs) observations.push(obs);
+      const chObs = parseXrplPayChannelObservation({
+        chain: this.chain,
+        vaultAccount: this.vaultAccount,
+        tx,
+        meta,
+        validated: true,
+      });
+      if (chObs) observations.push(chObs);
       const li = Number(tx?.ledger_index ?? entry.ledger_index ?? -1);
       if (li > maxLedger) maxLedger = li;
     }

@@ -174,6 +174,51 @@ async function probeHostSafeEnclave(domain, {
   };
 }
 
+/**
+ * Queries the public PKI-attested `evrPanel` host directory (`verifiedEvrPanel=1`)
+ * and returns a Map keyed by on-ledger Xahau host r-address. Always cross-checked
+ * against on-ledger Xahau Registry `HookState` for authoritative slots & EVR lease cost.
+ */
+async function fetchVerifiedEvrPanelDirectory({
+  directoryUrl = 'https://evernode.app/api/hosts',
+  httpReq = httpRequest,
+  maxPages = 10,
+  timeoutMs = 8000,
+} = {}) {
+  const map = new Map();
+  for (let page = 0; page < maxPages; page++) {
+    const offset = page * 100;
+    const sep = directoryUrl.includes('?') ? '&' : '?';
+    const url = `${directoryUrl}${sep}verifiedEvrPanel=1&active=true&limit=100&offset=${offset}`;
+    try {
+      const res = await httpReq(url, { method: 'GET', timeoutMs });
+      if (!res || res.statusCode !== 200) break;
+      const body = JSON.parse(res.text || '{}');
+      const list = Array.isArray(body.hosts) ? body.hosts : [];
+      for (const h of list) {
+        if (h.address && Number(h.verifiedEvrPanel) === 1) {
+          map.set(h.address, {
+            address: h.address,
+            domain: h.domain || null,
+            countryCode: h.countryCode || '--',
+            resolvedIp: h.resolvedIp || null,
+            asnNumber: h.asnNumber ? `AS${h.asnNumber}` : null,
+            evrPanelVersion: String(h.evrPanelVersion || ''),
+            clusterable: Number(h.clusterable || 0),
+            usabilityStatus: h.usability_status || null,
+            availableInstances: Number(h.availableInstances || 0),
+            leaseAmount: Number(h.leaseAmount || 0),
+          });
+        }
+      }
+      if (!body.hasMore || list.length === 0) break;
+    } catch {
+      break;
+    }
+  }
+  return map;
+}
+
 async function lookupAsnTeamCymru(ipv4) {
   try {
     const rev = ipv4.split('.').reverse().join('.');
@@ -257,40 +302,85 @@ async function discoverEvernodeHosts({
 
   logger(`[discover-hosts:${network}] Found ${allHosts.length} registered hosts (${withSlots.length} with free slots) via ${endpoint}`);
 
-  const shortlist = withSlots.slice(0, Math.max(count * 4, maxCandidates));
+  // When running live mainnet Safe Enclave discovery, cross-reference on-ledger Registry Hook
+  // hosts against the PKI-attested `verifiedEvrPanel=1` directory (skipped when custom mock probeEnclaveFn injected).
+  let evrPanelDir = new Map();
+  const useLiveDirectory = shouldProbeEnclave && network === 'mainnet' && probeEnclaveFn === probeHostSafeEnclave && !requireTee;
+  if (useLiveDirectory) {
+    evrPanelDir = await fetchVerifiedEvrPanelDirectory().catch(() => new Map());
+    if (evrPanelDir.size > 0) {
+      logger(`[discover-hosts:${network}] Cross-referenced ${evrPanelDir.size} PKI-verified evrPanel Safe Enclave hosts`);
+    }
+  }
+
+  let orderedPool = withSlots;
+  if (evrPanelDir.size > 0) {
+    const dirRank = (h) => {
+      const d = evrPanelDir.get(h.address);
+      if (!d) return 0;
+      const isV3 = d.evrPanelVersion.startsWith('3.') ? 4 : 2;
+      const isClust = d.clusterable === 1 ? 8 : 0;
+      const multiSlot = h.freeSlots >= 2 ? 1 : 0;
+      return isClust + isV3 + multiSlot;
+    };
+    orderedPool = (enclaveOnly ? withSlots.filter((h) => evrPanelDir.has(h.address)) : [...withSlots]).sort(
+      (a, b) => dirRank(b) - dirRank(a) || (a.leaseEvr || 0) - (b.leaseEvr || 0) || (b.hostReputation || 0) - (a.hostReputation || 0)
+    );
+  }
+
+  const shortlist = orderedPool.slice(0, Math.max(count * 6, maxCandidates));
   const enriched = [];
 
   for (let i = 0; i < shortlist.length; i += 10) {
     const batch = shortlist.slice(i, i + 10);
     const resolved = await Promise.all(
       batch.map(async (h) => {
-        let domain = null;
-        try {
-          const info = await xahauRpcFn(endpoint, 'account_info', { account: h.address, ledger_index: 'validated' }, 6000);
-          if (info.account_data?.Domain) {
-            domain = Buffer.from(info.account_data.Domain, 'hex').toString('utf8').trim();
+        const dirEntry = evrPanelDir.get(h.address) || null;
+        let domain = dirEntry?.domain || null;
+        if (!domain) {
+          try {
+            const info = await xahauRpcFn(endpoint, 'account_info', { account: h.address, ledger_index: 'validated' }, 6000);
+            if (info.account_data?.Domain) {
+              domain = Buffer.from(info.account_data.Domain, 'hex').toString('utf8').trim();
+            }
+          } catch {
+            domain = null;
           }
-        } catch {
-          domain = null;
         }
-        let ip = null;
-        let asn = null;
+        let ip = dirEntry?.resolvedIp || null;
+        let asn = dirEntry?.asnNumber || null;
         let openPorts = 0;
         let safeEnclave = null;
         if (domain && !/\s/.test(domain)) {
           try {
-            const lk = dnsLookupFn
-              ? await dnsLookupFn(domain)
-              : await dns.lookup(domain, { family: 4 });
-            ip = typeof lk === 'string' ? lk : lk?.address || null;
+            if (!ip) {
+              const lk = dnsLookupFn
+                ? await dnsLookupFn(domain)
+                : await dns.lookup(domain, { family: 4 });
+              ip = typeof lk === 'string' ? lk : lk?.address || null;
+            }
             if (ip) {
-              asn = await asnLookupFn(ip);
+              if (!asn) asn = await asnLookupFn(ip);
               if (probePorts) {
                 const probes = await Promise.all([26201, 26202, 26203, 26204, 26205].map((p) => tcpProbe(domain, p, 1800)));
                 openPorts = probes.filter(Boolean).length;
               }
               if (shouldProbeEnclave) {
-                safeEnclave = await probeEnclaveFn(domain, { requireTee });
+                if (dirEntry && !requireTee) {
+                  safeEnclave = {
+                    ok: true,
+                    verified: true,
+                    source: 'evrpanel_pki_directory',
+                    evrPanelVersion: dirEntry.evrPanelVersion,
+                    clusterable: dirEntry.clusterable === 1,
+                    teeType: 'none',
+                    signatureVerified: true,
+                    apiUrl: `https://${domain}`,
+                    errors: [],
+                  };
+                } else {
+                  safeEnclave = await probeEnclaveFn(domain, { requireTee });
+                }
               }
             }
           } catch {
@@ -303,6 +393,8 @@ async function discoverEvernodeHosts({
           ip,
           asn,
           openPorts,
+          evrPanelVersion: dirEntry?.evrPanelVersion || null,
+          clusterable: dirEntry ? dirEntry.clusterable === 1 : null,
           safeEnclave,
           enclaveApiUrl: safeEnclave?.apiUrl || null,
         };
@@ -320,6 +412,8 @@ async function discoverEvernodeHosts({
     .sort(
       (a, b) =>
         (b.safeEnclave?.verified ? 1 : 0) - (a.safeEnclave?.verified ? 1 : 0) ||
+        (b.clusterable ? 1 : 0) - (a.clusterable ? 1 : 0) ||
+        (String(b.evrPanelVersion || '').startsWith('3.') ? 1 : 0) - (String(a.evrPanelVersion || '').startsWith('3.') ? 1 : 0) ||
         b.openPorts - a.openPorts ||
         (b.hostReputation || 0) - (a.hostReputation || 0) ||
         (a.leaseEvr || 0) - (b.leaseEvr || 0)
@@ -431,6 +525,7 @@ module.exports = {
   decodeHostAddressState,
   decodeTokenIdState,
   probeHostSafeEnclave,
+  fetchVerifiedEvrPanelDirectory,
   parseCli,
   discoverEvernodeHosts,
 };

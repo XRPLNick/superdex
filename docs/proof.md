@@ -3,11 +3,12 @@
 Every swap, vault master-key retirement, and threshold-signed L1 payout below was executed live on **Xahau, XRPL (`RLUSD`), Cardano, and Bitcoin Mainnets** by 5 independent Evernode HotPocket validator hosts. No private logs are required — every transaction hash below can be verified directly on public L1 block explorers.
 
 Full machine-readable, secret-free JSON receipts:
+- **Cluster #4 (`evrPanel` Safe Enclave + Everlink ILP/STREAM + Native-DEX Keeper Proof):** [`proofs/mainnet-cluster4-enclave-everlink-keeper-proof.json`](../proofs/mainnet-cluster4-enclave-everlink-keeper-proof.json) (`completedAt: 2026-12-18T02:19:13.896Z`)
 - **Cluster #3 (4-Chain Multi-Hop & FROST Proof):** [`proofs/mainnet-4chain-live-swaps-proof.json`](../proofs/mainnet-4chain-live-swaps-proof.json) (`verifiedAt: 2026-12-17T11:42:30.860Z`, total Evernode lease cost `0.003956 EVR`)
 - **Cluster #2 (Xahau Hybrid CLOB + AMM Proof):** [`proofs/mainnet-xahau-hybrid-clob-amm-proof.json`](../proofs/mainnet-xahau-hybrid-clob-amm-proof.json) (`verifiedAt: 2026-12-17T09:23:11.038Z`, total Evernode lease cost `0.001644 EVR`)
 
 > [!NOTE]
-> After recording and verifying all on-ledger receipts, both Cluster #2 and Cluster #3 micro-TVL canary liquidity pools were unwound back to origin wallets and all temporary Evernode Mainnet leases were terminated cleanly.
+> After recording and verifying all on-ledger receipts, micro-TVL canary liquidity pools and payment channels were unwound/closed cleanly and all temporary Evernode Mainnet leases were terminated.
 
 ---
 
@@ -61,3 +62,39 @@ Sealed contract bundle SHA-256 (`codeHash`): `661c0a10e205d9e2bfc2cb2e87136ee68b
 - **On-Ledger 4-of-5 MultiSign Payouts:**
   - `0.15 EVR` — [`7A98A0E92CF0CBD11180FF15746D67F68EB9E793584CD39C428133AFF3919390`](https://xahauexplorer.com/en/tx/7A98A0E92CF0CBD11180FF15746D67F68EB9E793584CD39C428133AFF3919390) (ledger `#27901905`, `tesSUCCESS`)
   - `0.20 XAH` — [`1CFEEACD605C601D28DD6BAAF4A92AD2C7A96BBDDAC82AD15AD56D867F0D0F46`](https://xahauexplorer.com/en/tx/1CFEEACD605C601D28DD6BAAF4A92AD2C7A96BBDDAC82AD15AD56D867F0D0F46) (ledger `#27901917`, `tesSUCCESS`)
+
+---
+
+## 4. Cluster #4 — `evrPanel` Safe Enclave + Everlink ILP/STREAM + Native-DEX Arbitrage Keeper
+
+Full machine-readable receipt: [`proofs/mainnet-cluster4-enclave-everlink-keeper-proof.json`](../proofs/mainnet-cluster4-enclave-everlink-keeper-proof.json).
+
+### 4a. Unified `verifiedEvrPanel=1` Safe Enclave Roster (4 Distinct BGP ASNs · Canonical `3f+1` `3-of-4` BFT)
+
+Sealed contract bundle SHA-256 (`codeHash`): `871c056900e48dc09c60be6ae17c2b01a0039fa1e76e5f03ec63555af25f5259` · Image: `evernode/sashimono:hp.latest-ubt.20.04-njs.20--extend--all--vol--keys--sec--superdex_kek` · Quorum: **`3-of-4`** (`75%` private BFT, `clusterLocked = true`, 9-chain FROST DKG complete).
+
+| # | `verifiedEvrPanel=1` Host Domain | BGP ASN | Country | `evrPanel` Version |
+|---|---|---|---|---|
+| 1 | `evernode4.sbnodes.org` | `AS7018` | `US` | `2.996e` |
+| 2 | `evernode8.infoevernode.xyz` | `AS5650` | `US` | `2.9984e` |
+| 3 | `evernode4.zerp.network` | `AS13037` | `GB` | `3.1` |
+| 4 | `snitznode8.snitzcreek.vip` | `AS701` | `US` | `2.9984e` |
+
+- **Retired XRPL Vault (`3-of-4` MultiSign):** [`rDMgxA4CB9yjRqxuuKdoRKqEsqfipTutPB`](https://xrpscan.com/account/rDMgxA4CB9yjRqxuuKdoRKqEsqfipTutPB) — `SignerListSet` [`A8CBC964…`](https://xrpscan.com/tx/A8CBC964B7740C88FBA22CEA31504B13347E01440A37833C4B0E1D081F8F741F) · `asfDisableMaster` [`914CA40D…`](https://xrpscan.com/tx/914CA40D0475F6CDD941C8B3C5E0991DFE3151B9C22AE116294C87D6F89C8A95) (`Flags = 1048576`, `lsfDisableMaster = true`)
+- **Cardano `ed25519_FROST` Vault (`3-of-4`):** `addr1v8x74ryx4a7z64u2melmkvw0mvucqxgpv4pcr4465slnkrgrme4nv` (aggregate pubkey `1fe2f70a…0f8a523`, zero single master key)
+
+### 4b. Live XRPL `PaymentChannel` → Everlink `ILP/STREAM` (`XRP → ADA`) → `ed25519_FROST` Cardano Payout
+- **XRPL `PaymentChannelCreate` (`60,000 drops`):** [`5017248EFBEB2C70E2DD599215CCEB67371825861DA97406FA53C6FDFA0BF05B`](https://xrpscan.com/tx/5017248EFBEB2C70E2DD599215CCEB67371825861DA97406FA53C6FDFA0BF05B) (ledger `#109062620`, channel `397A3BDB…116431F7E`)
+- **Everlink `hpws` Wire Clearing:** Verified `{"t":"info"}`, `ILDCP` `peer.config` (`g.superdex.peer.ed8f83433bd0cf88877a137113323e64`, `XRP`), dual-curve `EVLB` channel-bind + `CLM\0` `claim_ack` (`+54,000 drops`), and **`3/3` fulfilled `IlpPrepare` packets** with cryptographically verified 58-byte RFC-39 STREAM receipts (`815,807` → `1,365,035` → `1,757,395` lovelace cumulative)
+- **Threshold-Signed XRPL `PaymentChannelClaim` (`3-of-4` MultiSign):** [`E68A6EAD662F91C9CB56FFAFB2DE779ACCBF051DF67ADD810A8F06DA026D466C`](https://xrpscan.com/tx/E68A6EAD662F91C9CB56FFAFB2DE779ACCBF051DF67ADD810A8F06DA026D466C) (ledger `#109062638`, `3` signers, `SigningPubKey=""`, `Balance: 54,000 drops`, `tesSUCCESS`)
+- **Threshold-Signed Cardano `ed25519_FROST` `ADA` Payout (`3-of-4` Conway `#6.258`):** [`8a36e45c7884b8b968053971d4dcacee12a2e9a67eea22e72f799b8d1eacf555`](https://cardanoscan.io/transaction/8a36e45c7884b8b968053971d4dcacee12a2e9a67eea22e72f799b8d1eacf555) (block `#14343010`, `1.757395 ADA`, `fee: 174,310 lovelace`, `ed25519FrostVerified = true`)
+- **XRPL `PaymentChannel` Clean Close (`TF_PAYCHAN_CLOSE`):** [`3A03A07B4902EFE51DC58EDA29F342344FEB6271AC1E1C977FD77D1DA5788933`](https://xrpscan.com/tx/3A03A07B4902EFE51DC58EDA29F342344FEB6271AC1E1C977FD77D1DA5788933)
+
+### 4c. Live Permissionless Native-DEX Arbitrage & Market-Maker Keeper (`XRP/RLUSD` XRPL Mainnet ↔ Cluster #4)
+- **L1 Reference Book (`book_offers`):** Best bid `0.7653 RLUSD/XRP` · Best ask `0.7659 RLUSD/XRP` · Mid `0.7656` (`7 bps` spread)
+- **Discrete Optimal Arbitrage (`BUY_L1_SELL_SUPERDEX`, `+11,139 bps` edge):** Swapped `10,796 drops XRP` → `17,480` atomic `RLUSD` on Cluster #4 (`sdxOk = true`, moving SuperDex pool spot `3.0000` → `1.7466` toward XRPL L1 mid), posted resting `POST_ONLY` CLOB maker quotes (`bids = 1`), and executed live XRPL Mainnet `OfferCreate`: [`FC7B9C0BB641F4FF44F04830CE2CCEBDC9E9C1F48F3B8FB6945E33FFDBB2D9D1`](https://xrpscan.com/tx/FC7B9C0BB641F4FF44F04830CE2CCEBDC9E9C1F48F3B8FB6945E33FFDBB2D9D1) (ledger `#109062671`, `tesSUCCESS`)
+
+### 4d. Companion `5-Host / 4-of-5` Safe Enclave & `hpcore-0.6.6` Canaries
+- **`evrPanel v3.1` + `hpcore-0.6.6` Cross-ASN Canary (`ghcr.io/evrpanel/hpcore:0.6.6-ubt.24-njs.20--extend--all--vol--keys--sec--superdex_kek`):** `evernode4.zerp.network` (`AS13037`, GB, [`B9936526…`](https://xahauexplorer.com/en/tx/B99365266C450C870980CCAB19BACE51A47EAD7993B9AD355069342B7CFF3678)) ↔ `takeme1.runonevernode.cloud` (`AS16276`, CA, [`958209CA…`](https://xahauexplorer.com/en/tx/958209CA95C5A11C42F10EABD0F51D0972EC5A6AAD3BFF0C2241A43D19788E0D), P2P-peered)
+- **Cluster #4a (`5-ASN` `verifiedEvrPanel=1`, `4-of-5` Xahau `PaymentChannelClaim`):** Retired Xahau Vault [`rDa3otBkSf8kVzACe9B2vBTqqfBQVqt9rs`](https://xahauexplorer.com/en/account/rDa3otBkSf8kVzACe9B2vBTqqfBQVqt9rs) (`SignerListSet` [`B938F920…`](https://xahauexplorer.com/en/tx/B938F920BF4E3F38896FEFD696C8F9CF1F55775061D3303C4078D28558071B9B), `asfDisableMaster` [`E2B4D7E7…`](https://xahauexplorer.com/en/tx/E2B4D7E737316ECEDF8208F05B5153C8BB2E4B59CF37402EEE44BFF0B667488B)), `PaymentChannelCreate` [`8E6DD400…`](https://xahauexplorer.com/en/tx/8E6DD400172F7CE35D81E196E12F126931B0E757888DB02884E3F93DCC5981B0), and **`4-of-5` MultiSigned Xahau `PaymentChannelClaim`** [`F3C49BC424B7DB7F781B168DEA03127C93C82ECA79DAC2A534C96BAEF83D9C41`](https://xahauexplorer.com/en/tx/F3C49BC424B7DB7F781B168DEA03127C93C82ECA79DAC2A534C96BAEF83D9C41) (`4` signers, `450,000 drops`)
+- **Cluster #4d (`5-ASN` `verifiedEvrPanel=1`, `4-of-5` XRPL `PaymentChannelClaim`):** Retired XRPL Vault [`rBWjM9rwM5gmssmiNhPHktovjsacwtccT9`](https://xrpscan.com/account/rBWjM9rwM5gmssmiNhPHktovjsacwtccT9) (`SignerListSet` [`BFD7D6A8…`](https://xrpscan.com/tx/BFD7D6A8EA59DBC4016BE96511DBF72727B5527CF400082DF15168DFE7E887FE), `asfDisableMaster` [`EFEB9935…`](https://xrpscan.com/tx/EFEB9935CF5002B0DD573ECF06AD80CFEF7986EE4A6FD556A68176C6BA302FAB)), `PaymentChannelCreate` [`D4304E1B…`](https://xrpscan.com/tx/D4304E1BD7714459D0AD7DB25678C8E51A8EBB49A06D3D91964C38FCA057193C), and **`4-of-5` MultiSigned XRPL `PaymentChannelClaim`** [`AD2B966C7F6DBE4FA1B4AB43E38CD2794640CF29285793558EE18F6B30517C6D`](https://xrpscan.com/tx/AD2B966C7F6DBE4FA1B4AB43E38CD2794640CF29285793558EE18F6B30517C6D) (ledger `#109061357`, `4` signers, `54,000 drops`)

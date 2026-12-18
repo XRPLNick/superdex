@@ -13,6 +13,13 @@ const XRPL_ALPHABET = 'rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxy
 const XRPL_ALPHABET_MAP = new Map([...XRPL_ALPHABET].map((c, i) => [c, BigInt(i)]));
 const TF_PARTIAL_PAYMENT = 0x00020000;
 const TF_SET_NO_RIPPLE = 0x00020000;
+const TF_CLEAR_NO_RIPPLE = 0x00040000;
+const TF_PASSIVE = 0x00010000;
+const TF_IMMEDIATE_OR_CANCEL = 0x00020000;
+const TF_FILL_OR_KILL = 0x00040000;
+const TF_SELL = 0x00080000;
+const TF_PAYCHAN_RENEW = 0x00010000;
+const TF_PAYCHAN_CLOSE = 0x00020000;
 const ASF_DISABLE_MASTER = 4;
 
 function sha256(buf) {
@@ -91,6 +98,17 @@ function ed25519PrefixedPubKey(pub32) {
   return Buffer.concat([Buffer.from([0xed]), b]);
 }
 
+function normalizeXrplPublicKeyHex(pubKeyHex) {
+  const b = Buffer.isBuffer(pubKeyHex) ? pubKeyHex : Buffer.from(String(pubKeyHex || '').trim(), 'hex');
+  if (b.length === 33 && (b[0] === 0x02 || b[0] === 0x03 || b[0] === 0xed)) {
+    return b.toString('hex').toUpperCase();
+  }
+  if (b.length === 32) {
+    return Buffer.concat([Buffer.from([0xed]), b]).toString('hex').toUpperCase();
+  }
+  throw new Error(`Invalid XRPL/Xahau public key length (${b.length} bytes)`);
+}
+
 function deriveAccountIdFromEd25519Pub(pub32) {
   return ripemd160(sha256(ed25519PrefixedPubKey(pub32)));
 }
@@ -116,6 +134,8 @@ const TX_TYPES = {
   OfferCreate: 7,
   OfferCancel: 8,
   SignerListSet: 12,
+  PaymentChannelCreate: 13,
+  PaymentChannelFund: 14,
   PaymentChannelClaim: 15,
   TrustSet: 20,
 };
@@ -128,11 +148,15 @@ const FIELD_DEFS = {
   Flags: [2, 2, 'uint32', true],
   SourceTag: [2, 3, 'uint32', true],
   Sequence: [2, 4, 'uint32', true],
+  Expiration: [2, 10, 'uint32', true],
   DestinationTag: [2, 14, 'uint32', true],
+  OfferSequence: [2, 25, 'uint32', true],
   LastLedgerSequence: [2, 27, 'uint32', true],
   SetFlag: [2, 33, 'uint32', true],
   ClearFlag: [2, 34, 'uint32', true],
   SignerQuorum: [2, 35, 'uint32', true],
+  CancelAfter: [2, 36, 'uint32', true],
+  SettleDelay: [2, 39, 'uint32', true],
   Channel: [5, 22, 'hash256', true],
   Amount: [6, 1, 'amount', true],
   Balance: [6, 2, 'amount', true],
@@ -334,22 +358,130 @@ function buildXrplPayChannelClaim({
   amountDrops,
   signatureHex,
   publicKeyHex,
+  flags,
   feeDrops = '12',
   sequence,
   lastLedgerSequence,
   networkId,
+  signingPubKeyHex = '',
 }) {
   const tx = {
     TransactionType: 'PaymentChannelClaim',
     Account: account,
     Channel: channelIdHex.toUpperCase(),
-    Balance: String(balanceDrops),
-    Amount: String(amountDrops),
-    Signature: signatureHex.toUpperCase(),
-    PublicKey: ed25519PrefixedPubKey(publicKeyHex).toString('hex').toUpperCase(),
     Fee: String(feeDrops),
     Sequence: sequence,
-    SigningPubKey: '',
+    SigningPubKey: signingPubKeyHex,
+  };
+  if (balanceDrops !== undefined && balanceDrops !== null) tx.Balance = String(balanceDrops);
+  if (amountDrops !== undefined && amountDrops !== null) tx.Amount = String(amountDrops);
+  if (signatureHex !== undefined && signatureHex !== null) tx.Signature = signatureHex.toUpperCase();
+  if (publicKeyHex !== undefined && publicKeyHex !== null) tx.PublicKey = normalizeXrplPublicKeyHex(publicKeyHex);
+  if (flags !== undefined && flags !== null) tx.Flags = Number(flags) >>> 0;
+  if (lastLedgerSequence !== undefined) tx.LastLedgerSequence = lastLedgerSequence;
+  if (networkId !== undefined) tx.NetworkID = networkId;
+  return tx;
+}
+
+function buildXrplPayChannelCreate({
+  account,
+  destination,
+  amountDrops,
+  settleDelay = 3600,
+  publicKeyHex,
+  cancelAfter,
+  destinationTag,
+  memoText,
+  feeDrops = '50',
+  sequence,
+  lastLedgerSequence,
+  networkId,
+  signingPubKeyHex = '',
+}) {
+  const tx = {
+    TransactionType: 'PaymentChannelCreate',
+    Account: account,
+    Destination: destination,
+    Amount: typeof amountDrops === 'bigint' ? amountDrops.toString() : String(amountDrops),
+    SettleDelay: Number(settleDelay) >>> 0,
+    PublicKey: normalizeXrplPublicKeyHex(publicKeyHex),
+    Fee: String(feeDrops),
+    Sequence: sequence,
+    SigningPubKey: signingPubKeyHex,
+  };
+  if (cancelAfter !== undefined && cancelAfter !== null) tx.CancelAfter = Number(cancelAfter) >>> 0;
+  if (destinationTag !== undefined && destinationTag !== null) tx.DestinationTag = Number(destinationTag) >>> 0;
+  if (lastLedgerSequence !== undefined) tx.LastLedgerSequence = lastLedgerSequence;
+  if (networkId !== undefined) tx.NetworkID = networkId;
+  if (memoText) {
+    tx.Memos = [{
+      Memo: {
+        MemoType: Buffer.from('text/plain', 'utf8').toString('hex').toUpperCase(),
+        MemoData: Buffer.from(memoText, 'utf8').toString('hex').toUpperCase(),
+      },
+    }];
+  }
+  return tx;
+}
+
+function buildXrplOfferCreate({
+  account,
+  takerPays,
+  takerGets,
+  flags = 0,
+  offerSequence,
+  expiration,
+  feeDrops = '50',
+  sequence,
+  lastLedgerSequence,
+  networkId,
+  memoText,
+  signingPubKeyHex = '',
+}) {
+  const tx = {
+    TransactionType: 'OfferCreate',
+    Account: account,
+    TakerPays: typeof takerPays === 'bigint' ? takerPays.toString() : takerPays,
+    TakerGets: typeof takerGets === 'bigint' ? takerGets.toString() : takerGets,
+    Fee: String(feeDrops),
+    Sequence: sequence,
+    SigningPubKey: signingPubKeyHex,
+  };
+  if (flags !== undefined && flags !== null && Number(flags) !== 0) tx.Flags = Number(flags) >>> 0;
+  if (offerSequence !== undefined && offerSequence !== null) tx.OfferSequence = Number(offerSequence) >>> 0;
+  if (expiration !== undefined && expiration !== null) tx.Expiration = Number(expiration) >>> 0;
+  if (lastLedgerSequence !== undefined) tx.LastLedgerSequence = lastLedgerSequence;
+  if (networkId !== undefined) tx.NetworkID = networkId;
+  if (memoText) {
+    tx.Memos = [{
+      Memo: {
+        MemoType: Buffer.from('text/plain', 'utf8').toString('hex').toUpperCase(),
+        MemoData: Buffer.from(memoText, 'utf8').toString('hex').toUpperCase(),
+      },
+    }];
+  }
+  return tx;
+}
+
+function buildXrplOfferCancel({
+  account,
+  offerSequence,
+  feeDrops = '50',
+  sequence,
+  lastLedgerSequence,
+  networkId,
+  signingPubKeyHex = '',
+}) {
+  if (offerSequence === undefined || offerSequence === null) {
+    throw new Error('buildXrplOfferCancel requires offerSequence');
+  }
+  const tx = {
+    TransactionType: 'OfferCancel',
+    Account: account,
+    OfferSequence: Number(offerSequence) >>> 0,
+    Fee: String(feeDrops),
+    Sequence: sequence,
+    SigningPubKey: signingPubKeyHex,
   };
   if (lastLedgerSequence !== undefined) tx.LastLedgerSequence = lastLedgerSequence;
   if (networkId !== undefined) tx.NetworkID = networkId;
@@ -1092,18 +1224,29 @@ function verifyStellarEnvelopeSignatures(txXdrBytes, decoratedSigs, networkPassp
 module.exports = {
   TF_PARTIAL_PAYMENT,
   TF_SET_NO_RIPPLE,
+  TF_CLEAR_NO_RIPPLE,
+  TF_PASSIVE,
+  TF_IMMEDIATE_OR_CANCEL,
+  TF_FILL_OR_KILL,
+  TF_SELL,
+  TF_PAYCHAN_RENEW,
+  TF_PAYCHAN_CLOSE,
   ASF_DISABLE_MASTER,
   decodeXrplBase58,
   encodeClassicAddress,
   decodeClassicAddress,
   ed25519PrefixedPubKey,
+  normalizeXrplPublicKeyHex,
   deriveAccountIdFromEd25519Pub,
   deriveClassicAddressFromEd25519Pub,
   encodeXrplEd25519Seed,
   deriveXrplKeypairFromSecret,
   serializeXrplObject,
   buildXrplPayment,
+  buildXrplPayChannelCreate,
   buildXrplPayChannelClaim,
+  buildXrplOfferCreate,
+  buildXrplOfferCancel,
   buildXrplSignerListSet,
   buildXrplDisableMasterAccountSet,
   buildXrplTrustSet,

@@ -13,6 +13,7 @@
     "build:sashimono": "node deploy/testnet/sashimono-bundle.js --verify-unzip",
     "evernode:hosts": "node deploy/testnet/discover-hosts.js",
     "evernode:hosts:enclave": "node deploy/testnet/discover-hosts.js --enclave-only",
+    "keeper": "node scripts/run-keeper.js",
     "deploy:local": "node deploy/local/run-cluster.js",
     "deploy:local:keep": "node deploy/local/run-cluster.js --keep-up",
     "deploy:local:down": "node deploy/local/run-cluster.js --down",
@@ -28,6 +29,7 @@
     "mainnet:retire": "node deploy/mainnet/run-mainnet.js --stage retire",
     "mainnet:canary": "node deploy/mainnet/run-mainnet.js --stage canary",
     "mainnet:autofund": "node deploy/mainnet/autofund-and-prove.js",
+    "mainnet:prove:trilogy": "node deploy/mainnet/prove-enclave-ilp-keeper.js",
     "mainnet:sweep": "node deploy/mainnet/run-mainnet.js --stage sweep-pre-retire",
     "mainnet:teardown": "node deploy/mainnet/run-mainnet.js --stage teardown"
   },

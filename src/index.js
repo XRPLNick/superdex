@@ -19,6 +19,7 @@ const rpcAdapters = require('./bridge/rpc-adapters');
 const sovereignMeshProfile = require('./bridge/sovereign-mesh-profile');
 const round = require('./round');
 const hpRuntime = require('./hp-runtime');
+const keeper = require('../sdk/keeper');
 
 if (require.main === module) {
   hpRuntime.startHotPocketContract().catch((err) => {
@@ -47,4 +48,5 @@ module.exports = {
   sovereignMeshProfile,
   round,
   hpRuntime,
+  keeper,
 };
