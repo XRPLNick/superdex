@@ -1,0 +1,273 @@
+{
+  "cluster": "Cluster #5 — evrPanel Safe Enclave + Native Monero (#XMR) Stealth Subaddresses & 3-of-4 FROST-CLSAG + Bulletproofs+",
+  "startedAt": "2026-12-18T05:02:54.846Z",
+  "network": "mainnet",
+  "quorum": {
+    "quorumThreshold": 3,
+    "quorumSize": 4,
+    "thresholdPct": 75
+  },
+  "traderMoneroAddress": "49uvugK3f6khiQ3qvHmPxk6uZ2LmZxvAY3eXb6uq3V6HXQ5BwttkBnY7V5PSzoGZpQ8qanw98uPuP1qjejrR3fBMARvvR2Y",
+  "cluster5aInboundCanary": {
+    "note": "Prior Cluster #5a 4-ASN verifiedEvrPanel=1 run (US/US/IE/US) that permanently retired XRPL vault rPTJpoJ485t1cqWaE24winJLokMwawQpxe, mined batched 2-subaddress Monero Mainnet deposit 7f4b738d... in block #3830366, and settled live 3-of-4 MultiSigned RLUSD payout 99CC75C0... on XRPL Mainnet after 10 Monero confirmations.",
+    "xrpVault": "rPTJpoJ485t1cqWaE24winJLokMwawQpxe",
+    "xrpSignerListTxHash": "AFDC661B9AF38A8154CDA791BF7FF323F2285175C908911016CE21413184387F",
+    "xrpDisableMasterTxHash": "EE3DFBCC43D8697FFF92B41061DB62D46C17CDB2B6480547027A64BBE96091CB",
+    "xmrVaultPrimary": "49CdFSD7gwC42yQYx6bvTfhYJyTQJgsSYFUnCbU1g4Dr6MzXk7UuhhfKek57uLZ4dRVpaUUcJCjxoWA1yBWwqsDZ4GJqrjP",
+    "batchedMoneroDepositTxid": "7f4b738d0a62b91bdabba945e7dd355bf58d5b3c321329acded346c1bad27ff1",
+    "moneroBlockHeight": 3830366,
+    "xrplMultiSignedRlusdPayoutTxHash": "99CC75C0EA7537D51F612189B37578E6AA2BB5D19F63A052C17631E98BE0B772",
+    "xrplLedgerIndex": 109064788,
+    "rlusdAmountOut": "0.05",
+    "signersCount": 3
+  },
+  "phase0Funding": {
+    "burnedPriorUriTokens": [],
+    "xahauEvrBuyTxHash": null,
+    "moneroTipHeight": 3830396,
+    "unlockedOutputs": [
+      {
+        "txid": "7f4b738d0a62b91bdabba945e7dd355bf58d5b3c321329acded346c1bad27ff1",
+        "vout": 2,
+        "globalIndex": "170401252",
+        "amountXmr": "0.013559547566",
+        "blockHeight": 3830366,
+        "confirmations": 31
+      }
+    ],
+    "unlockedXmr": "0.013559547566",
+    "startingBalances": {
+      "xahauXah": "2.024142",
+      "xahauEvr": "0.0078",
+      "cardanoAda": "12.985688",
+      "cardanoUtxos": 3
+    }
+  },
+  "hosts": [
+    {
+      "index": 1,
+      "hostAddress": "rGAuKHKhpZXGiRxCvEMbLTdkesAZ6WDPrM",
+      "domain": "evernode8.sbnodes.org",
+      "asn": "AS7018",
+      "country": "US",
+      "evrPanelVersion": "2.996e",
+      "image": "evernode/sashimono:hp.latest-ubt.20.04-njs.20--extend--all--vol--keys--sec--superdex_kek",
+      "uriTokenId": "E4AAA5FFE3A78E1A31866ED69AF0CE688231AF29E6299CDDA6C360A50A6CDF08",
+      "expiryMoment": 26401,
+      "wsUrl": "wss://evernode8.sbnodes.org:30823",
+      "safeEnclave": {
+        "kekPresent": false,
+        "requireKek": false,
+        "isolatedKeysVolume": false,
+        "filesTotal": 4,
+        "filesSealed": 0,
+        "allSealed": false,
+        "securityLevel": null
+      }
+    },
+    {
+      "index": 2,
+      "hostAddress": "rMfh3JpaS9umgyYWmP9PqpPhHqrz2cBNqD",
+      "domain": "node2.evernodebyvirtum.xyz",
+      "asn": "AS24940",
+      "country": "DE",
+      "evrPanelVersion": "2.9984e",
+      "image": "evernode/sashimono:hp.latest-ubt.20.04-njs.20--extend--all--vol--keys--sec--superdex_kek",
+      "uriTokenId": "0B638D2DFCA2F533D23B261D3A66106E894DD251852D546F36BDA118A8015327",
+      "expiryMoment": 26401,
+      "wsUrl": "wss://node2.evernodebyvirtum.xyz:30222",
+      "safeEnclave": {
+        "kekPresent": false,
+        "requireKek": false,
+        "isolatedKeysVolume": false,
+        "filesTotal": 4,
+        "filesSealed": 0,
+        "allSealed": false,
+        "securityLevel": null
+      }
+    },
+    {
+      "index": 3,
+      "hostAddress": "rUSESESpqnbMkjZKQwY7eMpiHRs3oRUgty",
+      "domain": "snitznode12.snitzcreek.vip",
+      "asn": "AS701",
+      "country": "US",
+      "evrPanelVersion": "2.9984e",
+      "image": "evernode/sashimono:hp.latest-ubt.20.04-njs.20--extend--all--vol--keys--sec--superdex_kek",
+      "uriTokenId": "32F46D0B1B4A8AF657DD08C044018924AE9B04937A4B56B225A0AE76C714114E",
+      "expiryMoment": 26401,
+      "wsUrl": "wss://snitznode12.snitzcreek.vip:31221",
+      "safeEnclave": {
+        "kekPresent": false,
+        "requireKek": false,
+        "isolatedKeysVolume": false,
+        "filesTotal": 4,
+        "filesSealed": 0,
+        "allSealed": false,
+        "securityLevel": null
+      }
+    },
+    {
+      "index": 4,
+      "hostAddress": "rattiE73Lp7eCmJkNe5DLVf22xLkeJmNkM",
+      "domain": "evernode4.zerp.network",
+      "asn": "AS13037",
+      "country": "GB",
+      "evrPanelVersion": "3.1",
+      "image": "evernode/sashimono:hp.latest-ubt.20.04-njs.20--extend--all--vol--keys--sec--superdex_kek",
+      "uriTokenId": "9F557552EA0D97545FE5266CAD09B9990695C1968F5948219910676FAC9B0891",
+      "expiryMoment": 26401,
+      "wsUrl": "wss://evernode4.zerp.network:30422",
+      "safeEnclave": {
+        "kekPresent": false,
+        "requireKek": false,
+        "isolatedKeysVolume": false,
+        "filesTotal": 4,
+        "filesSealed": 0,
+        "allSealed": false,
+        "securityLevel": null
+      }
+    }
+  ],
+  "vaultAddresses": {
+    "BTC": "bc1pe53907hwksr7ergng03x5m8u0pghy6aqcjcwep7sewyumqu64z8qtawzjr",
+    "LTC": "ltc1pe53907hwksr7ergng03x5m8u0pghy6aqcjcwep7sewyumqu64z8qgeqjgx",
+    "XMR": "49VA2bekMjTecLN4kd38wNDyYzvcJUxDxKZWSEbacgr58Vbq4rpNqKPK3VzzgekrdgjdWMRPiHRqL9eHos8gGTa78dfnA39",
+    "SOL": "Exx4BcDSaCWcPehKhA3a6rxjUi4pYGEX4HEK8jNVpps5",
+    "ALGO": "Z56SAEX7WR3OBWOKFLYQE6H5JWJJQATJ53FZG3XXIBFBTI2KEIWDBDGQPI",
+    "NEAR": "cf7d2012ffb476e0d9ca2af10278fd4d92980269eecb936ef7404a19a34a222c",
+    "XAH": "rsCbmjKCT4wcn7owXQxf4c4EQ2XQ8KGnME",
+    "XRP": "rasuPvuvCFo7zURopW4mxekwVPwNbJjq7e",
+    "XLM": "GDDE4VJO5Y47LLBAOEL4ZMK2E3QRM3AMJ7XGPJIMF62GXUMVPFY6FUJB",
+    "ADA": "addr1vx69cyxt8qj8qz6z4mwrdrledh2ka3m2f0gfykrz96g2umsxl5qjc"
+  },
+  "xmrSubaddressPoolSize": 64,
+  "safeEnclavePosture": [
+    {
+      "node": "evernode8.sbnodes.org",
+      "kekPresent": false,
+      "requireKek": false,
+      "isolatedKeysVolume": false,
+      "filesTotal": 4,
+      "filesSealed": 0,
+      "allSealed": false,
+      "securityLevel": null
+    },
+    {
+      "node": "node2.evernodebyvirtum.xyz",
+      "kekPresent": false,
+      "requireKek": false,
+      "isolatedKeysVolume": false,
+      "filesTotal": 4,
+      "filesSealed": 0,
+      "allSealed": false,
+      "securityLevel": null
+    },
+    {
+      "node": "snitznode12.snitzcreek.vip",
+      "kekPresent": false,
+      "requireKek": false,
+      "isolatedKeysVolume": false,
+      "filesTotal": 4,
+      "filesSealed": 0,
+      "allSealed": false,
+      "securityLevel": null
+    },
+    {
+      "node": "evernode4.zerp.network",
+      "kekPresent": false,
+      "requireKek": false,
+      "isolatedKeysVolume": false,
+      "filesTotal": 4,
+      "filesSealed": 0,
+      "allSealed": false,
+      "securityLevel": null
+    }
+  ],
+  "retiredVaults": {
+    "ADA": {
+      "type": "native_ed25519_frost_3_of_4",
+      "vaultAddress": "addr1vx69cyxt8qj8qz6z4mwrdrledh2ka3m2f0gfykrz96g2umsxl5qjc",
+      "vaultAdaAddressHex": "61b45c10cb3824700b42aedc368ff96dd56ec76a4bd09258622e90ae6e",
+      "masterKeyExists": false
+    },
+    "XMR": {
+      "type": "native_frost_clsag_3_of_4_plus_dkg_view_key",
+      "vaultPrimaryAddress": "49VA2bekMjTecLN4kd38wNDyYzvcJUxDxKZWSEbacgr58Vbq4rpNqKPK3VzzgekrdgjdWMRPiHRqL9eHos8gGTa78dfnA39",
+      "subaddressPoolSize": 64,
+      "masterKeyExists": false,
+      "note": "Cluster Ed25519 spend key B is DKG-shared (3-of-4) across 4 BGP-diverse evrPanel Safe Enclaves; view key a is pairwise-ECDH DKG-sealed in /keys/xmr-view.json outside state.json."
+    },
+    "XRP_Cluster5aAnd5b": [
+      {
+        "run": "Cluster #5a",
+        "vaultAccount": "rPTJpoJ485t1cqWaE24winJLokMwawQpxe",
+        "signerListTxHash": "AFDC661B9AF38A8154CDA791BF7FF323F2285175C908911016CE21413184387F",
+        "disableMasterTxHash": "EE3DFBCC43D8697FFF92B41061DB62D46C17CDB2B6480547027A64BBE96091CB",
+        "lsfDisableMaster": true
+      },
+      {
+        "run": "Cluster #5b",
+        "vaultAccount": "rasuPvuvCFo7zURopW4mxekwVPwNbJjq7e",
+        "signerListTxHash": "55F0363C5E2E1003",
+        "disableMasterTxHash": "5208B5C237CB6788",
+        "lsfDisableMaster": true
+      }
+    ]
+  },
+  "batchedMoneroDeposit": {
+    "txid": "b67a87e4e6d1dbf565243a9ef2754e552e80ba0b5e4509317b722b13a4543f65",
+    "blockHeight": 3830404,
+    "ringSize": 16,
+    "feePiconero": "44860000",
+    "lpSubaddress": {
+      "minor": 1,
+      "address": "86tYBRmshz7VpGpBiuHXNZ38rRop11dYGih4kUtgEXH8W6szEZuJf5wMdPBUkqegucCddoUMiDEuuMC5WTGz5Sxd9GLa4ds",
+      "amountXmr": "0.0025"
+    },
+    "swapSubaddress": {
+      "minor": 2,
+      "address": "83n3A8JJBRmS6ZnyuoGzRjejtVyafSQ6zE3jz3ReYScbbP2vsf5TN7iKKKQR7dtcE7MXp3h7XU7ZoaVUBcPr1RYuSus5sCD",
+      "amountXmr": "0.001"
+    },
+    "changeXmr": "0.010014687566"
+  },
+  "inboundXmrToAdaFrostSwap": {
+    "direction": "XMR (8... Subaddress) -> ADA (Cardano Conway 3-of-4 ed25519_FROST)",
+    "xmrDepositTxid": "b67a87e4e6d1dbf565243a9ef2754e552e80ba0b5e4509317b722b13a4543f65",
+    "xmrDepositSubaddress": "83n3A8JJBRmS6ZnyuoGzRjejtVyafSQ6zE3jz3ReYScbbP2vsf5TN7iKKKQR7dtcE7MXp3h7XU7ZoaVUBcPr1RYuSus5sCD",
+    "xmrAmountIn": "0.001",
+    "cardanoPayoutTxid": "914c619f8f234a0eab13c8f6797ce039326ba8276f0a089aef9cc40d7cd929dd",
+    "cardanoBlockHeight": 14343670,
+    "adaAmountOut": "1.5",
+    "ed25519FrostPubKeyHex": "cf7d2012ffb476e0d9ca2af10278fd4d92980269eecb936ef7404a19a34a222c",
+    "ed25519FrostVerified": true
+  },
+  "outboundAdaToXmrFrostClsag": {
+    "direction": "ADA (Cardano Mainnet) -> XMR (Monero Mainnet 3-of-4 FROST-CLSAG + Bulletproofs+)",
+    "cardanoDepositTxid": "547774402b894b9cd693f526ffee9a109dc298cdb96289aae2a7bb672078c99f",
+    "adaAmountIn": "1.5",
+    "xmrPayoutTxid": "a3bd24cc0f9cf8f3b8f3004a086a2ea158505dfc639785e71b0dd818dd45a8d9",
+    "xmrBlockHeight": 3830414,
+    "xmrVout": 0,
+    "xmrGlobalIndex": "170404434",
+    "xmrAmountOut": "0.00081834375",
+    "xmrFeePiconero": "32680000",
+    "xmrTxBytes": 1531,
+    "ringSize": 16,
+    "keyImages": [
+      "863e07e57d52d6de1a3e6692625b8da51bc1977c976cda686ae8366df123f03d"
+    ],
+    "independentRingCtBulletproofPlusClsagVerified": true,
+    "independentStealthOutputsDecoded": 1
+  },
+  "teardownTerminated": [
+    "E4AAA5FFE3A78E1A31866ED69AF0CE688231AF29E6299CDDA6C360A50A6CDF08",
+    "0B638D2DFCA2F533D23B261D3A66106E894DD251852D546F36BDA118A8015327",
+    "32F46D0B1B4A8AF657DD08C044018924AE9B04937A4B56B225A0AE76C714114E",
+    "9F557552EA0D97545FE5266CAD09B9990695C1968F5948219910676FAC9B0891"
+  ],
+  "codeHash": "7650c8bf1208597a91a1be996963917fb0ae37c479ceb6d0fcd5e85af464f62a",
+  "completedAt": "2026-12-18T05:36:28.760Z",
+  "success": true
+}

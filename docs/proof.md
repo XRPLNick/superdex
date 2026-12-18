@@ -1,8 +1,9 @@
 # Mainnet Verification & Cryptographic Receipts
 
-Every swap, vault master-key retirement, and threshold-signed L1 payout below was executed live on **Xahau, XRPL (`RLUSD`), Cardano, and Bitcoin Mainnets** by 5 independent Evernode HotPocket validator hosts. No private logs are required — every transaction hash below can be verified directly on public L1 block explorers.
+Every swap, vault master-key retirement, and threshold-signed L1 payout below was executed live on **Monero (`XMR`), Xahau, XRPL (`RLUSD`), Cardano, and Bitcoin Mainnets** by independent BGP-ASN-diverse Evernode HotPocket validator hosts. No private logs are required — every transaction hash below can be verified directly on public L1 block explorers.
 
 Full machine-readable, secret-free JSON receipts:
+- **Cluster #5 (`evrPanel` Safe Enclave + Native Monero `#XMR` `3-of-4` `FROST-CLSAG` + `Bulletproofs+` Proof):** [`proofs/mainnet-cluster5-enclave-monero-frost-clsag-proof.json`](../proofs/mainnet-cluster5-enclave-monero-frost-clsag-proof.json) (`completedAt: 2026-12-18T05:36:28.760Z`)
 - **Cluster #4 (`evrPanel` Safe Enclave + Everlink ILP/STREAM + Native-DEX Keeper Proof):** [`proofs/mainnet-cluster4-enclave-everlink-keeper-proof.json`](../proofs/mainnet-cluster4-enclave-everlink-keeper-proof.json) (`completedAt: 2026-12-18T02:19:13.896Z`)
 - **Cluster #3 (4-Chain Multi-Hop & FROST Proof):** [`proofs/mainnet-4chain-live-swaps-proof.json`](../proofs/mainnet-4chain-live-swaps-proof.json) (`verifiedAt: 2026-12-17T11:42:30.860Z`, total Evernode lease cost `0.003956 EVR`)
 - **Cluster #2 (Xahau Hybrid CLOB + AMM Proof):** [`proofs/mainnet-xahau-hybrid-clob-amm-proof.json`](../proofs/mainnet-xahau-hybrid-clob-amm-proof.json) (`verifiedAt: 2026-12-17T09:23:11.038Z`, total Evernode lease cost `0.001644 EVR`)
@@ -98,3 +99,36 @@ Sealed contract bundle SHA-256 (`codeHash`): `871c056900e48dc09c60be6ae17c2b01a0
 - **`evrPanel v3.1` + `hpcore-0.6.6` Cross-ASN Canary (`ghcr.io/evrpanel/hpcore:0.6.6-ubt.24-njs.20--extend--all--vol--keys--sec--superdex_kek`):** `evernode4.zerp.network` (`AS13037`, GB, [`B9936526…`](https://xahauexplorer.com/en/tx/B99365266C450C870980CCAB19BACE51A47EAD7993B9AD355069342B7CFF3678)) ↔ `takeme1.runonevernode.cloud` (`AS16276`, CA, [`958209CA…`](https://xahauexplorer.com/en/tx/958209CA95C5A11C42F10EABD0F51D0972EC5A6AAD3BFF0C2241A43D19788E0D), P2P-peered)
 - **Cluster #4a (`5-ASN` `verifiedEvrPanel=1`, `4-of-5` Xahau `PaymentChannelClaim`):** Retired Xahau Vault [`rDa3otBkSf8kVzACe9B2vBTqqfBQVqt9rs`](https://xahauexplorer.com/en/account/rDa3otBkSf8kVzACe9B2vBTqqfBQVqt9rs) (`SignerListSet` [`B938F920…`](https://xahauexplorer.com/en/tx/B938F920BF4E3F38896FEFD696C8F9CF1F55775061D3303C4078D28558071B9B), `asfDisableMaster` [`E2B4D7E7…`](https://xahauexplorer.com/en/tx/E2B4D7E737316ECEDF8208F05B5153C8BB2E4B59CF37402EEE44BFF0B667488B)), `PaymentChannelCreate` [`8E6DD400…`](https://xahauexplorer.com/en/tx/8E6DD400172F7CE35D81E196E12F126931B0E757888DB02884E3F93DCC5981B0), and **`4-of-5` MultiSigned Xahau `PaymentChannelClaim`** [`F3C49BC424B7DB7F781B168DEA03127C93C82ECA79DAC2A534C96BAEF83D9C41`](https://xahauexplorer.com/en/tx/F3C49BC424B7DB7F781B168DEA03127C93C82ECA79DAC2A534C96BAEF83D9C41) (`4` signers, `450,000 drops`)
 - **Cluster #4d (`5-ASN` `verifiedEvrPanel=1`, `4-of-5` XRPL `PaymentChannelClaim`):** Retired XRPL Vault [`rBWjM9rwM5gmssmiNhPHktovjsacwtccT9`](https://xrpscan.com/account/rBWjM9rwM5gmssmiNhPHktovjsacwtccT9) (`SignerListSet` [`BFD7D6A8…`](https://xrpscan.com/tx/BFD7D6A8EA59DBC4016BE96511DBF72727B5527CF400082DF15168DFE7E887FE), `asfDisableMaster` [`EFEB9935…`](https://xrpscan.com/tx/EFEB9935CF5002B0DD573ECF06AD80CFEF7986EE4A6FD556A68176C6BA302FAB)), `PaymentChannelCreate` [`D4304E1B…`](https://xrpscan.com/tx/D4304E1BD7714459D0AD7DB25678C8E51A8EBB49A06D3D91964C38FCA057193C), and **`4-of-5` MultiSigned XRPL `PaymentChannelClaim`** [`AD2B966C7F6DBE4FA1B4AB43E38CD2794640CF29285793558EE18F6B30517C6D`](https://xrpscan.com/tx/AD2B966C7F6DBE4FA1B4AB43E38CD2794640CF29285793558EE18F6B30517C6D) (ledger `#109061357`, `4` signers, `54,000 drops`)
+
+---
+
+## 5. Cluster #5 — `evrPanel` Safe Enclave + Native Monero (`#XMR`) Stealth Subaddresses & `3-of-4` `FROST-CLSAG` + `Bulletproofs+`
+
+Full machine-readable receipt: [`proofs/mainnet-cluster5-enclave-monero-frost-clsag-proof.json`](../proofs/mainnet-cluster5-enclave-monero-frost-clsag-proof.json).
+
+### 5a. `verifiedEvrPanel=1` Safe Enclave Roster (4 Distinct BGP ASNs · 3 Countries · `3-of-4` Private BFT)
+
+Sealed contract bundle SHA-256 (`codeHash`): `7650c8bf1208597a91a1be996963917fb0ae37c479ceb6d0fcd5e85af464f62a` · Quorum: **`3-of-4`** (`75%` private BFT, `clusterLocked = true`, 10-chain DKG including Monero `4…` primary vault + 64 pre-derived `8…` subaddresses with UNL-private view key sealed outside `state.json`).
+
+| # | `verifiedEvrPanel=1` Host Domain | BGP ASN | Country | `evrPanel` Version |
+|---|---|---|---|---|
+| 1 | `evernode8.sbnodes.org` | `AS7018` | `US` | `2.996e` |
+| 2 | `node2.evernodebyvirtum.xyz` | `AS24940` | `DE` | `2.9984e` |
+| 3 | `snitznode12.snitzcreek.vip` | `AS701` | `US` | `2.9984e` |
+| 4 | `evernode4.zerp.network` | `AS13037` | `GB` | `3.1` |
+
+- **Monero `3-of-4` `FROST-CLSAG` Vault Primary:** `49VA2bekMjTecLN4kd38wNDyYzvcJUxDxKZWSEbacgr58Vbq4rpNqKPK3VzzgekrdgjdWMRPiHRqL9eHos8gGTa78dfnA39` (`64` pre-derived `8…` subaddresses, no single spend key exists)
+- **Cardano `3-of-4` `ed25519_FROST` Vault:** `addr1vx69cyxt8qj8qz6z4mwrdrledh2ka3m2f0gfykrz96g2umsxl5qjc` (no single master key exists)
+
+### 5b. Live Outbound `ADA → XMR` (`3-of-4` `FROST-CLSAG` + Schnorr DLEQ + `Bulletproofs+` on Monero Mainnet)
+- **Cardano Conway CIP-20 Deposit (`1.5 ADA`):** [`547774402b894b9cd693f526ffee9a109dc298cdb96289aae2a7bb672078c99f`](https://cardanoscan.io/transaction/547774402b894b9cd693f526ffee9a109dc298cdb96289aae2a7bb672078c99f)
+- **Threshold-Signed Monero Mainnet Payout (`0.00081834375 XMR`):** [`a3bd24cc0f9cf8f3b8f3004a086a2ea158505dfc639785e71b0dd818dd45a8d9`](https://xmrchain.net/tx/a3bd24cc0f9cf8f3b8f3004a086a2ea158505dfc639785e71b0dd818dd45a8d9) (Monero Mainnet block `#3,830,414`, `vout 0`, `globalIndex 170404434`, `1,531 B`, `ringSize = 16`, fee `0.00003268 XMR`, key image `863e07e57d52d6de1a3e6692625b8da51bc1977c976cda686ae8366df123f03d`, `independentRingCtBulletproofPlusClsagVerified = true`)
+
+### 5c. Live Inbound `XMR → ADA` (`8…` Stealth Subaddress → `3-of-4` `ed25519_FROST` Cardano Conway)
+- **Batched `8…` Subaddress Monero Deposit (`0.001 XMR` swap + `0.0025 XMR` LP):** [`b67a87e4e6d1dbf565243a9ef2754e552e80ba0b5e4509317b722b13a4543f65`](https://xmrchain.net/tx/b67a87e4e6d1dbf565243a9ef2754e552e80ba0b5e4509317b722b13a4543f65) (Monero Mainnet block `#3,830,404`, `ringSize = 16`, `10/10` RingCT maturity verified across `4/4` validators)
+- **Cardano Conway `ed25519_FROST` Payout (`1.5 ADA`):** [`914c619f8f234a0eab13c8f6797ce039326ba8276f0a089aef9cc40d7cd929dd`](https://cardanoscan.io/transaction/914c619f8f234a0eab13c8f6797ce039326ba8276f0a089aef9cc40d7cd929dd) (block `#14,343,670`, `ed25519FrostVerified = true`)
+
+### 5d. Companion Cluster #5a — Live Inbound `XMR → RLUSD` (`8…` Subaddress → `3-of-4` MultiSigned XRPL Mainnet)
+- **Retired XRPL Vault (`lsfDisableMaster = true`):** [`rPTJpoJ485t1cqWaE24winJLokMwawQpxe`](https://xrpscan.com/account/rPTJpoJ485t1cqWaE24winJLokMwawQpxe) (`SignerListSet` [`AFDC661B…`](https://xrpscan.com/tx/AFDC661B9AF38A8154CDA791BF7FF323F2285175C908911016CE21413184387F) · `asfDisableMaster` [`EE3DFBCC…`](https://xrpscan.com/tx/EE3DFBCC43D8697FFF92B41061DB62D46C17CDB2B6480547027A64BBE96091CB))
+- **Batched `8…` Subaddress Monero Deposit (`0.001 XMR` swap):** [`7f4b738d0a62b91bdabba945e7dd355bf58d5b3c321329acded346c1bad27ff1`](https://xmrchain.net/tx/7f4b738d0a62b91bdabba945e7dd355bf58d5b3c321329acded346c1bad27ff1) (Monero Mainnet block `#3,830,366`, `10/10` confs)
+- **XRPL `3-of-4` MultiSigned `RLUSD` Payout (`0.05 RLUSD`):** [`99CC75C0EA7537D51F612189B37578E6AA2BB5D19F63A052C17631E98BE0B772`](https://xrpscan.com/tx/99CC75C0EA7537D51F612189B37578E6AA2BB5D19F63A052C17631E98BE0B772) (XRPL ledger `#109,064,788`, `3` signers, `tesSUCCESS`)

@@ -1376,6 +1376,13 @@ function scanMoneroTransactionOutputs({
     const candidatePubs = [];
     if (txPubKey) candidatePubs.push(txPubKey);
     if (addPubKeys[i]) candidatePubs.push(addPubKeys[i]);
+    if (addPubKeys.length > 0 && addPubKeys.length !== tx.vout.length) {
+      for (const ak of addPubKeys) {
+        if (!candidatePubs.some((existing) => existing.equals(ak))) {
+          candidatePubs.push(ak);
+        }
+      }
+    }
 
     for (const R of candidatePubs) {
       let derivation;
@@ -2160,6 +2167,138 @@ function finalizeMoneroFrostClsagTx({ prepared, sharesByInputKey, selectedIds })
   };
 }
 
+// ---------------------------------------------------------------------------
+// Standard Single-Key Monero Wallet & 1-of-1 RingCT v2 Transaction Signer
+// ---------------------------------------------------------------------------
+function generateMoneroStandardWallet({ seed32 = null, network = 'mainnet' } = {}) {
+  let spendPrivBytes;
+  if (seed32 !== null && seed32 !== undefined) {
+    spendPrivBytes = scReduce32(toBuf(seed32, 32, 'seed32'));
+    if (bytesLEToScalar(spendPrivBytes) === 0n) {
+      throw new Error('Monero wallet seed reduced to zero scalar');
+    }
+  } else {
+    do {
+      spendPrivBytes = scReduce32(crypto.randomBytes(32));
+    } while (bytesLEToScalar(spendPrivBytes) === 0n);
+  }
+
+  let viewPrivBytes = scReduce32(cnFastHash(spendPrivBytes));
+  if (bytesLEToScalar(viewPrivBytes) === 0n) {
+    viewPrivBytes = scReduce32(cnFastHash(Buffer.concat([spendPrivBytes, Buffer.from([0x01])])));
+  }
+
+  const spendPubBytes = pointToBytes(mulBase(bytesLEToScalar(spendPrivBytes)));
+  const viewPubBytes = pointToBytes(mulBase(bytesLEToScalar(viewPrivBytes)));
+  const address = encodeMoneroAddress({
+    network,
+    spendPubKey: spendPubBytes,
+    viewPubKey: viewPubBytes,
+    isSubaddress: false,
+  });
+
+  return {
+    network,
+    address,
+    spendPrivHex: spendPrivBytes.toString('hex'),
+    spendPubHex: spendPubBytes.toString('hex'),
+    viewPrivHex: viewPrivBytes.toString('hex'),
+    viewPubHex: viewPubBytes.toString('hex'),
+  };
+}
+
+function signSingleKeyMoneroRingCtTx({
+  inputs,
+  outputs,
+  feePiconero,
+  spendPrivKey,
+  viewPrivKey,
+  network = 'mainnet',
+  prfSeed32 = null,
+  contextTag = 'single-1of1',
+}) {
+  const spendPrivBuf = toBuf(spendPrivKey, 32, 'spendPrivKey');
+  const viewPrivBuf = toBuf(viewPrivKey, 32, 'viewPrivKey');
+  const b = bytesLEToScalar(spendPrivBuf);
+  if (b === 0n) throw new Error('Invalid zero spendPrivKey');
+  const aView = bytesLEToScalar(viewPrivBuf);
+  if (aView === 0n) throw new Error('Invalid zero viewPrivKey');
+  const spendPubBuf = pointToBytes(mulBase(b));
+
+  const prfKey32 = prfSeed32
+    ? toBuf(prfSeed32, 32, 'prfSeed32')
+    : crypto.createHmac('sha256', spendPrivBuf).update(viewPrivBuf).digest();
+
+  const singleSignerId = scalarToBytesLE(1n).toString('hex');
+  const selectedIds = [singleSignerId];
+  const normalizedInputs = inputs.map((inp, idx) => ({
+    ...inp,
+    key: inp.key || `${String(inp.txid || 'in').toLowerCase()}:${Number(inp.vout ?? idx)}`,
+  }));
+
+  const keyImagesByInputKey = new Map();
+  const commitsByInputKey = new Map();
+  const noncesByInputKey = new Map();
+
+  for (const inp of normalizedInputs) {
+    const kiPart = computePartialKeyImageWithDleq({
+      signingShareBytes: spendPrivBuf,
+      verifyingShareBytes: spendPubBuf,
+      outputPubKey32: inp.outPubKeyHex,
+      signerId: singleSignerId,
+    });
+    const deriv = generateKeyDerivation(inp.txPubKeyHex, aView);
+    const hs = derivationToScalar(deriv, inp.vout);
+    const subOff = deriveSubaddressSecretScalar(aView, inp.subaddrMajor || 0, inp.subaddrMinor || 0);
+    const aggI = aggregateThresholdKeyImage({
+      outputPubKey32: inp.outPubKeyHex,
+      outputDerivationScalar: hs,
+      subaddrOffsetScalar: subOff,
+      selectedIds,
+      partialKeyImagesById: new Map([[singleSignerId, kiPart.partialKeyImage]]),
+    });
+    const nonceObj = createFrostClsagNonceCommit({ outputPubKey32: inp.outPubKeyHex });
+    keyImagesByInputKey.set(inp.key, aggI);
+    commitsByInputKey.set(inp.key, new Map([[singleSignerId, nonceObj.commit]]));
+    noncesByInputKey.set(inp.key, nonceObj.nonces);
+  }
+
+  const prepared = prepareUnsignedMoneroRingCtTx({
+    inputs: normalizedInputs,
+    outputs,
+    feePiconero,
+    viewPrivKey: viewPrivBuf,
+    spendPubKey: spendPubBuf,
+    network,
+    prfKey32,
+    contextTag,
+    keyImagesByInputKey,
+    commitsByInputKey,
+    selectedIds,
+  });
+
+  const sharesByInputKey = new Map();
+  for (const cCtx of prepared.clsagContexts) {
+    const sh = computeFrostClsagSignShare({
+      signingShareBytes: spendPrivBuf,
+      signerId: singleSignerId,
+      selectedIds,
+      nonces: noncesByInputKey.get(cCtx.inputKey),
+      bindingRho: cCtx.rhosById.get(singleSignerId),
+      cReal: cCtx.cReal,
+      muP: cCtx.muP,
+    });
+    sharesByInputKey.set(cCtx.inputKey, new Map([[singleSignerId, sh]]));
+  }
+  noncesByInputKey.clear();
+
+  return finalizeMoneroFrostClsagTx({
+    prepared,
+    sharesByInputKey,
+    selectedIds,
+  });
+}
+
 module.exports = {
   XMR_PICONERO,
   XMR_DEFAULT_RING_SIZE,
@@ -2221,4 +2360,6 @@ module.exports = {
   computeFrostClsagSignShare,
   verifyFrostClsagSignShare,
   finalizeMoneroFrostClsagTx,
+  generateMoneroStandardWallet,
+  signSingleKeyMoneroRingCtTx,
 };

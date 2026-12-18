@@ -1761,20 +1761,24 @@ class MoneroDaemonRpcAdapter {
   }
 
   async buildDecoyRings(inputs, prfSeed32, ringSize = XMR_DEFAULT_RING_SIZE) {
-    let unlockedCount = 0;
-    try {
-      const hist = await this._jsonRpc('get_output_histogram', {
-        amounts: [0],
-        min_count: 0,
-        max_count: 0,
-        unlocked: true,
-        recent_cutoff: 0,
-      });
-      const entry = Array.isArray(hist?.histogram) ? hist.histogram[0] : null;
-      unlockedCount = Number(entry?.unlocked_instances || entry?.total_instances || 0);
-    } catch {
-      unlockedCount = 0;
-    }
+    let cachedHistogramUnlocked = null;
+    const getSmallChainUnlockedCount = async () => {
+      if (cachedHistogramUnlocked !== null) return cachedHistogramUnlocked;
+      try {
+        const hist = await this._jsonRpc('get_output_histogram', {
+          amounts: [0],
+          min_count: 0,
+          max_count: 0,
+          unlocked: true,
+          recent_cutoff: 0,
+        });
+        const entry = Array.isArray(hist?.histogram) ? hist.histogram[0] : null;
+        cachedHistogramUnlocked = BigInt(Number(entry?.unlocked_instances || entry?.total_instances || 0));
+      } catch {
+        cachedHistogramUnlocked = 0n;
+      }
+      return cachedHistogramUnlocked;
+    };
 
     const ringsByInputKey = {};
     for (let idx = 0; idx < inputs.length; idx++) {
@@ -1783,19 +1787,60 @@ class MoneroDaemonRpcAdapter {
       const chosenSet = new Set([realIdx.toString()]);
       const decoyIndices = [];
 
-      if (unlockedCount >= ringSize + 4) {
+      // On Mainnet/Stagenet (millions of RingCT outputs), derive the decoy pool upper bound
+      // strictly from the consensus-agreed input globalIndex (`realIdx - 5000n`, >60 blocks old)
+      // so every BFT node samples bit-identical, unlocked decoys even if a new block lands mid-round.
+      const poolUpper = realIdx >= 20000n ? realIdx - 5000n : await getSmallChainUnlockedCount();
+
+      if (poolUpper >= BigInt(ringSize + 4)) {
         let ctr = 0;
-        while (decoyIndices.length < ringSize - 1 && ctr < 500) {
-          const h = crypto
-            .createHmac('sha256', prfSeed32)
-            .update(`decoy:${inp.key}:${ctr++}`)
-            .digest();
-          const randU64 = h.readBigUInt64LE(0);
-          const cand = Number(randU64 % BigInt(unlockedCount));
-          const candStr = String(cand);
-          if (!chosenSet.has(candStr)) {
-            chosenSet.add(candStr);
-            decoyIndices.push(cand);
+        if (poolUpper >= 1_000_000n && ringSize === XMR_DEFAULT_RING_SIZE) {
+          // Monero v0.18 `tx_sanity_check.cpp` compliant 3-tier age-skewed distribution:
+          // first 15 candidates are 9 recent + 4 medium + 2 historical, followed by 9 backups
+          // (6 recent + 3 medium) in case any historical output is locked.
+          const recentSpan = poolUpper / 10n < 500_000n ? poolUpper / 10n : 500_000n;
+          const tierRecent = [poolUpper - recentSpan, poolUpper];
+          const tierMed = [(poolUpper * 70n) / 100n, poolUpper - recentSpan];
+          const tierHist = [(poolUpper * 15n) / 100n, (poolUpper * 70n) / 100n];
+          const buckets = [
+            ...Array(9).fill(tierRecent),
+            ...Array(4).fill(tierMed),
+            ...Array(2).fill(tierHist),
+            ...Array(6).fill(tierRecent),
+            ...Array(3).fill(tierMed),
+          ];
+          for (const [lo, hi] of buckets) {
+            const span = hi - lo;
+            if (span <= 1n) continue;
+            for (let tries = 0; tries < 32; tries++) {
+              const h = crypto
+                .createHmac('sha256', prfSeed32)
+                .update(`decoy:${inp.key}:${ctr++}`)
+                .digest();
+              const candBig = lo + (h.readBigUInt64LE(0) % span);
+              const candStr = candBig.toString();
+              if (!chosenSet.has(candStr)) {
+                chosenSet.add(candStr);
+                decoyIndices.push(Number(candBig));
+                break;
+              }
+            }
+          }
+        } else {
+          const maxDistinct = poolUpper > 100000n ? 24 : Number(poolUpper) - 1;
+          const candidateBatch = Math.min(maxDistinct, Math.max(ringSize - 1, Math.min(24, maxDistinct)));
+          while (decoyIndices.length < candidateBatch && ctr < 500) {
+            const h = crypto
+              .createHmac('sha256', prfSeed32)
+              .update(`decoy:${inp.key}:${ctr++}`)
+              .digest();
+            const randU64 = h.readBigUInt64LE(0);
+            const candBig = randU64 % poolUpper;
+            const candStr = candBig.toString();
+            if (!chosenSet.has(candStr)) {
+              chosenSet.add(candStr);
+              decoyIndices.push(Number(candBig));
+            }
           }
         }
         const outsResp = await this._postEndpoint('/get_outs', {
@@ -1804,19 +1849,37 @@ class MoneroDaemonRpcAdapter {
         });
         const fetched = Array.isArray(outsResp?.outs) ? outsResp.outs : [];
         if (fetched.length === decoyIndices.length) {
-          const ring = decoyIndices.map((gi, i) => ({
-            globalIndex: String(gi),
-            dest: String(fetched[i].key).toLowerCase(),
-            mask: String(fetched[i].mask).toLowerCase(),
-          }));
-          ring.push({
-            globalIndex: realIdx.toString(),
-            dest: String(inp.outPubKeyHex).toLowerCase(),
-            mask: String(inp.commitmentHex).toLowerCase(),
-          });
-          ring.sort((a, b) => (BigInt(a.globalIndex) < BigInt(b.globalIndex) ? -1 : 1));
-          ringsByInputKey[inp.key] = ring;
-          continue;
+          const validDecoys = [];
+          for (let i = 0; i < decoyIndices.length && validDecoys.length < ringSize - 1; i++) {
+            const f = fetched[i];
+            if (
+              f &&
+              f.unlocked !== false &&
+              typeof f.key === 'string' &&
+              /^[0-9a-f]{64}$/i.test(f.key) &&
+              typeof f.mask === 'string' &&
+              /^[0-9a-f]{64}$/i.test(f.mask)
+            ) {
+              validDecoys.push({
+                globalIndex: String(decoyIndices[i]),
+                dest: f.key.toLowerCase(),
+                mask: f.mask.toLowerCase(),
+              });
+            }
+          }
+          if (validDecoys.length === ringSize - 1) {
+            const ring = [
+              ...validDecoys,
+              {
+                globalIndex: realIdx.toString(),
+                dest: String(inp.outPubKeyHex).toLowerCase(),
+                mask: String(inp.commitmentHex).toLowerCase(),
+              },
+            ];
+            ring.sort((a, b) => (BigInt(a.globalIndex) < BigInt(b.globalIndex) ? -1 : 1));
+            ringsByInputKey[inp.key] = ring;
+            continue;
+          }
         }
       }
 
@@ -1828,6 +1891,8 @@ class MoneroDaemonRpcAdapter {
 
   async broadcastTx(rawHex, expectedTxid = null) {
     let lastErr = 'monero_broadcast_failed';
+    let acceptedCount = 0;
+    let duplicateSeen = false;
     for (const base of this.urls) {
       try {
         const res = await httpRequest(`${base}/send_raw_transaction`, {
@@ -1844,19 +1909,25 @@ class MoneroDaemonRpcAdapter {
           !parsed.invalid_input &&
           !parsed.invalid_output &&
           !parsed.fee_too_low &&
-          !parsed.not_rct
+          !parsed.not_rct &&
+          !parsed.sanity_check_failed
         ) {
-          return { ok: true, txid: expectedTxid };
+          acceptedCount++;
+          if (acceptedCount >= 2) break;
+          continue;
         }
         const reason = String(parsed.reason || parsed.status || res.text).toLowerCase();
-        if (reason.includes('already') || reason.includes('double spend')) {
-          return { ok: true, txid: expectedTxid, duplicate: true };
+        if (reason.includes('already')) {
+          duplicateSeen = true;
+          continue;
         }
-        lastErr = `monerod send_raw_transaction rejected: ${parsed.reason || parsed.status || res.statusCode}`;
+        lastErr = `monerod send_raw_transaction rejected (${base}): ${parsed.reason || (parsed.double_spend ? 'double_spend' : parsed.status || res.statusCode)}`;
       } catch (err) {
         lastErr = err.message;
       }
     }
+    if (acceptedCount > 0) return { ok: true, txid: expectedTxid };
+    if (duplicateSeen) return { ok: true, txid: expectedTxid, duplicate: true };
     return { ok: false, error: lastErr };
   }
 }

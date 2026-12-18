@@ -100,10 +100,12 @@
     },
     "xmr": {
       "rpcUrls": [
-        "https://xmr-node.cakewallet.com:18081",
-        "http://node.sethforprivacy.com:18089"
+        "http://node.sethforprivacy.com:18089",
+        "http://node.monerodevs.org:18089",
+        "https://xmr-node.cakewallet.com:18081"
       ],
-      "startHeight": null
+      "startHeight": null,
+      "maxBlocksPerRound": 3
     }
   },
   "expectedCodeHash": null

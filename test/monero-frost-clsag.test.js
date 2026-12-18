@@ -861,4 +861,133 @@ describe('Monero (#XMR) Native RingCT v2, Bulletproofs+, DLEQ & 2-Round FROST-CL
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('generates a standard 4... Monero wallet and signs a batched 2-subaddress + change RingCT v2 tx', () => {
+    const traderWallet = xmr.generateMoneroStandardWallet({
+      seed32: Buffer.alloc(32, 0x42),
+      network: 'mainnet',
+    });
+    assert.ok(traderWallet.address.startsWith('4'));
+    assert.equal(sdk.isValidMoneroAddress(traderWallet.address), true);
+    const decTrader = xmr.decodeMoneroAddress(traderWallet.address);
+    assert.equal(decTrader.network, 'mainnet');
+    assert.equal(decTrader.isSubaddress, false);
+    assert.equal(decTrader.spendPubKey.toString('hex'), traderWallet.spendPubHex);
+    assert.equal(decTrader.viewPubKey.toString('hex'), traderWallet.viewPubHex);
+
+    // Target cluster primary + two 8... subaddresses (subaddrMinor 1 = LP, subaddrMinor 2 = SWAP)
+    const clusterWallet = xmr.generateMoneroStandardWallet({
+      seed32: Buffer.alloc(32, 0x77),
+      network: 'mainnet',
+    });
+    const sub1 = xmr.deriveMoneroSubaddress({
+      spendPubKey: Buffer.from(clusterWallet.spendPubHex, 'hex'),
+      viewPrivKey: Buffer.from(clusterWallet.viewPrivHex, 'hex'),
+      major: 0,
+      minor: 1,
+      network: 'mainnet',
+    });
+    const sub2 = xmr.deriveMoneroSubaddress({
+      spendPubKey: Buffer.from(clusterWallet.spendPubHex, 'hex'),
+      viewPrivKey: Buffer.from(clusterWallet.viewPrivHex, 'hex'),
+      major: 0,
+      minor: 2,
+      network: 'mainnet',
+    });
+    assert.ok(sub1.address.startsWith('8'));
+    assert.ok(sub2.address.startsWith('8'));
+
+    // Build a synthetic confirmed input owned by traderWallet (4... primary)
+    const inputAmt = 10_000_000_000n; // 0.01 XMR
+    const rFunding = xmr.hashToScalar(Buffer.from('funding-tx-key-r'));
+    const RFunding = xmr.pointToBytes(ed25519.Point.BASE.multiply(rFunding));
+    const derivIn = xmr.generateKeyDerivation(Buffer.from(traderWallet.viewPubHex, 'hex'), rFunding);
+    const hsIn = xmr.derivationToScalar(derivIn, 0);
+    const outPubIn = xmr.pointToBytes(
+      ed25519.Point.BASE.multiply(hsIn).add(xmr.pointFromBytes(Buffer.from(traderWallet.spendPubHex, 'hex')))
+    );
+    const maskIn = xmr.genCommitmentMask(xmr.scalarToBytesLE(hsIn));
+    const commitIn = xmr.pointToBytes(xmr.pedersenCommit(maskIn, inputAmt));
+
+    // Build a 16-member ring containing the real input + 15 valid decoys
+    const realGlobalIndex = 170_350_000n;
+    const ring = [];
+    for (let i = 0; i < 15; i++) {
+      const decoyKey = xmr.pointToBytes(xmr.hashToEc(Buffer.from(`decoy-k-${i}`.padEnd(32, '0'))));
+      const decoyMask = xmr.pointToBytes(xmr.hashToEc(Buffer.from(`decoy-m-${i}`.padEnd(32, '0'))));
+      ring.push({ globalIndex: (100_000_000n + BigInt(i) * 1000n).toString(), dest: decoyKey.toString('hex'), mask: decoyMask.toString('hex') });
+    }
+    ring.push({
+      globalIndex: realGlobalIndex.toString(),
+      dest: outPubIn.toString('hex'),
+      mask: commitIn.toString('hex'),
+    });
+    ring.sort((a, b) => (BigInt(a.globalIndex) < BigInt(b.globalIndex) ? -1 : 1));
+
+    const lpAmt = 5_500_000_000n;
+    const swapAmt = 2_500_000_000n;
+    const feeAmt = xmr.estimateMoneroFeePiconero(1, 3, { feePerBytePiconero: 20_000n, quantizationMask: 10_000n });
+    const changeAmt = inputAmt - lpAmt - swapAmt - feeAmt;
+    assert.ok(changeAmt > 0n);
+
+    const signed = xmr.signSingleKeyMoneroRingCtTx({
+      inputs: [{
+        key: 'fundtx:0',
+        txid: '11'.repeat(32),
+        vout: 0,
+        globalIndex: realGlobalIndex.toString(),
+        amountPiconero: inputAmt,
+        outPubKeyHex: outPubIn.toString('hex'),
+        txPubKeyHex: RFunding.toString('hex'),
+        subaddrMajor: 0,
+        subaddrMinor: 0,
+        commitmentMaskHex: xmr.scalarToBytesLE(maskIn).toString('hex'),
+        commitmentHex: commitIn.toString('hex'),
+        ring,
+      }],
+      outputs: [
+        { address: sub1.address, amountPiconero: lpAmt, isChange: false },
+        { address: sub2.address, amountPiconero: swapAmt, isChange: false },
+        { address: traderWallet.address, amountPiconero: changeAmt, isChange: true },
+      ],
+      feePiconero: feeAmt,
+      spendPrivKey: traderWallet.spendPrivHex,
+      viewPrivKey: traderWallet.viewPrivHex,
+      network: 'mainnet',
+      contextTag: 'test-batched-2sub-change',
+    });
+
+    const parsed = xmr.parseRawMoneroTx(signed.rawHex);
+    assert.equal(parsed.txid, signed.txid);
+    assert.equal(parsed.vout.length, 3);
+    assert.equal(parsed.extraParsed.additionalTxPubKeys.length, 3);
+
+    const verify = xmr.verifyMoneroRingCtTx({ rawTxOrParsed: parsed, inputRings: [ring] });
+    assert.equal(verify.ok, true, verify.error);
+
+    // Cluster view key scans BOTH 8... subaddresses with exact amounts & Pedersen commitments
+    const clusterFound = xmr.scanMoneroTransactionOutputs({
+      rawTxOrParsed: parsed,
+      viewPrivKey: Buffer.from(clusterWallet.viewPrivHex, 'hex'),
+      spendPubKey: Buffer.from(clusterWallet.spendPubHex, 'hex'),
+      maxSubaddrMinor: 10,
+    });
+    assert.equal(clusterFound.length, 2);
+    const lpFound = clusterFound.find((o) => o.subaddrMinor === 1);
+    const swapFound = clusterFound.find((o) => o.subaddrMinor === 2);
+    assert.ok(lpFound && swapFound);
+    assert.equal(lpFound.amountPiconero, lpAmt);
+    assert.equal(swapFound.amountPiconero, swapAmt);
+
+    // Trader view key scans ONLY its 4... change output (subaddrMinor 0)
+    const traderFound = xmr.scanMoneroTransactionOutputs({
+      rawTxOrParsed: parsed,
+      viewPrivKey: Buffer.from(traderWallet.viewPrivHex, 'hex'),
+      spendPubKey: Buffer.from(traderWallet.spendPubHex, 'hex'),
+      maxSubaddrMinor: 4,
+    });
+    assert.equal(traderFound.length, 1);
+    assert.equal(traderFound[0].subaddrMinor, 0);
+    assert.equal(traderFound[0].amountPiconero, changeAmt);
+  });
 });
