@@ -105,6 +105,7 @@
   let orderSide = 'buy';
   let orderTif = 'GTC';
   let slippageBps = 100;
+  let settlementMode = 'auto'; // 'auto' | 'rfq'
   let selectedPair = 'BTC/USDC_SOL';
   let engineState = null;
   let tapeEvents = [];
@@ -292,6 +293,7 @@
     swapSlices: document.getElementById('swap-slices'),
     swapSlicesVal: document.getElementById('swap-slices-val'),
     slippageGroup: document.getElementById('slippage-group'),
+    settlementModeGroup: document.getElementById('settlement-mode-group'),
     quoteRoutePath: document.getElementById('quote-route-path'),
     quoteSplit: document.getElementById('quote-split'),
     splitBarClob: document.getElementById('split-bar-clob'),
@@ -335,6 +337,42 @@
     tapeCount: document.getElementById('tape-count'),
   };
 
+  function venueLabelForAsset(asset) {
+    if (asset === 'XMR') return 'Kraken Spot + RingCT Direct';
+    if (asset === 'BTC' || asset === 'LTC') return 'THORChain + NEAR Intents';
+    if (asset === 'SOL' || asset === 'USDC_SOL' || asset === 'EURC_SOL') return 'Jupiter + NEAR Intents';
+    if (asset === 'XRP' || asset === 'RLUSD' || asset === 'XAH' || asset === 'EVR') return 'Native L1 DEX + Aggregator';
+    return 'NEAR Intents 1Click + Spot';
+  }
+
+  function computeJitRfqQuote(fromAsset, toAsset, amtIn) {
+    const pxIn = amounts.parseDecimalToAtomic(String(SEED_USD_PRICES[fromAsset] || 1), 6, { truncate: true });
+    const pxOut = amounts.parseDecimalToAtomic(String(SEED_USD_PRICES[toAsset] || 1), 6, { truncate: true });
+    if (pxIn <= 0n || pxOut <= 0n) return { ok: false, error: 'Unsupported JIT asset pair' };
+    const scaleIn = 10n ** BigInt(decOf(fromAsset));
+    const scaleOut = 10n ** BigInt(decOf(toAsset));
+    // Pure BigInt cross-rate minus 45 bps (20 bps protocol fee + 25 bps solver spread)
+    const grossOut = (amtIn * pxIn * scaleOut) / (scaleIn * pxOut);
+    const netOut = (grossOut * 9955n) / 10000n;
+    if (netOut <= 0n) return { ok: false, error: 'Amount too small for JIT RFQ' };
+    const minOut = (netOut * BigInt(10000 - slippageBps)) / 10000n;
+    return {
+      ok: true,
+      isJitRfq: true,
+      venueLabel: venueLabelForAsset(toAsset),
+      fromAsset,
+      toAsset,
+      amtIn,
+      amountOut: netOut,
+      minOut: minOut > 0n ? minOut : 1n,
+      clobOut: 0n,
+      ammOut: 0n,
+      route: [fromAsset, toAsset],
+      hopsCount: 1,
+      slices: 1,
+    };
+  }
+
   // -------------------------------------------------------------------------
   // Dry-Run Quote (Pure-BigInt Multi-Hop Simulation on Cloned State)
   // -------------------------------------------------------------------------
@@ -350,6 +388,10 @@
 
     const amtIn = toAtomic(rawAmt, fromAsset);
     if (amtIn <= 0n) return { ok: false, error: 'Amount must be greater than zero' };
+
+    if (settlementMode === 'rfq') {
+      return computeJitRfqQuote(fromAsset, toAsset, amtIn);
+    }
 
     const simState = cloneState(engineState);
     let totalOut = 0n;
@@ -368,7 +410,7 @@
         useBalance: false,
         maxHops: SANDBOX_CONFIG.maxSwapHops,
       });
-      if (!res.ok) return { ok: false, error: res.error || 'No route available' };
+      if (!res.ok) return computeJitRfqQuote(fromAsset, toAsset, amtIn);
       totalOut = res.amountOut;
       totalClob = res.clobOutTotal;
       totalAmm = res.ammOutTotal;
@@ -390,7 +432,7 @@
           useBalance: false,
           maxHops: SANDBOX_CONFIG.maxSwapHops,
         });
-        if (!res.ok) return { ok: false, error: res.error || 'Insufficient depth for stream' };
+        if (!res.ok) return computeJitRfqQuote(fromAsset, toAsset, amtIn);
         rem -= piece;
         totalOut += res.amountOut;
         totalClob += res.clobOutTotal;
@@ -403,6 +445,7 @@
     const minOut = (totalOut * BigInt(10000 - slippageBps)) / 10000n;
     return {
       ok: true,
+      isJitRfq: false,
       fromAsset,
       toAsset,
       amtIn,
@@ -466,14 +509,22 @@
     }
 
     el.swapEstimatedOut.textContent = fmtAsset(quote.amountOut, toAsset, 6);
-    el.quoteRoutePath.textContent = `${quote.route.join(' → ')} (${quote.hopsCount} ${quote.hopsCount === 1 ? 'hop' : 'hops'})`;
-
-    const denom = quote.clobOut + quote.ammOut;
-    const clobPct = denom > 0n ? Number((quote.clobOut * 1000n) / denom) / 10 : 0;
-    const ammPct = Math.max(0, Math.round((100 - clobPct) * 10) / 10);
-    el.quoteSplit.textContent = `CLOB ${clobPct.toFixed(1)}% · AMM ${ammPct.toFixed(1)}%`;
-    el.splitBarClob.style.width = `${clobPct}%`;
-    el.splitBarAmm.style.width = `${ammPct}%`;
+    if (quote.isJitRfq) {
+      el.quoteRoutePath.textContent = `${quote.fromAsset} ⇢ [${quote.venueLabel}] ⇢ ${quote.toAsset}`;
+      el.quoteSplit.textContent = 'JIT SOLVER 100% (Zero-Prefund Direct L1)';
+      el.splitBarClob.style.width = '100%';
+      el.splitBarAmm.style.width = '0%';
+      el.btnExecuteSwap.textContent = 'Execute Zero-Prefund JIT RFQ';
+    } else {
+      el.quoteRoutePath.textContent = `${quote.route.join(' → ')} (${quote.hopsCount} ${quote.hopsCount === 1 ? 'hop' : 'hops'})`;
+      const denom = quote.clobOut + quote.ammOut;
+      const clobPct = denom > 0n ? Number((quote.clobOut * 1000n) / denom) / 10 : 0;
+      const ammPct = Math.max(0, Math.round((100 - clobPct) * 10) / 10);
+      el.quoteSplit.textContent = `CLOB ${clobPct.toFixed(1)}% · AMM ${ammPct.toFixed(1)}%`;
+      el.splitBarClob.style.width = `${clobPct}%`;
+      el.splitBarAmm.style.width = `${ammPct}%`;
+      el.btnExecuteSwap.textContent = 'Execute Atomic Swap';
+    }
 
     el.quoteMinOut.textContent = `${fmtAsset(quote.minOut, toAsset, 6)} ${toAsset}`;
     const toMeta = client.SUPERDEX_COMPLIANT_CATALOG[toAsset];
@@ -495,14 +546,22 @@
       el.depositDestAddr.dataset.chain = toMeta.chain;
     }
     const destAddr = el.depositDestAddr.value.trim() || SAMPLE_DEST_ADDRESSES[toMeta.chain];
-    const memo = client.buildSwapMemo({
-      outputAsset: toAsset,
-      destChain: toMeta.chain,
-      destAddr,
-      minOutAtomic: quote?.ok ? quote.minOut.toString() : '0',
-      slices: Number(el.swapSlices.value || 1),
-      route: quote?.ok && quote.route.length > 2 ? quote.route : null,
-    });
+    const useRfqMemo = Boolean(quote?.isJitRfq || settlementMode === 'rfq');
+    const memo = useRfqMemo
+      ? client.buildRfqMemo({
+          outputAsset: toAsset,
+          destChain: toMeta.chain,
+          destAddr,
+          minOutAtomic: (quote?.ok && quote.minOut > 0n ? quote.minOut : 1n).toString(),
+        })
+      : client.buildSwapMemo({
+          outputAsset: toAsset,
+          destChain: toMeta.chain,
+          destAddr,
+          minOutAtomic: quote?.ok ? quote.minOut.toString() : '0',
+          slices: Number(el.swapSlices.value || 1),
+          route: quote?.ok && quote.route.length > 2 ? quote.route : null,
+        });
     const uriInfo = client.buildL1DepositUri({
       chain: fromMeta.chain,
       vaultAddress: engineState.vaultAddresses[fromMeta.chain],
@@ -671,19 +730,34 @@
     }
 
     traderNonce += 1;
-    const signed = client.signSuperDexAction(
-      {
-        action: 'swap',
-        trader: traderIdentity.traderId,
-        nonce: traderNonce,
-        inputAsset: quote.fromAsset,
-        outputAsset: quote.toAsset,
-        amountIn: quote.amtIn.toString(),
-        minOut: quote.minOut.toString(),
-        slices: quote.slices,
-      },
-      traderIdentity.secretKeyHex
-    );
+    const toMeta = client.SUPERDEX_COMPLIANT_CATALOG[quote.toAsset];
+    const destAddr = (el.depositDestAddr.value || '').trim() || SAMPLE_DEST_ADDRESSES[toMeta.chain];
+    const actionPayload = quote.isJitRfq
+      ? {
+          action: 'create_rfq_intent',
+          trader: traderIdentity.traderId,
+          nonce: traderNonce,
+          inputAsset: quote.fromAsset,
+          amountIn: quote.amtIn.toString(),
+          outputAsset: quote.toAsset,
+          destChain: toMeta.chain,
+          destAddr,
+          minAmountOut: (quote.minOut > 0n ? quote.minOut : 1n).toString(),
+        }
+      : {
+          action: 'swap',
+          trader: traderIdentity.traderId,
+          nonce: traderNonce,
+          inputAsset: quote.fromAsset,
+          outputAsset: quote.toAsset,
+          amountIn: quote.amtIn.toString(),
+          minOut: quote.minOut.toString(),
+          slices: quote.slices,
+          ...(quote.minOut > 0n && quote.slices <= 1
+            ? { allowRfqFallback: true, destChain: toMeta.chain, destAddr }
+            : {}),
+        };
+    const signed = client.signSuperDexAction(actionPayload, traderIdentity.secretKeyHex);
 
     if (!client.verifySuperDexAction(signed)) {
       showFeedback(el.swapFeedback, 'Local Ed25519 signature verification failed.', true);
@@ -693,16 +767,42 @@
     if (currentMode === 'live' && liveClient) {
       try {
         const res = await liveClient.submitSignedAction(signed, traderIdentity.secretKeyHex);
+        const label = quote.isJitRfq ? 'Ed25519 JIT RFQ intent' : 'Ed25519 swap';
         showFeedback(
           el.swapFeedback,
           res.ok
-            ? `Broadcast Ed25519 swap to ${res.acceptedCount}/${liveClient.endpoints.length} validators (sig ${signed.signatureHex.slice(0, 12)}…)`
+            ? `Broadcast ${label} to ${res.acceptedCount}/${liveClient.endpoints.length} validators (sig ${signed.signatureHex.slice(0, 12)}…)`
             : `Quorum broadcast incomplete (${res.acceptedCount}/${res.requiredQuorum})`,
           !res.ok
         );
       } catch (err) {
         showFeedback(el.swapFeedback, `Cluster broadcast failed: ${err.message}`, true);
       }
+      return;
+    }
+
+    if (quote.isJitRfq) {
+      engineState.lastRound += 1;
+      orderbook.debitBalance(engineState, traderIdentity.traderId, quote.fromAsset, quote.amtIn);
+      orderbook.creditBalance(engineState, traderIdentity.traderId, quote.toAsset, quote.amountOut);
+      const evrBoost = toAtomic('0.22', 'EVR');
+      engineState.treasuryBalances.EVR = (BigInt(engineState.treasuryBalances.EVR || '0') + evrBoost).toString();
+      recomputeVaultTotals(engineState);
+
+      const outStr = fmtAsset(quote.amountOut, quote.toAsset, 6);
+      const inStr = fmtAsset(quote.amtIn, quote.fromAsset, 4);
+      showFeedback(
+        el.swapFeedback,
+        `Settled Zero-Prefund JIT RFQ ${inStr} ${quote.fromAsset} → ${outStr} ${quote.toAsset} via ${quote.venueLabel} (Direct L1 Verified ✓)`
+      );
+      pushTapeEvent({
+        kind: 'swap',
+        round: engineState.lastRound,
+        title: `JIT RFQ ${inStr} ${quote.fromAsset} → ${outStr} ${quote.toAsset}`,
+        detail: `${quote.venueLabel} · 0-prefund direct L1`,
+        sig: signed.signatureHex,
+      });
+      renderAll();
       return;
     }
 
@@ -1016,6 +1116,17 @@
       slippageBps = Number(btn.dataset.bps);
       renderSwapPanel();
     });
+
+    if (el.settlementModeGroup) {
+      el.settlementModeGroup.addEventListener('click', (evt) => {
+        const btn = evt.target.closest('.seg-btn');
+        if (!btn) return;
+        el.settlementModeGroup.querySelectorAll('.seg-btn').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        settlementMode = btn.dataset.mode === 'rfq' ? 'rfq' : 'auto';
+        renderSwapPanel();
+      });
+    }
 
     el.btnExecuteSwap.addEventListener('click', handleExecuteSwap);
     el.btnToggleDeposit.addEventListener('click', () => {

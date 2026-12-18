@@ -8,17 +8,24 @@ const path = require('path');
 
 const { canonicalStringify } = require('../core/superdex');
 const { parseDecimalToAtomic, formatAtomicToDecimal } = require('../core/amounts');
-const { resolveConfiguredAsset } = require('../core/vaults');
+const {
+  resolveConfiguredAsset,
+  buildRfqFillMemo,
+  getRequiredConfirmations,
+  normalizeChainTxid,
+} = require('../core/vaults');
 const {
   parseRawBitcoinTx,
   parseRawBitcoinBlock,
   computeTapSighash,
   serializeSegWitTx,
+  scriptPubKeyFromAddress,
 } = require('../chains/bitcoin-taproot');
 const {
   buildCardanoTxBodyCbor,
   assembleSignedCardanoTx,
   parseRawCardanoTx,
+  rawAddressBytesFromCardanoBech32,
 } = require('../chains/cardano');
 const {
   SPL_TOKEN_PROGRAM_ID,
@@ -43,6 +50,7 @@ const {
   parseRawMoneroTx,
   buildSubaddressLookup,
   scanMoneroTransactionOutputs,
+  verifyMoneroDirectDelivery,
   hashToEc,
   pointToBytes,
 } = require('../chains/monero');
@@ -50,6 +58,7 @@ const {
   buildXrplPayment,
   buildXrplPayChannelClaim,
   buildStellarPaymentTx,
+  extractDeliveredAmount,
 } = require('../chains/tx-codecs');
 const {
   BitcoinVaultIndexer,
@@ -292,6 +301,40 @@ class BitcoindRpcAdapter {
       return { ok: false, error: err.message };
     }
   }
+
+  async verifyDirectDelivery(intent, config = null) {
+    const claim = intent?.deliveryClaim;
+    if (!claim?.txid || intent.destChain !== this.chain) return null;
+    const txid = normalizeChainTxid(this.chain, claim.txid);
+    const requiredAmt = BigInt(intent.promisedAmountOut || intent.minAmountOut || '0');
+    const requiredConfs = getRequiredConfirmations(config, this.chain, requiredAmt);
+    const expectedMemo = buildRfqFillMemo(intent.id);
+    const recipSpkHex = scriptPubKeyFromAddress(intent.destAddr).toString('hex').toLowerCase();
+
+    const rawRes = await this.rpc('getrawtransaction', [txid, true]);
+    const confs = Number(rawRes?.confirmations ?? 0);
+    if (!rawRes?.hex || confs < requiredConfs) return null;
+
+    const parsed = parseRawBitcoinTx(rawRes.hex);
+    if (parsed.txid !== txid) return null;
+    const hasMemo = (parsed.opReturns || []).some((buf) => buf.toString('utf8').trim() === expectedMemo);
+    if (!hasMemo) return null;
+
+    const candidates = claim.vout !== null && claim.vout !== undefined
+      ? parsed.outputs.filter((o) => Number(o.vout) === Number(claim.vout))
+      : parsed.outputs;
+    for (const out of candidates) {
+      if (out.scriptPubKeyHex.toLowerCase() === recipSpkHex && out.valueSats >= requiredAmt) {
+        return {
+          verified: true,
+          txid: parsed.txid,
+          vout: Number(out.vout),
+          amountAtomic: out.valueSats.toString(),
+        };
+      }
+    }
+    return null;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -480,6 +523,50 @@ class BitcoinEsploraBinaryAdapter {
     }
     return { ok: false, error: lastErr };
   }
+
+  async verifyDirectDelivery(intent, config = null) {
+    const claim = intent?.deliveryClaim;
+    if (!claim?.txid || intent.destChain !== this.chain) return null;
+    const txid = normalizeChainTxid(this.chain, claim.txid);
+    const requiredAmt = BigInt(intent.promisedAmountOut || intent.minAmountOut || '0');
+    const requiredConfs = getRequiredConfirmations(config, this.chain, requiredAmt);
+    const expectedMemo = buildRfqFillMemo(intent.id);
+    const recipSpkHex = scriptPubKeyFromAddress(intent.destAddr).toString('hex').toLowerCase();
+
+    const tipHeight = Number((await this._getText('/blocks/tip/height')).trim());
+    if (!Number.isInteger(tipHeight) || tipHeight <= 0) return null;
+    const txInfo = await this._getJson(`/tx/${txid}`);
+    if (txInfo?.status?.confirmed !== true) return null;
+    const h = Number(txInfo.status.block_height);
+    if (!Number.isInteger(h) || h < 0) return null;
+    const confs = Math.max(1, tipHeight - h + 1);
+    if (confs < requiredConfs) return null;
+
+    const canonHash = (await this._getText(`/block-height/${h}`)).trim().toLowerCase();
+    const claimedHash = String(txInfo.status.block_hash || '').toLowerCase();
+    if (!canonHash || (claimedHash && canonHash !== claimedHash)) return null;
+
+    const rawHex = (await this._getText(`/tx/${txid}/hex`)).trim().toLowerCase();
+    const parsed = parseRawBitcoinTx(rawHex);
+    if (parsed.txid !== txid) return null;
+    const hasMemo = (parsed.opReturns || []).some((buf) => buf.toString('utf8').trim() === expectedMemo);
+    if (!hasMemo) return null;
+
+    const candidates = claim.vout !== null && claim.vout !== undefined
+      ? parsed.outputs.filter((o) => Number(o.vout) === Number(claim.vout))
+      : parsed.outputs;
+    for (const out of candidates) {
+      if (out.scriptPubKeyHex.toLowerCase() === recipSpkHex && out.valueSats >= requiredAmt) {
+        return {
+          verified: true,
+          txid: parsed.txid,
+          vout: Number(out.vout),
+          amountAtomic: out.valueSats.toString(),
+        };
+      }
+    }
+    return null;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -637,6 +724,53 @@ class XrplRpcAdapter {
       error: engine || 'submit_failed',
     };
   }
+
+  async verifyDirectDelivery(intent, config = null) {
+    const claim = intent?.deliveryClaim;
+    if (!claim?.txid || intent.destChain !== this.chain) return null;
+    const txid = normalizeChainTxid(this.chain, claim.txid);
+    const effConfig = config || this.config;
+    const assetCfg = effConfig?.assets?.[intent.outputAsset] || null;
+    const requiredAmt = BigInt(intent.promisedAmountOut || intent.minAmountOut || '0');
+    const expectedMemo = buildRfqFillMemo(intent.id);
+
+    const res = await this.rpc('tx', { transaction: txid.toUpperCase() });
+    if (res?.validated !== true) return null;
+    const tx = res.tx_json || res;
+    const meta = res.meta;
+    if (!tx || !meta || tx.Destination !== intent.destAddr) return null;
+
+    // Verify XRPL/Xahau MemoData contains exact SDEX1:FILL:<intentId>
+    const memos = Array.isArray(tx.Memos) ? tx.Memos : [];
+    const hasMemo = memos.some((m) => {
+      const hex = m?.Memo?.MemoData;
+      if (typeof hex !== 'string' || !/^[0-9a-fA-F]+$/.test(hex)) return false;
+      return Buffer.from(hex, 'hex').toString('utf8').trim() === expectedMemo;
+    });
+    if (!hasMemo) return null;
+
+    const nativeAsset = this.chain === 'XRP' ? 'XRP' : 'XAH';
+    const iouDecimals = Number(assetCfg?.decimals ?? this.iouDecimals);
+    const delivered = extractDeliveredAmount(tx, meta, { nativeAsset, iouDecimals });
+    if (!delivered || delivered.atomic < requiredAmt) return null;
+
+    if (intent.outputAsset === nativeAsset) {
+      if (delivered.issuer !== null || delivered.currency !== nativeAsset) return null;
+    } else {
+      if (!assetCfg?.issuer || delivered.issuer !== assetCfg.issuer) return null;
+      const resolved = effConfig
+        ? resolveConfiguredAsset(effConfig, this.chain, delivered.currency, delivered.issuer)
+        : delivered.currency;
+      if (resolved !== intent.outputAsset) return null;
+    }
+
+    return {
+      verified: true,
+      txid,
+      vout: 0,
+      amountAtomic: delivered.atomic.toString(),
+    };
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -778,6 +912,52 @@ class StellarHorizonAdapter {
     }
     const codes = parsed?.extras?.result_codes ? ` (${JSON.stringify(parsed.extras.result_codes)})` : '';
     return { ok: false, error: `${parsed.detail || `horizon_http_${res.statusCode}`}${codes}` };
+  }
+
+  async verifyDirectDelivery(intent, config = null) {
+    const claim = intent?.deliveryClaim;
+    if (!claim?.txid || intent.destChain !== 'XLM') return null;
+    const txid = normalizeChainTxid('XLM', claim.txid);
+    const effConfig = config || this.config;
+    const assetCfg = effConfig?.assets?.[intent.outputAsset] || null;
+    const requiredAmt = BigInt(intent.promisedAmountOut || intent.minAmountOut || '0');
+    const expectedMemo = buildRfqFillMemo(intent.id);
+
+    const tx = await this._getJson(`/transactions/${txid}`);
+    if (tx?.successful !== true) return null;
+    if (String(tx.memo || '').trim() !== expectedMemo) return null;
+
+    const opsBody = await this._getJson(`/transactions/${txid}/operations?limit=50`);
+    const ops = opsBody?._embedded?.records || opsBody?.records || [];
+    const decimals = Number(assetCfg?.decimals ?? 7);
+
+    for (let idx = 0; idx < ops.length; idx++) {
+      const op = ops[idx];
+      if (!op || op.type !== 'payment' || op.transaction_successful === false) continue;
+      if (op.to !== intent.destAddr) continue;
+
+      if (intent.outputAsset === 'XLM') {
+        if (op.asset_type !== 'native') continue;
+      } else {
+        if (op.asset_type !== 'credit_alphanum4' && op.asset_type !== 'credit_alphanum12') continue;
+        if (!assetCfg?.issuer || op.asset_issuer !== assetCfg.issuer) continue;
+        const resolved = effConfig
+          ? resolveConfiguredAsset(effConfig, 'XLM', op.asset_code, op.asset_issuer)
+          : op.asset_code;
+        if (resolved !== intent.outputAsset) continue;
+      }
+
+      const atomic = parseDecimalToAtomic(String(op.amount || '0'), decimals);
+      if (atomic >= requiredAmt) {
+        return {
+          verified: true,
+          txid,
+          vout: idx,
+          amountAtomic: atomic.toString(),
+        };
+      }
+    }
+    return null;
   }
 }
 
@@ -955,6 +1135,57 @@ class CardanoKoiosBinaryAdapter {
 
     if (dirty) this._saveCache();
     return observations;
+  }
+
+  async verifyDirectDelivery(intent, config = null) {
+    const claim = intent?.deliveryClaim;
+    if (!claim?.txid || intent.destChain !== 'ADA') return null;
+    const txid = normalizeChainTxid('ADA', claim.txid);
+    const requiredAmt = BigInt(intent.promisedAmountOut || intent.minAmountOut || '0');
+    const requiredConfs = getRequiredConfirmations(config, 'ADA', requiredAmt);
+    const expectedMemo = buildRfqFillMemo(intent.id);
+    const recipHex = rawAddressBytesFromCardanoBech32(intent.destAddr).toString('hex').toLowerCase();
+
+    const tipArr = await this._getJson('/tip');
+    const tipHeight = Number(tipArr?.[0]?.block_no ?? 0);
+    if (!Number.isInteger(tipHeight) || tipHeight <= 0) return null;
+
+    const cborRows = await this._postJson('/tx_cbor', { _tx_hashes: [txid] });
+    const row = (Array.isArray(cborRows) ? cborRows : []).find(
+      (r) => String(r?.tx_hash || '').toLowerCase() === txid
+    );
+    if (!row || typeof row.cbor !== 'string') return null;
+
+    let blockHeight = row.block_height !== undefined && row.block_height !== null ? Number(row.block_height) : null;
+    if (!Number.isInteger(blockHeight) || blockHeight <= 0) {
+      const infoRows = await this._postJson('/tx_info', { _tx_hashes: [txid] });
+      const info = (Array.isArray(infoRows) ? infoRows : []).find(
+        (r) => String(r?.tx_hash || '').toLowerCase() === txid
+      );
+      blockHeight = info?.block_height !== undefined ? Number(info.block_height) : null;
+    }
+    if (!Number.isInteger(blockHeight) || blockHeight <= 0) return null;
+    const confs = Math.max(1, tipHeight - blockHeight + 1);
+    if (confs < requiredConfs) return null;
+
+    const parsed = parseRawCardanoTx(row.cbor.trim().toLowerCase());
+    if (parsed.txid !== txid || parsed.isValid === false) return null;
+    if (String(parsed.memo || '').trim() !== expectedMemo) return null;
+
+    const candidates = claim.vout !== null && claim.vout !== undefined
+      ? parsed.outputs.filter((o) => Number(o.vout) === Number(claim.vout))
+      : parsed.outputs;
+    for (const out of candidates) {
+      if (out.addressHex.toLowerCase() === recipHex && out.valueLovelace >= requiredAmt) {
+        return {
+          verified: true,
+          txid: parsed.txid,
+          vout: Number(out.vout),
+          amountAtomic: out.valueLovelace.toString(),
+        };
+      }
+    }
+    return null;
   }
 
   async broadcastTx(rawCborBufOrHex, expectedTxId = null) {
@@ -1189,6 +1420,54 @@ class SolanaRpcAdapter {
     }
     return { ok: false, error: lastErr };
   }
+
+  async verifyDirectDelivery(intent, config = null) {
+    const claim = intent?.deliveryClaim;
+    if (!claim?.txid || intent.destChain !== 'SOL') return null;
+    const txid = normalizeChainTxid('SOL', claim.txid);
+    const effConfig = config || this.config;
+    const assetCfg = effConfig?.assets?.[intent.outputAsset] || null;
+    const requiredAmt = BigInt(intent.promisedAmountOut || intent.minAmountOut || '0');
+    const expectedMemo = buildRfqFillMemo(intent.id);
+
+    const tx = await this._rpc('getTransaction', [
+      txid,
+      { commitment: 'finalized', encoding: 'jsonParsed', maxSupportedTransactionVersion: 0 },
+    ]);
+    if (!tx || tx.meta?.err !== null) return null;
+    if (String(this._extractMemo(tx) || '').trim() !== expectedMemo) return null;
+
+    if (intent.outputAsset === 'SOL') {
+      const keys = (tx.transaction?.message?.accountKeys || []).map((k) => (typeof k === 'string' ? k : k.pubkey));
+      const destIdx = keys.indexOf(intent.destAddr);
+      if (destIdx < 0) return null;
+      if (!Array.isArray(tx.meta?.preBalances) || !Array.isArray(tx.meta?.postBalances)) return null;
+      const delta = BigInt(tx.meta.postBalances[destIdx]) - BigInt(tx.meta.preBalances[destIdx]);
+      if (delta >= requiredAmt) {
+        return { verified: true, txid, vout: 0, amountAtomic: delta.toString() };
+      }
+      return null;
+    }
+
+    if (!assetCfg?.mint) return null;
+    const preByKey = new Map();
+    for (const b of tx.meta?.preTokenBalances || []) {
+      if (b.owner === intent.destAddr && b.mint === assetCfg.mint) {
+        preByKey.set(`${b.accountIndex}:${b.mint}`, BigInt(b.uiTokenAmount?.amount || '0'));
+      }
+    }
+    let totalDelta = 0n;
+    for (const b of tx.meta?.postTokenBalances || []) {
+      if (b.owner !== intent.destAddr || b.mint !== assetCfg.mint) continue;
+      const preAmt = preByKey.get(`${b.accountIndex}:${b.mint}`) || 0n;
+      const postAmt = BigInt(b.uiTokenAmount?.amount || '0');
+      if (postAmt > preAmt) totalDelta += postAmt - preAmt;
+    }
+    if (totalDelta >= requiredAmt) {
+      return { verified: true, txid, vout: 1, amountAtomic: totalDelta.toString() };
+    }
+    return null;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1355,6 +1634,43 @@ class AlgorandRpcAdapter {
     }
     return { ok: false, error: lastErr };
   }
+
+  async verifyDirectDelivery(intent, config = null) {
+    const claim = intent?.deliveryClaim;
+    if (!claim?.txid || intent.destChain !== 'ALGO') return null;
+    const txid = normalizeChainTxid('ALGO', claim.txid);
+    const effConfig = config || this.config;
+    const assetCfg = effConfig?.assets?.[intent.outputAsset] || null;
+    const requiredAmt = BigInt(intent.promisedAmountOut || intent.minAmountOut || '0');
+    const expectedMemo = buildRfqFillMemo(intent.id);
+
+    const body = await this._getJson(this.indexerUrls, `/v2/transactions/${encodeURIComponent(txid)}`);
+    const tx = body?.transaction || body;
+    if (!tx || Number(tx['confirmed-round'] || 0) <= 0) return null;
+    const memo = typeof tx.note === 'string' && tx.note.length > 0
+      ? Buffer.from(tx.note, 'base64').toString('utf8').trim()
+      : '';
+    if (memo !== expectedMemo) return null;
+
+    if (intent.outputAsset === 'ALGO') {
+      if (tx['tx-type'] !== 'pay' || tx['payment-transaction']?.receiver !== intent.destAddr) return null;
+      const amt = BigInt(tx['payment-transaction'].amount || 0);
+      if (amt >= requiredAmt) {
+        return { verified: true, txid, vout: 0, amountAtomic: amt.toString() };
+      }
+      return null;
+    }
+
+    if (assetCfg?.asaId === undefined || assetCfg?.asaId === null) return null;
+    if (tx['tx-type'] !== 'axfer' || tx['asset-transfer-transaction']?.receiver !== intent.destAddr) return null;
+    const ax = tx['asset-transfer-transaction'];
+    if (Number(ax['asset-id']) !== Number(assetCfg.asaId)) return null;
+    const amt = BigInt(ax.amount || 0);
+    if (amt >= requiredAmt) {
+      return { verified: true, txid, vout: 0, amountAtomic: amt.toString() };
+    }
+    return null;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1515,6 +1831,71 @@ class NearRpcAdapter {
       }
     }
     return { ok: false, error: lastErr };
+  }
+
+  async verifyDirectDelivery(intent, config = null) {
+    const claim = intent?.deliveryClaim;
+    if (!claim?.txid || intent.destChain !== 'NEAR') return null;
+    const txid = normalizeChainTxid('NEAR', claim.txid);
+    const sender = claim.senderAccountId || intent.solverSourceAddr;
+    if (!sender) return null;
+
+    const effConfig = config || this.config;
+    const assetCfg = effConfig?.assets?.[intent.outputAsset] || null;
+    const requiredAmt = BigInt(intent.promisedAmountOut || intent.minAmountOut || '0');
+    const expectedMemo = buildRfqFillMemo(intent.id);
+
+    const status = await this._rpc('EXPERIMENTAL_tx_status', {
+      tx_hash: txid,
+      sender_account_id: sender,
+      wait_until: 'FINAL',
+    });
+    if (!status || status.status?.Failure || !status.transaction) return null;
+    const tx = status.transaction;
+
+    if (assetCfg?.tokenContract) {
+      if (tx.receiver_id !== assetCfg.tokenContract) return null;
+      for (let i = 0; i < (tx.actions || []).length; i++) {
+        const act = tx.actions[i];
+        if (act?.FunctionCall?.method_name !== 'ft_transfer') continue;
+        let args;
+        try {
+          args = JSON.parse(Buffer.from(act.FunctionCall.args, 'base64').toString('utf8'));
+        } catch {
+          continue;
+        }
+        if (args.receiver_id !== intent.destAddr) continue;
+        if (String(args.memo || '').trim() !== expectedMemo) continue;
+        const amt = BigInt(args.amount || '0');
+        if (amt >= requiredAmt) {
+          return { verified: true, txid, vout: i, amountAtomic: amt.toString() };
+        }
+      }
+      return null;
+    }
+
+    // Native NEAR Transfer: require solver pre-committed signer_id + block timestamp freshness (defeats historical replay!)
+    if (!intent.solverSourceAddr || tx.signer_id !== intent.solverSourceAddr) return null;
+    if (String(tx.receiver_id || '').toLowerCase() !== String(intent.destAddr).toLowerCase()) return null;
+
+    const blockHash = status.transaction_outcome?.block_hash;
+    if (!blockHash) return null;
+    const blk = await this._rpc('block', { block_id: blockHash });
+    const blockTsMs = blk?.header?.timestamp ? BigInt(blk.header.timestamp) / 1000000n : 0n;
+    const minTsMs = BigInt(Math.max(0, Number(intent.createdTimestampMs || 0) - 60000));
+    if (blockTsMs < minTsMs) return null;
+
+    const nearDecimals = Number(effConfig?.assets?.NEAR?.decimals ?? 8);
+    const yoctoScale = nearDecimals < 24 ? 10n ** BigInt(24 - nearDecimals) : 1n;
+    for (let i = 0; i < (tx.actions || []).length; i++) {
+      const act = tx.actions[i];
+      if (!act?.Transfer?.deposit) continue;
+      const amt = BigInt(act.Transfer.deposit) / yoctoScale;
+      if (amt >= requiredAmt) {
+        return { verified: true, txid, vout: i, amountAtomic: amt.toString() };
+      }
+    }
+    return null;
   }
 }
 
@@ -1930,6 +2311,60 @@ class MoneroDaemonRpcAdapter {
     if (duplicateSeen) return { ok: true, txid: expectedTxid, duplicate: true };
     return { ok: false, error: lastErr };
   }
+
+  async verifyDirectDelivery(intent, config = null) {
+    const claim = intent?.deliveryClaim;
+    if (!claim?.txid || intent.destChain !== 'XMR') return null;
+    if (!claim.txKeyNonceHex && !claim.txKeyPrivHex) return null;
+
+    const txid = normalizeChainTxid('XMR', claim.txid);
+    const requiredAmt = BigInt(intent.promisedAmountOut || intent.minAmountOut || '0');
+    const requiredConfs = getRequiredConfirmations(config, 'XMR', requiredAmt);
+
+    const info = await this._jsonRpc('get_info', {});
+    const tipHeight = Number(info?.height ?? 0) - 1;
+    if (!Number.isInteger(tipHeight) || tipHeight < 0) return null;
+
+    const txsResp = await this._postEndpoint('/get_transactions', {
+      txs_hashes: [txid],
+      decode_as_json: false,
+    });
+    const t = (Array.isArray(txsResp?.txs) ? txsResp.txs : []).find(
+      (row) => String(row?.tx_hash || '').toLowerCase() === txid
+    );
+    if (!t || t.in_pool === true || t.double_spend_seen === true || !t.as_hex) return null;
+
+    const h = Number(t.block_height);
+    if (!Number.isInteger(h) || h < 0) return null;
+    const confs = Math.max(1, tipHeight - h + 1);
+    if (confs < requiredConfs) return null;
+
+    const check = verifyMoneroDirectDelivery({
+      rawTxOrParsed: String(t.as_hex).trim().toLowerCase(),
+      destAddress: intent.destAddr,
+      minAmountPiconero: requiredAmt,
+      txKeyPrivHex: claim.txKeyPrivHex || null,
+      txKeyNonceHex: claim.txKeyNonceHex || null,
+      intentId: intent.id,
+      vout: claim.vout,
+    });
+    if (!check.ok || check.txid !== txid) return null;
+
+    // For raw txKeyPrivHex (external monero-wallet-rpc without intent-bound nonce), enforce block timestamp freshness!
+    if (!check.intentBound) {
+      const hdr = await this._jsonRpc('get_block_header_by_height', { height: h });
+      const blkTsMs = Number(hdr?.block_header?.timestamp || 0) * 1000;
+      const minTsMs = Math.max(0, Number(intent.createdTimestampMs || 0) - 120000);
+      if (blkTsMs < minTsMs) return null;
+    }
+
+    return {
+      verified: true,
+      txid: check.txid,
+      vout: Number(check.vout),
+      amountAtomic: check.amountPiconero.toString(),
+    };
+  }
 }
 
 function buildDeterministicFallbackRing(inp, prfSeed32, ringSize = XMR_DEFAULT_RING_SIZE) {
@@ -2232,6 +2667,46 @@ class SuperDexLiveBridge {
           .map((u) => u.key)
       );
       pollTasks.push(this.adapters.xmr.syncAndObserve(pendingChangeKeys).then((o) => localObs.push(...o)).catch(() => {}));
+    }
+
+    // Verify submitted JIT RFQ Direct-Delivery claims across ALL 10 L1 chains (tip-invariant canonical observations!)
+    const adapterByChain = {
+      BTC: this.adapters.btc,
+      LTC: this.adapters.ltc,
+      XMR: this.adapters.xmr,
+      SOL: this.adapters.sol,
+      ALGO: this.adapters.algo,
+      NEAR: this.adapters.near,
+      ADA: this.adapters.ada,
+      XRP: this.adapters.xrp,
+      XAH: this.adapters.xah,
+      XLM: this.adapters.xlm,
+    };
+    const pendingDirectClaims = Object.values(state.rfqIntents || {})
+      .filter((i) => i && i.status === 'delivery_submitted' && i.deliveryClaim?.txid)
+      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    for (const intent of pendingDirectClaims) {
+      const adapter = adapterByChain[intent.destChain];
+      if (!adapter || typeof adapter.verifyDirectDelivery !== 'function') continue;
+      pollTasks.push(
+        adapter
+          .verifyDirectDelivery(intent, config)
+          .then((res) => {
+            if (res && res.verified === true) {
+              localObs.push({
+                type: 'rfq_delivery_verified',
+                intentId: intent.id,
+                destChain: intent.destChain,
+                asset: intent.outputAsset,
+                txid: normalizeChainTxid(intent.destChain, res.txid),
+                vout: Number(res.vout ?? 0),
+                destAddr: intent.destAddr,
+                amountAtomic: String(res.amountAtomic),
+              });
+            }
+          })
+          .catch(() => {})
+      );
     }
     await Promise.all(pollTasks);
 

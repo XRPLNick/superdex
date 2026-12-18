@@ -1,7 +1,11 @@
 'use strict';
 
 const { toBigInt } = require('./amounts');
-const { scriptPubKeyFromTaprootAddress } = require('../chains/bitcoin-taproot');
+const {
+  scriptPubKeyFromTaprootAddress,
+  scriptPubKeyFromAddress,
+  decodeSegwitBech32Address,
+} = require('../chains/bitcoin-taproot');
 const {
   rawAddressBytesFromCardanoBech32,
   estimateCardanoFeeLovelace,
@@ -10,6 +14,10 @@ const {
   decodeMoneroAddress,
   estimateMoneroFeePiconero,
 } = require('../chains/monero');
+const { isValidSolanaAddress } = require('../chains/solana');
+const { isValidAlgorandAddress } = require('../chains/algorand');
+const { isValidNearAccountId } = require('../chains/near');
+const { decodeClassicAddress, decodeStellarPublicKey } = require('../chains/tx-codecs');
 
 const ONE_HOUR_MS = 3600 * 1000;
 const SUPPORTED_CHAINS = ['BTC', 'LTC', 'XMR', 'SOL', 'ALGO', 'NEAR', 'ADA', 'XRP', 'XAH', 'XLM'];
@@ -44,9 +52,74 @@ function resolveConfiguredAsset(config, chain, onChainCodeOrMint, issuer = null)
  * Compact SuperDex L1 Memo Grammar (case-preserving for Base58/StrKey/Bech32/NEAR addresses):
  * - Cross-chain swap:
  *     SDEX1:SWAP:<OUT_ASSET|PATH>:<DEST_CHAIN>:<DEST_ADDR>:<MIN_OUT_ATOMIC>[:<SLICES>]
+ * - Zero-prefund JIT RFQ cross-chain swap:
+ *     SDEX1:RFQ:<OUT_ASSET>:<DEST_CHAIN>:<DEST_ADDR>:<MIN_OUT_ATOMIC>[:<TTL_ROUNDS>]
+ * - Solver direct L1 delivery proof binding (always <= 28 bytes for Stellar MEMO_TEXT):
+ *     SDEX1:FILL:<INTENT_ID>
  * - Credit internal trading balance (for zero-gas hpws CLOB orders / LPing):
  *     SDEX1:CREDIT:<TRADER_ID>
  */
+function buildRfqFillMemo(intentId) {
+  const clean = String(intentId || '').trim();
+  if (!/^[0-9a-zA-Z_-]{3,40}$/.test(clean)) {
+    throw new Error(`Invalid intentId for RFQ fill memo: ${intentId}`);
+  }
+  return `SDEX1:FILL:${clean}`;
+}
+
+function isValidChainAddress(chain, address) {
+  const normChain = String(chain || '').toUpperCase();
+  const addr = String(address || '').trim();
+  if (!addr || addr.length < 2 || addr.length > 130) return false;
+  try {
+    if (normChain === 'BTC') {
+      const dec = decodeSegwitBech32Address(addr);
+      return dec.hrp === 'bc' || dec.hrp === 'tb' || dec.hrp === 'bcrt';
+    }
+    if (normChain === 'LTC') {
+      const dec = decodeSegwitBech32Address(addr);
+      return dec.hrp === 'ltc' || dec.hrp === 'tltc' || dec.hrp === 'rltc';
+    }
+    if (normChain === 'XMR') {
+      decodeMoneroAddress(addr);
+      return true;
+    }
+    if (normChain === 'ADA') {
+      rawAddressBytesFromCardanoBech32(addr);
+      return true;
+    }
+    if (normChain === 'SOL') {
+      return isValidSolanaAddress(addr);
+    }
+    if (normChain === 'ALGO') {
+      return isValidAlgorandAddress(addr);
+    }
+    if (normChain === 'NEAR') {
+      return isValidNearAccountId(addr);
+    }
+    if (normChain === 'XRP' || normChain === 'XAH') {
+      decodeClassicAddress(addr);
+      return true;
+    }
+    if (normChain === 'XLM') {
+      decodeStellarPublicKey(addr);
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+const CASE_SENSITIVE_TXID_CHAINS = new Set(['SOL', 'ALGO', 'NEAR']);
+
+function normalizeChainTxid(chain, txid) {
+  const normChain = String(chain || '').toUpperCase();
+  const raw = String(txid || '').trim();
+  if (!raw) return '';
+  return CASE_SENSITIVE_TXID_CHAINS.has(normChain) ? raw : raw.toLowerCase();
+}
+
 function parseSuperDexMemo(memo) {
   if (typeof memo !== 'string') return null;
   const trimmed = memo.trim();
@@ -57,6 +130,36 @@ function parseSuperDexMemo(memo) {
   if (action === 'CREDIT') {
     if (parts.length !== 3 || !/^[0-9a-zA-Z_-]{2,128}$/.test(parts[2])) return null;
     return { action: 'CREDIT', trader: parts[2] };
+  }
+
+  if (action === 'FILL') {
+    if (parts.length !== 3 || !/^[0-9a-zA-Z_-]{3,40}$/.test(parts[2])) return null;
+    return { action: 'FILL', intentId: parts[2] };
+  }
+
+  if (action === 'RFQ') {
+    if (parts.length < 6 || parts.length > 7) return null;
+    const [, , rawOutAsset, destChain, destAddr, minOutStr, ttlStr] = parts;
+    if (!/^[A-Z0-9_]{2,16}$/.test(rawOutAsset)) return null;
+    if (!SUPPORTED_CHAINS.includes(destChain)) return null;
+    if (!destAddr || destAddr.length < 2 || destAddr.length > 130) return null;
+    if (!/^\d+$/.test(minOutStr)) return null;
+    const minOut = BigInt(minOutStr);
+    if (minOut <= 0n) return null;
+    let ttlRounds = null;
+    if (ttlStr !== undefined) {
+      if (!/^\d+$/.test(ttlStr)) return null;
+      ttlRounds = Number(ttlStr);
+      if (!Number.isSafeInteger(ttlRounds) || ttlRounds < 5 || ttlRounds > 5000) return null;
+    }
+    return {
+      action: 'RFQ',
+      outAsset: rawOutAsset,
+      destChain,
+      destAddr,
+      minOut,
+      ttlRounds,
+    };
   }
 
   if (action === 'SWAP') {
@@ -151,6 +254,11 @@ function computeTotalLiabilities(state, asset) {
   }
   for (const d of state.delayedWithdrawals || []) {
     if (d.asset === asset) sum += BigInt(d.amount || '0');
+  }
+  for (const rfq of Object.values(state.rfqIntents || {})) {
+    if (!rfq || (rfq.status !== 'open' && rfq.status !== 'locked' && rfq.status !== 'delivery_submitted')) continue;
+    if (rfq.inputAsset === asset) sum += BigInt(rfq.amountIn || '0');
+    if (rfq.solverBondAsset === asset && rfq.solverBondAmount) sum += BigInt(rfq.solverBondAmount);
   }
   if (state.treasuryBalances?.[asset]) {
     sum += BigInt(state.treasuryBalances[asset]);
@@ -254,7 +362,7 @@ function selectBtcUtxosForPayout(state, config, {
 
   const recipSpkHex = recipientScriptPubKeyHex
     ? recipientScriptPubKeyHex.toLowerCase()
-    : scriptPubKeyFromTaprootAddress(recipientAddress).toString('hex');
+    : scriptPubKeyFromAddress(recipientAddress).toString('hex');
   const vaultSpkHex = (vaultScriptPubKeyHex || state.vaultScriptPubKeyHex || '').toLowerCase();
 
   const available = Object.values(state.btcUtxos)
@@ -587,7 +695,7 @@ function selectLtcUtxosForPayout(state, config, {
 
   const recipSpkHex = recipientScriptPubKeyHex
     ? recipientScriptPubKeyHex.toLowerCase()
-    : scriptPubKeyFromTaprootAddress(recipientAddress).toString('hex');
+    : scriptPubKeyFromAddress(recipientAddress).toString('hex');
   const vaultSpkHex = (vaultScriptPubKeyHex || state.vaultLtcScriptPubKeyHex || state.vaultScriptPubKeyHex || '').toLowerCase();
 
   const available = Object.values(state.ltcUtxos || {})
@@ -935,6 +1043,9 @@ module.exports = {
   ONE_HOUR_MS,
   SUPPORTED_CHAINS,
   resolveConfiguredAsset,
+  buildRfqFillMemo,
+  isValidChainAddress,
+  normalizeChainTxid,
   parseSuperDexMemo,
   getRequiredConfirmations,
   getVaultTotal,

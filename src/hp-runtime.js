@@ -22,7 +22,22 @@ const READ_QUERY_TYPES = new Set([
   'info',
   'ilp_quote',
   'ilp_stream',
+  'rfq_intents',
+  'rfq_intent',
 ]);
+
+function sanitizePublicRfqIntent(intent) {
+  if (!intent || typeof intent !== 'object') return null;
+  const copy = { ...intent };
+  if (copy.deliveryClaim && typeof copy.deliveryClaim === 'object') {
+    const { txKeyPrivHex, txKeyNonceHex, ...pubClaim } = copy.deliveryClaim;
+    copy.deliveryClaim = {
+      ...pubClaim,
+      hasMoneroTxKeyProof: Boolean(txKeyPrivHex || txKeyNonceHex),
+    };
+  }
+  return copy;
+}
 
 /**
  * Resolves per-node secret (`keyDir`) and local daemon cache (`cacheDir`) directories
@@ -144,6 +159,38 @@ function handleReadRequest(state, config, req, codeHash = null, extra = {}) {
       stream: publicSession,
     };
   }
+  if (type === 'rfq_intents') {
+    const statusFilter = req.status ? String(req.status).trim().toLowerCase() : null;
+    const inFilter = req.inputAsset ? String(req.inputAsset).trim().toUpperCase() : null;
+    const outFilter = req.outputAsset ? String(req.outputAsset).trim().toUpperCase() : null;
+    const list = Object.values(state.rfqIntents || {})
+      .filter((i) => {
+        if (!i) return false;
+        if (statusFilter && i.status !== statusFilter) return false;
+        if (inFilter && i.inputAsset !== inFilter) return false;
+        if (outFilter && i.outputAsset !== outFilter) return false;
+        return true;
+      })
+      .sort((a, b) => Number(a.createdRound || 0) - Number(b.createdRound || 0) || (a.id < b.id ? -1 : 1))
+      .slice(0, 200)
+      .map(sanitizePublicRfqIntent);
+    return {
+      ok: true,
+      type: 'rfq_intents',
+      intents: list,
+    };
+  }
+  if (type === 'rfq_intent') {
+    const intentId = String(req.intentId || '').trim();
+    if (!intentId) return { ok: false, error: 'missing_intent_id' };
+    const intent = state.rfqIntents?.[intentId];
+    if (!intent) return { ok: false, error: 'unknown_rfq_intent' };
+    return {
+      ok: true,
+      type: 'rfq_intent',
+      intent: sanitizePublicRfqIntent(intent),
+    };
+  }
   if (type === 'status') {
     return {
       ok: true,
@@ -217,6 +264,9 @@ function handleReadRequest(state, config, req, codeHash = null, extra = {}) {
       availableXmrOutputShards: availXmrOutputs.length,
       availableXmrSubaddresses: Object.keys(state.xmrSubaddressPool || {}).length,
       activeDepositIntentsCount: Object.keys(state.depositIntents || {}).length,
+      activeRfqIntentsCount: Object.values(state.rfqIntents || {}).filter(
+        (i) => i && (i.status === 'open' || i.status === 'locked' || i.status === 'delivery_submitted')
+      ).length,
       activeIlpStreamsCount: Object.values(state.ilpStreams || {}).filter((s) => s.status === 'open').length,
       delayedWithdrawalsCount: (state.delayedWithdrawals || []).length,
       safeEnclave: extra.safeEnclave || null,

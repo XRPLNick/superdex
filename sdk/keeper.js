@@ -16,6 +16,8 @@
  * Strictly client-side: zero external price oracles inside the BFT contract, zero new npm deps.
  */
 
+const crypto = require('crypto');
+const { ed25519 } = require('@noble/curves/ed25519.js');
 const {
   PRICE_SCALE,
   toBigInt,
@@ -27,15 +29,59 @@ const {
   parsePair,
   getAssetDecimals,
 } = require('../src/core/amounts');
-const { executeHybridSwap } = require('../src/core/matcher');
+const { executeHybridSwap, executeMultiHopSwap } = require('../src/core/matcher');
 const { getAmmMarginalPriceScaled } = require('../src/core/amm');
+const { buildRfqFillMemo, normalizeChainTxid } = require('../src/core/vaults');
 const {
   TF_IMMEDIATE_OR_CANCEL,
   TF_SELL,
   buildXrplOfferCreate,
   buildXrplOfferCancel,
+  buildXrplPayment,
   signXrplSingleSigAny,
+  buildStellarPaymentTx,
+  computeStellarTxHash,
+  signStellarTx,
+  attachStellarSignatures,
+  encodeStellarPublicKey,
 } = require('../src/chains/tx-codecs');
+const {
+  deriveSingleKeyTaprootWallet,
+  scriptPubKeyFromAddress,
+  buildOpReturnScript,
+  computeTapSighash,
+  signSingleKeyTaprootSighash,
+  serializeSegWitTx,
+} = require('../src/chains/bitcoin-taproot');
+const {
+  cardanoEnterpriseAddressFromEd25519Pub,
+  rawAddressBytesFromCardanoBech32,
+  buildCardanoCip20AuxDataCbor,
+  buildCardanoTxBodyCbor,
+  assembleSignedCardanoTx,
+} = require('../src/chains/cardano');
+const {
+  SPL_TOKEN_PROGRAM_ID,
+  solanaAddressFromEd25519Pub,
+  buildSolanaSolTransferMessage,
+  buildSolanaSplTransferMessage,
+  assembleSignedSolanaTx,
+} = require('../src/chains/solana');
+const {
+  encodeAlgorandAddress,
+  buildAlgorandPayTx,
+  buildAlgorandAssetTransferTx,
+  assembleSignedAlgorandFrostTx,
+} = require('../src/chains/algorand');
+const {
+  nearImplicitAccountFromEd25519Pub,
+  buildNearTransferTx,
+  buildNearFtTransferTx,
+  assembleSignedNearTx,
+} = require('../src/chains/near');
+const {
+  signSingleKeyMoneroRingCtTx,
+} = require('../src/chains/monero');
 const { httpRequest } = require('../src/bridge/rpc-adapters');
 const { signSuperDexAction } = require('./superdex-client');
 
@@ -416,6 +462,42 @@ class XrplNativeDexVenue {
       ok: engine === 'tesSUCCESS' || engine === 'terQUEUED',
       engineResult: engine,
       txHash: signed.txHash,
+    };
+  }
+
+  supportsPair(inputAsset, outputAsset) {
+    const inChain = this.config?.assets?.[inputAsset]?.chain || inputAsset;
+    const outChain = this.config?.assets?.[outputAsset]?.chain || outputAsset;
+    return inputAsset !== outputAsset && inChain === this.chain && outChain === this.chain;
+  }
+
+  async quoteAssetPair({ inputAsset, outputAsset, amountInAtomic }) {
+    if (!this.supportsPair(inputAsset, outputAsset)) {
+      return { ok: false, venue: `xrpl_dex:${this.chain}`, reason: 'pair_not_on_chain' };
+    }
+    const amtIn = toBigInt(amountInAtomic, 'amountInAtomic');
+    if (amtIn <= 0n) return { ok: false, venue: `xrpl_dex:${this.chain}`, reason: 'zero_amount' };
+    const pair = `${inputAsset}/${outputAsset}`;
+    const book = await this.fetchBook({ pair });
+    const sim = simulateL1SellBase(book.bids, amtIn);
+    if (!sim.fullyFilled || sim.quoteOut <= 0n) {
+      return { ok: false, venue: `xrpl_dex:${this.chain}`, reason: 'insufficient_l1_book_depth' };
+    }
+    return {
+      ok: true,
+      venue: `xrpl_dex:${this.chain}`,
+      inputAsset,
+      outputAsset,
+      amountInAtomic: amtIn,
+      amountOutAtomic: sim.quoteOut,
+      route: [inputAsset, outputAsset],
+      legs: [{
+        venue: `xrpl_dex:${this.chain}`,
+        inputAsset,
+        outputAsset,
+        amountInAtomic: amtIn.toString(),
+        amountOutAtomic: sim.quoteOut.toString(),
+      }],
     };
   }
 }
@@ -1017,6 +1099,1171 @@ class SuperDexKeeper {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Universal 10-Chain / 16-Asset Zero-Prefund Liquidity Aggregator & JIT Solver
+// ---------------------------------------------------------------------------
+
+async function defaultHttpJson(url, { method = 'GET', headers = {}, body = null, timeoutMs = 8000 } = {}) {
+  const res = await httpRequest(url, {
+    method,
+    headers: { Accept: 'application/json', ...headers },
+    body: body !== null && typeof body !== 'string' && !Buffer.isBuffer(body) ? JSON.stringify(body) : body,
+    timeoutMs,
+  });
+  if (res.statusCode < 200 || res.statusCode >= 300) {
+    throw new Error(`HTTP ${res.statusCode} ${url}: ${String(res.text || '').slice(0, 160)}`);
+  }
+  return JSON.parse(res.text || '{}');
+}
+
+function scaleDecimalsBigInt(amountAtomic, fromDecimals, toDecimals) {
+  const amt = toBigInt(amountAtomic, 'scaleAmount');
+  if (fromDecimals === toDecimals) return amt;
+  if (toDecimals > fromDecimals) return amt * (10n ** BigInt(toDecimals - fromDecimals));
+  return amt / (10n ** BigInt(fromDecimals - toDecimals));
+}
+
+const DEFAULT_NEAR_INTENTS_ASSETS = {
+  BTC: 'nep141:btc.omft.near',
+  LTC: 'nep141:ltc.omft.near',
+  SOL: 'nep141:sol.omft.near',
+  USDC_SOL: 'nep141:sol-5ce3bf3a31af18be40ba30f721101b4341690186.omft.near',
+  NEAR: 'nep141:wrap.near',
+  ADA: 'nep141:cardano.omft.near',
+  XRP: 'nep141:xrp.omft.near',
+  XLM: 'nep141:xlm.omft.near',
+  USDC_XLM: 'nep141:xlm-usdc.omft.near',
+  ALGO: 'nep141:algo.omft.near',
+  USDC_ALGO: 'nep141:algo-usdc.omft.near',
+};
+
+/**
+ * Decentralized NEAR Intents 1Click Cross-Chain Solver Aggregator Venue
+ * Covers BTC, LTC, SOL, USDC_SOL, NEAR, ADA, XRP, XLM, USDC_XLM, ALGO, USDC_ALGO.
+ */
+class NearIntents1ClickVenue {
+  constructor({
+    baseUrl = 'https://1click.chaindefuser.com',
+    assetMap = {},
+    config = {},
+    timeoutMs = 8000,
+    httpTransport = null,
+    defaultRefundAddr = 'superdex-solver.near',
+    defaultRecipientAddr = 'superdex-solver.near',
+  } = {}) {
+    this.name = 'near_intents_1click';
+    this.baseUrl = String(baseUrl).replace(/\/+$/, '');
+    this.assetMap = { ...DEFAULT_NEAR_INTENTS_ASSETS, ...assetMap };
+    this.config = config;
+    this.timeoutMs = timeoutMs;
+    this.httpTransport = httpTransport || defaultHttpJson;
+    this.defaultRefundAddr = defaultRefundAddr;
+    this.defaultRecipientAddr = defaultRecipientAddr;
+  }
+
+  supportsPair(inputAsset, outputAsset) {
+    return inputAsset !== outputAsset && Boolean(this.assetMap[inputAsset]) && Boolean(this.assetMap[outputAsset]);
+  }
+
+  async quoteAssetPair({
+    inputAsset,
+    outputAsset,
+    amountInAtomic,
+    slippageBps = 100,
+    dry = true,
+    refundTo = null,
+    recipient = null,
+  }) {
+    if (!this.supportsPair(inputAsset, outputAsset)) {
+      return { ok: false, venue: this.name, reason: 'unsupported_pair' };
+    }
+    const amtIn = toBigInt(amountInAtomic, 'amountInAtomic');
+    if (amtIn <= 0n) return { ok: false, venue: this.name, reason: 'zero_amount' };
+
+    const wireIn = inputAsset === 'NEAR'
+      ? scaleDecimalsBigInt(amtIn, getAssetDecimals(this.config, 'NEAR'), 24)
+      : amtIn;
+
+    const payload = {
+      dry: Boolean(dry),
+      swapType: 'EXACT_INPUT',
+      slippageTolerance: Number(slippageBps),
+      originAsset: this.assetMap[inputAsset],
+      depositType: 'ORIGIN_CHAIN',
+      destinationAsset: this.assetMap[outputAsset],
+      amount: wireIn.toString(),
+      refundTo: refundTo || this.defaultRefundAddr,
+      refundType: 'ORIGIN_CHAIN',
+      recipient: recipient || this.defaultRecipientAddr,
+      recipientType: 'DESTINATION_CHAIN',
+      deadline: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+    };
+
+    const resp = await this.httpTransport(`${this.baseUrl}/v0/quote`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: payload,
+      timeoutMs: this.timeoutMs,
+    });
+    const rawOut = resp?.quote?.amountOut ?? resp?.amountOut;
+    if (!rawOut || !/^\d+$/.test(String(rawOut))) {
+      return { ok: false, venue: this.name, reason: 'no_quote_amount_out' };
+    }
+    let outAtomic = BigInt(rawOut);
+    if (outputAsset === 'NEAR') {
+      outAtomic = scaleDecimalsBigInt(outAtomic, 24, getAssetDecimals(this.config, 'NEAR'));
+    }
+    if (outAtomic <= 0n) return { ok: false, venue: this.name, reason: 'zero_output' };
+
+    return {
+      ok: true,
+      venue: this.name,
+      inputAsset,
+      outputAsset,
+      amountInAtomic: amtIn,
+      amountOutAtomic: outAtomic,
+      depositAddress: resp?.quote?.depositAddress || null,
+      route: [inputAsset, outputAsset],
+      legs: [{
+        venue: this.name,
+        inputAsset,
+        outputAsset,
+        amountInAtomic: amtIn.toString(),
+        amountOutAtomic: outAtomic.toString(),
+      }],
+      rawQuote: resp,
+    };
+  }
+}
+
+const DEFAULT_THOR_ASSETS = {
+  BTC: 'BTC.BTC',
+  LTC: 'LTC.LTC',
+  XRP: 'XRP.XRP',
+  SOL: 'SOL.SOL',
+};
+
+/**
+ * THORChain / Maya Protocol Decentralized Cross-Chain AMM Venue
+ * Covers BTC, LTC, XRP, SOL natively via 8-decimal THOR/Maya quote endpoints.
+ */
+class ThorchainMayaVenue {
+  constructor({
+    name = 'thorchain_maya',
+    baseUrl = 'https://thornode.ninerealms.com',
+    quotePath = '/thorchain/quote/swap',
+    assetMap = {},
+    config = {},
+    timeoutMs = 8000,
+    httpTransport = null,
+  } = {}) {
+    this.name = name;
+    this.baseUrl = String(baseUrl).replace(/\/+$/, '');
+    this.quotePath = quotePath;
+    this.assetMap = { ...DEFAULT_THOR_ASSETS, ...assetMap };
+    this.config = config;
+    this.timeoutMs = timeoutMs;
+    this.httpTransport = httpTransport || defaultHttpJson;
+  }
+
+  supportsPair(inputAsset, outputAsset) {
+    return inputAsset !== outputAsset && Boolean(this.assetMap[inputAsset]) && Boolean(this.assetMap[outputAsset]);
+  }
+
+  async quoteAssetPair({ inputAsset, outputAsset, amountInAtomic, destination = '' }) {
+    if (!this.supportsPair(inputAsset, outputAsset)) {
+      return { ok: false, venue: this.name, reason: 'unsupported_pair' };
+    }
+    const amtIn = toBigInt(amountInAtomic, 'amountInAtomic');
+    if (amtIn <= 0n) return { ok: false, venue: this.name, reason: 'zero_amount' };
+
+    const inDec = getAssetDecimals(this.config, inputAsset);
+    const outDec = getAssetDecimals(this.config, outputAsset);
+    const amount1e8 = scaleDecimalsBigInt(amtIn, inDec, 8);
+    if (amount1e8 <= 0n) return { ok: false, venue: this.name, reason: 'amount_below_1e8_min' };
+
+    const qs = new URLSearchParams({
+      from_asset: this.assetMap[inputAsset],
+      to_asset: this.assetMap[outputAsset],
+      amount: amount1e8.toString(),
+    });
+    if (destination) qs.set('destination', destination);
+
+    const resp = await this.httpTransport(`${this.baseUrl}${this.quotePath}?${qs.toString()}`, {
+      method: 'GET',
+      timeoutMs: this.timeoutMs,
+    });
+    if (resp?.error || !resp?.expected_amount_out) {
+      return { ok: false, venue: this.name, reason: resp?.error || 'no_expected_amount_out' };
+    }
+    const outAtomic = scaleDecimalsBigInt(BigInt(resp.expected_amount_out), 8, outDec);
+    if (outAtomic <= 0n) return { ok: false, venue: this.name, reason: 'zero_output' };
+
+    return {
+      ok: true,
+      venue: this.name,
+      inputAsset,
+      outputAsset,
+      amountInAtomic: amtIn,
+      amountOutAtomic: outAtomic,
+      inboundAddress: resp.inbound_address || null,
+      memo: resp.memo || null,
+      route: [inputAsset, outputAsset],
+      legs: [{
+        venue: this.name,
+        inputAsset,
+        outputAsset,
+        amountInAtomic: amtIn.toString(),
+        amountOutAtomic: outAtomic.toString(),
+      }],
+      rawQuote: resp,
+    };
+  }
+}
+
+const DEFAULT_JUPITER_MINTS = {
+  SOL: 'So11111111111111111111111111111111111111112',
+  USDC_SOL: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+  EURC_SOL: 'HzwqbKZw8HxMN6bF2yFZNrht3c2iXXzpKcFu7uBEDKtr',
+};
+
+/**
+ * Solana Jupiter DEX Aggregator Venue (SOL, USDC_SOL, EURC_SOL)
+ */
+class SolanaJupiterVenue {
+  constructor({
+    baseUrl = 'https://lite-api.jup.ag/swap/v1',
+    mintMap = {},
+    config = {},
+    timeoutMs = 8000,
+    httpTransport = null,
+  } = {}) {
+    this.name = 'solana_jupiter';
+    this.baseUrl = String(baseUrl).replace(/\/+$/, '');
+    this.mintMap = { ...DEFAULT_JUPITER_MINTS, ...mintMap };
+    this.config = config;
+    this.timeoutMs = timeoutMs;
+    this.httpTransport = httpTransport || defaultHttpJson;
+  }
+
+  supportsPair(inputAsset, outputAsset) {
+    return inputAsset !== outputAsset && Boolean(this.mintMap[inputAsset]) && Boolean(this.mintMap[outputAsset]);
+  }
+
+  async quoteAssetPair({ inputAsset, outputAsset, amountInAtomic, slippageBps = 50 }) {
+    if (!this.supportsPair(inputAsset, outputAsset)) {
+      return { ok: false, venue: this.name, reason: 'unsupported_pair' };
+    }
+    const amtIn = toBigInt(amountInAtomic, 'amountInAtomic');
+    if (amtIn <= 0n) return { ok: false, venue: this.name, reason: 'zero_amount' };
+
+    const qs = new URLSearchParams({
+      inputMint: this.mintMap[inputAsset],
+      outputMint: this.mintMap[outputAsset],
+      amount: amtIn.toString(),
+      slippageBps: String(slippageBps),
+    });
+    const resp = await this.httpTransport(`${this.baseUrl}/quote?${qs.toString()}`, {
+      method: 'GET',
+      timeoutMs: this.timeoutMs,
+    });
+    if (!resp?.outAmount || !/^\d+$/.test(String(resp.outAmount))) {
+      return { ok: false, venue: this.name, reason: 'no_jupiter_out_amount' };
+    }
+    const outAtomic = BigInt(resp.outAmount);
+    if (outAtomic <= 0n) return { ok: false, venue: this.name, reason: 'zero_output' };
+
+    return {
+      ok: true,
+      venue: this.name,
+      inputAsset,
+      outputAsset,
+      amountInAtomic: amtIn,
+      amountOutAtomic: outAtomic,
+      route: [inputAsset, outputAsset],
+      legs: [{
+        venue: this.name,
+        inputAsset,
+        outputAsset,
+        amountInAtomic: amtIn.toString(),
+        amountOutAtomic: outAtomic.toString(),
+      }],
+      rawQuote: resp,
+    };
+  }
+}
+
+const DEFAULT_KRAKEN_USD_PAIRS = {
+  XMR: 'XMRUSD',
+  BTC: 'XBTUSD',
+  LTC: 'LTCUSD',
+  SOL: 'SOLUSD',
+  ADA: 'ADAUSD',
+  XRP: 'XRPUSD',
+  XLM: 'XLMUSD',
+  ALGO: 'ALGOUSD',
+  NEAR: 'NEARUSD',
+  EURC_SOL: 'EURUSD',
+};
+const USD_PEGGED_ASSETS = new Set(['RLUSD', 'USDC_SOL', 'USDC_XLM', 'USDC_ALGO']);
+const USD_INTERNAL_DECIMALS = 6;
+
+/**
+ * Zero-Auth Public Spot Orderbook Venue (Kraken Public Depth + Optional Local MM Execution Hook)
+ *
+ * Walks live orderbook levels in pure BigInt to price ANY pair across XMR, BTC, LTC, SOL,
+ * ALGO, NEAR, ADA, XRP, XLM, RLUSD, USDC_SOL, EURC_SOL, USDC_XLM, USDC_ALGO with zero API keys.
+ * Strictly client-side (never inside src/). Market-makers may attach a local `executeExternalTrade`
+ * callback on their own host to automate inventory hedging/sourcing.
+ */
+class PublicSpotOrderbookVenue {
+  constructor({
+    name = 'kraken_public_spot',
+    baseUrl = 'https://api.kraken.com',
+    usdPairMap = {},
+    config = {},
+    takerFeeBps = 26,
+    depthCount = 25,
+    timeoutMs = 8000,
+    httpTransport = null,
+    executeExternalTrade = null,
+  } = {}) {
+    this.name = name;
+    this.baseUrl = String(baseUrl).replace(/\/+$/, '');
+    this.usdPairMap = { ...DEFAULT_KRAKEN_USD_PAIRS, ...usdPairMap };
+    this.config = config;
+    this.takerFeeBps = BigInt(takerFeeBps);
+    this.depthCount = Number(depthCount);
+    this.timeoutMs = timeoutMs;
+    this.httpTransport = httpTransport || defaultHttpJson;
+    this.executeExternalTrade = typeof executeExternalTrade === 'function' ? executeExternalTrade : null;
+  }
+
+  _supportsAsset(asset) {
+    return USD_PEGGED_ASSETS.has(asset) || Boolean(this.usdPairMap[asset]);
+  }
+
+  supportsPair(inputAsset, outputAsset) {
+    return inputAsset !== outputAsset && this._supportsAsset(inputAsset) && this._supportsAsset(outputAsset);
+  }
+
+  async _fetchUsdBook(asset) {
+    const pairCode = this.usdPairMap[asset];
+    const resp = await this.httpTransport(
+      `${this.baseUrl}/0/public/Depth?pair=${encodeURIComponent(pairCode)}&count=${this.depthCount}`,
+      { method: 'GET', timeoutMs: this.timeoutMs }
+    );
+    if (Array.isArray(resp?.error) && resp.error.length > 0) {
+      throw new Error(`Kraken Depth error (${pairCode}): ${resp.error.join(', ')}`);
+    }
+    const resultKeys = Object.keys(resp?.result || {});
+    if (resultKeys.length === 0) throw new Error(`Kraken Depth empty result for ${pairCode}`);
+    const book = resp.result[resultKeys[0]];
+    const dec = getAssetDecimals(this.config, asset);
+
+    const parseSide = (rows) =>
+      (Array.isArray(rows) ? rows : [])
+        .map((r) => {
+          const pxScaled = parseDecimalToAtomic(String(r[0]), 12, { truncate: true });
+          const volBaseAtomic = parseDecimalToAtomic(String(r[1]), dec, { truncate: true });
+          return { pxScaled, volBaseAtomic };
+        })
+        .filter((l) => l.pxScaled > 0n && l.volBaseAtomic > 0n);
+
+    return {
+      bids: parseSide(book.bids).sort((a, b) => (a.pxScaled > b.pxScaled ? -1 : a.pxScaled < b.pxScaled ? 1 : 0)),
+      asks: parseSide(book.asks).sort((a, b) => (a.pxScaled < b.pxScaled ? -1 : a.pxScaled > b.pxScaled ? 1 : 0)),
+      decimals: dec,
+    };
+  }
+
+  _sellAssetToUsdAtomic(asset, amountInAtomic, book) {
+    const scaleBase = 10n ** BigInt(book.decimals);
+    const scaleUsd = 10n ** BigInt(USD_INTERNAL_DECIMALS);
+    let rem = amountInAtomic;
+    let usdOut = 0n;
+    for (const lvl of book.bids) {
+      if (rem <= 0n) break;
+      const take = rem < lvl.volBaseAtomic ? rem : lvl.volBaseAtomic;
+      usdOut += (take * lvl.pxScaled * scaleUsd) / (scaleBase * PRICE_SCALE);
+      rem -= take;
+    }
+    if (rem > 0n || usdOut <= 0n) return 0n;
+    return (usdOut * (BPS_DENOM - this.takerFeeBps)) / BPS_DENOM;
+  }
+
+  _buyAssetFromUsdAtomic(asset, usdInAtomic, book) {
+    const scaleBase = 10n ** BigInt(book.decimals);
+    const scaleUsd = 10n ** BigInt(USD_INTERNAL_DECIMALS);
+    const netUsd = (usdInAtomic * (BPS_DENOM - this.takerFeeBps)) / BPS_DENOM;
+    let remUsd = netUsd;
+    let baseOut = 0n;
+    for (const lvl of book.asks) {
+      if (remUsd <= 0n) break;
+      const lvlCostUsd = (lvl.volBaseAtomic * lvl.pxScaled * scaleUsd) / (scaleBase * PRICE_SCALE);
+      if (lvlCostUsd <= 0n) continue;
+      if (remUsd >= lvlCostUsd) {
+        baseOut += lvl.volBaseAtomic;
+        remUsd -= lvlCostUsd;
+      } else {
+        baseOut += (remUsd * scaleBase * PRICE_SCALE) / (lvl.pxScaled * scaleUsd);
+        remUsd = 0n;
+      }
+    }
+    if (remUsd > 0n || baseOut <= 0n) return 0n;
+    return baseOut;
+  }
+
+  async quoteAssetPair({ inputAsset, outputAsset, amountInAtomic }) {
+    if (!this.supportsPair(inputAsset, outputAsset)) {
+      return { ok: false, venue: this.name, reason: 'unsupported_pair' };
+    }
+    const amtIn = toBigInt(amountInAtomic, 'amountInAtomic');
+    if (amtIn <= 0n) return { ok: false, venue: this.name, reason: 'zero_amount' };
+
+    let usdIntermediate;
+    if (USD_PEGGED_ASSETS.has(inputAsset)) {
+      usdIntermediate = scaleDecimalsBigInt(amtIn, getAssetDecimals(this.config, inputAsset), USD_INTERNAL_DECIMALS);
+    } else {
+      const inBook = await this._fetchUsdBook(inputAsset);
+      usdIntermediate = this._sellAssetToUsdAtomic(inputAsset, amtIn, inBook);
+    }
+    if (usdIntermediate <= 0n) {
+      return { ok: false, venue: this.name, reason: 'insufficient_input_depth' };
+    }
+
+    let outAtomic;
+    if (USD_PEGGED_ASSETS.has(outputAsset)) {
+      outAtomic = scaleDecimalsBigInt(usdIntermediate, USD_INTERNAL_DECIMALS, getAssetDecimals(this.config, outputAsset));
+    } else {
+      const outBook = await this._fetchUsdBook(outputAsset);
+      outAtomic = this._buyAssetFromUsdAtomic(outputAsset, usdIntermediate, outBook);
+    }
+    if (outAtomic <= 0n) {
+      return { ok: false, venue: this.name, reason: 'insufficient_output_depth' };
+    }
+
+    return {
+      ok: true,
+      venue: this.name,
+      inputAsset,
+      outputAsset,
+      amountInAtomic: amtIn,
+      amountOutAtomic: outAtomic,
+      route: [inputAsset, outputAsset],
+      legs: [{
+        venue: this.name,
+        inputAsset,
+        outputAsset,
+        amountInAtomic: amtIn.toString(),
+        amountOutAtomic: outAtomic.toString(),
+      }],
+    };
+  }
+}
+
+/**
+ * Pure-JS Single-Key Direct L1 Delivery Transaction Builder & Broadcaster
+ * Covers ALL 10 native L1 chains & ALL 16 supported assets with zero extra dependencies.
+ */
+class DirectL1DeliveryExecutor {
+  constructor({ config = {}, wallets = {}, broadcasters = {} } = {}) {
+    this.config = config;
+    this.wallets = wallets;
+    this.broadcasters = broadcasters;
+  }
+
+  buildSignedDeliveryTx({
+    intentId,
+    outputAsset,
+    destChain = null,
+    destAddr,
+    amountAtomic,
+    wallet = null,
+    txParams = {},
+  }) {
+    const assetCfg = this.config?.assets?.[outputAsset] || {};
+    const chain = String(destChain || assetCfg.chain || outputAsset).toUpperCase();
+    const amt = toBigInt(amountAtomic, 'deliveryAmountAtomic');
+    const w = wallet || this.wallets[chain];
+    if (!w) throw new Error(`Missing solver L1 wallet for chain ${chain}`);
+    const fillMemo = buildRfqFillMemo(intentId);
+
+    if (chain === 'BTC' || chain === 'LTC') {
+      const hrpNetwork = txParams.network || (chain === 'LTC' ? 'ltc' : 'mainnet');
+      const rawPriv = w.privKey32 || w.secretKeyHex;
+      if (!rawPriv) throw new Error(`Missing privKey32/secretKeyHex for ${chain} direct delivery`);
+      const tapWallet = w.scriptPubKeyHex ? w : deriveSingleKeyTaprootWallet(rawPriv, { network: hrpNetwork });
+      const walletSpkBuf = Buffer.from(tapWallet.scriptPubKeyHex, 'hex');
+      const utxos = Array.isArray(txParams.utxos) ? txParams.utxos : [];
+      if (utxos.length === 0) throw new Error(`Missing solver UTXOs for ${chain} direct delivery`);
+      const feeSats = toBigInt(txParams.feeSats ?? (chain === 'LTC' ? 1000n : 600n), 'feeSats');
+      const dustLimit = BigInt(chain === 'LTC' ? 5460 : 546);
+      const totalIn = utxos.reduce((s, u) => s + BigInt(u.valueSats), 0n);
+      if (totalIn < amt + feeSats) throw new Error(`Insufficient ${chain} solver UTXO balance`);
+
+      const outputs = [
+        { valueSats: amt, scriptPubKey: scriptPubKeyFromAddress(destAddr) },
+        { valueSats: 0n, scriptPubKey: buildOpReturnScript(fillMemo) },
+      ];
+      const change = totalIn - amt - feeSats;
+      if (change >= dustLimit) {
+        outputs.push({ valueSats: change, scriptPubKey: walletSpkBuf });
+      }
+      const normInputs = utxos.map((u) => ({
+        txid: u.txid,
+        vout: Number(u.vout),
+        sequence: 0xfffffffd,
+        valueSats: BigInt(u.valueSats),
+        scriptPubKey: u.scriptPubKey
+          ? (Buffer.isBuffer(u.scriptPubKey) ? u.scriptPubKey : Buffer.from(u.scriptPubKey, 'hex'))
+          : walletSpkBuf,
+      }));
+      const signedInputs = normInputs.map((inp, idx) => {
+        const sighash = computeTapSighash({
+          version: 2,
+          locktime: 0,
+          inputs: normInputs,
+          outputs,
+          inputIndex: idx,
+        });
+        const sig64 = signSingleKeyTaprootSighash(rawPriv, sighash);
+        return { ...inp, witness: [sig64] };
+      });
+      const built = serializeSegWitTx({ version: 2, locktime: 0, inputs: signedInputs, outputs });
+      return {
+        chain,
+        txid: normalizeChainTxid(chain, built.txid),
+        vout: 0,
+        rawHex: built.rawHex,
+        fillMemo,
+      };
+    }
+
+    if (chain === 'XMR') {
+      const inputs = Array.isArray(txParams.inputs) ? txParams.inputs : [];
+      if (inputs.length === 0) throw new Error('Missing solver RingCT inputs for XMR direct delivery');
+      const feePiconero = toBigInt(txParams.feePiconero ?? 60_000_000n, 'feePiconero');
+      const totalIn = inputs.reduce((s, inp) => s + BigInt(inp.amountPiconero), 0n);
+      if (totalIn < amt + feePiconero) throw new Error('Insufficient XMR solver input balance');
+      const outputs = [{ address: destAddr, amountPiconero: amt, isChange: false }];
+      const change = totalIn - amt - feePiconero;
+      if (change > 0n) {
+        outputs.push({ address: w.address, amountPiconero: change, isChange: true });
+      }
+      const txKeyNonce32 = txParams.txKeyNonce32
+        ? (Buffer.isBuffer(txParams.txKeyNonce32) ? txParams.txKeyNonce32 : Buffer.from(txParams.txKeyNonce32, 'hex'))
+        : crypto.randomBytes(32);
+      const signed = signSingleKeyMoneroRingCtTx({
+        inputs,
+        outputs,
+        feePiconero,
+        spendPrivKey: w.spendPrivHex || w.spendPrivKey,
+        viewPrivKey: w.viewPrivHex || w.viewPrivKey,
+        network: txParams.network || w.network || 'mainnet',
+        contextTag: `rfq-fill:${intentId}`,
+        intentId,
+        txKeyNonce32,
+      });
+      return {
+        chain: 'XMR',
+        txid: normalizeChainTxid('XMR', signed.txid),
+        vout: 0,
+        rawHex: signed.rawHex,
+        txKeyNonceHex: signed.txKeyNonceHex,
+        txKeyPrivHex: signed.txKeyPrivHex,
+      };
+    }
+
+    if (chain === 'ADA') {
+      const priv32 = Buffer.isBuffer(w.privKey32) ? w.privKey32 : Buffer.from(w.privKey32 || w.secretKeyHex, 'hex');
+      const pub32 = Buffer.from(ed25519.getPublicKey(priv32));
+      const solverAddr = w.address || cardanoEnterpriseAddressFromEd25519Pub(pub32, txParams.network || 'mainnet').address;
+      const utxos = Array.isArray(txParams.utxos) ? txParams.utxos : [];
+      if (utxos.length === 0) throw new Error('Missing solver UTXOs for ADA direct delivery');
+      const feeLovelace = toBigInt(txParams.feeLovelace ?? 180_000n, 'feeLovelace');
+      const totalIn = utxos.reduce((s, u) => s + BigInt(u.valueLovelace), 0n);
+      if (totalIn < amt + feeLovelace) throw new Error('Insufficient ADA solver UTXO balance');
+
+      const outputs = [
+        { addressBytes: rawAddressBytesFromCardanoBech32(destAddr), valueLovelace: amt },
+      ];
+      const change = totalIn - amt - feeLovelace;
+      if (change >= 1_000_000n) {
+        outputs.push({ addressBytes: rawAddressBytesFromCardanoBech32(solverAddr), valueLovelace: change });
+      }
+      const aux = buildCardanoCip20AuxDataCbor(fillMemo);
+      const bodyBuilt = buildCardanoTxBodyCbor({
+        inputs: utxos.map((u) => ({ txid: u.txid, vout: Number(u.vout) })),
+        outputs,
+        feeLovelace,
+        ttl: txParams.ttlSlot ?? null,
+        auxiliaryDataHashHex: aux.auxHashHex,
+      });
+      const sig64 = Buffer.from(ed25519.sign(bodyBuilt.txBodyHash, priv32));
+      const assembled = assembleSignedCardanoTx({
+        txBodyCbor: bodyBuilt.txBodyCbor,
+        witnesses: [{ pubKey: pub32, signature: sig64 }],
+        auxCbor: aux.auxCbor,
+      });
+      return {
+        chain: 'ADA',
+        txid: normalizeChainTxid('ADA', assembled.txid),
+        vout: 0,
+        rawHex: assembled.rawHex,
+        fillMemo,
+      };
+    }
+
+    if (chain === 'XRP' || chain === 'XAH') {
+      const decimals = Number(assetCfg.decimals ?? 6);
+      const amountField = assetCfg.issuer
+        ? {
+            currency: assetCfg.onChainCode || outputAsset,
+            issuer: assetCfg.issuer,
+            value: formatAtomicToDecimal(amt, decimals),
+          }
+        : amt.toString();
+      const txFields = buildXrplPayment({
+        account: w.address || w.account,
+        destination: destAddr,
+        amount: amountField,
+        feeDrops: txParams.feeDrops ?? (chain === 'XAH' ? '2000' : '500'),
+        sequence: Number(txParams.sequence ?? 1),
+        lastLedgerSequence: txParams.lastLedgerSequence ?? null,
+        networkId: txParams.networkId ?? (chain === 'XAH' ? 21337 : null),
+        memoText: fillMemo,
+      });
+      const signed = signXrplSingleSigAny(txFields, w.seed || w.secretKeyHex);
+      return {
+        chain,
+        txid: normalizeChainTxid(chain, signed.txHash),
+        vout: 0,
+        rawHex: signed.txBlobHex,
+        fillMemo,
+      };
+    }
+
+    if (chain === 'XLM') {
+      const priv32 = Buffer.isBuffer(w.privKey32) ? w.privKey32 : Buffer.from(w.privKey32 || w.secretKeyHex, 'hex');
+      const pub32 = Buffer.from(ed25519.getPublicKey(priv32));
+      const sourceAccount = w.address || encodeStellarPublicKey(pub32);
+      const asset = assetCfg.issuer
+        ? { code: assetCfg.onChainCode || 'USDC', issuer: assetCfg.issuer }
+        : 'XLM';
+      const txBody = buildStellarPaymentTx({
+        source: sourceAccount,
+        destination: destAddr,
+        asset,
+        amountStroops: amt,
+        sequence: BigInt(txParams.sequence ?? 1n),
+        feeStroops: Number(txParams.feeStroops ?? 100),
+        memoText: fillMemo,
+      });
+      const networkPassphrase = txParams.networkPassphrase || 'Public Global Stellar Network ; September 2015';
+      const txHash = computeStellarTxHash(txBody, networkPassphrase);
+      const decoratedSignature = signStellarTx(txBody, priv32, networkPassphrase);
+      const envelope = attachStellarSignatures(txBody, [decoratedSignature]);
+      return {
+        chain: 'XLM',
+        txid: normalizeChainTxid('XLM', txHash.toString('hex')),
+        vout: 0,
+        rawBase64: envelope.toString('base64'),
+        envelopeBuf: envelope,
+        fillMemo,
+      };
+    }
+
+    if (chain === 'SOL') {
+      const priv32 = Buffer.isBuffer(w.privKey32) ? w.privKey32 : Buffer.from(w.privKey32 || w.secretKeyHex, 'hex');
+      const pub32 = Buffer.from(ed25519.getPublicKey(priv32));
+      const recentBlockhash = txParams.recentBlockhash || '11111111111111111111111111111111';
+      const msg = assetCfg.mint
+        ? buildSolanaSplTransferMessage({
+            fromPub32: pub32,
+            toOwnerAddress: destAddr,
+            mintAddress: assetCfg.mint,
+            amountAtomic: amt,
+            decimals: Number(assetCfg.decimals ?? 6),
+            recentBlockhash,
+            tokenProgramId: assetCfg.tokenProgram || SPL_TOKEN_PROGRAM_ID,
+            createAtaIdempotent: txParams.createDestAtaIdempotent !== false,
+            memoText: fillMemo,
+          })
+        : buildSolanaSolTransferMessage({
+            fromPub32: pub32,
+            toAddress: destAddr,
+            lamports: amt,
+            recentBlockhash,
+            memoText: fillMemo,
+          });
+      const sig64 = Buffer.from(ed25519.sign(msg.messageBytes, priv32));
+      const assembled = assembleSignedSolanaTx({
+        messageBytes: msg.messageBytes,
+        signature64: sig64,
+        expectedSignerPub32: pub32,
+      });
+      return {
+        chain: 'SOL',
+        txid: normalizeChainTxid('SOL', assembled.txid),
+        vout: assetCfg.mint ? 1 : 0,
+        rawBase64: assembled.wireBase64,
+        fillMemo,
+      };
+    }
+
+    if (chain === 'ALGO') {
+      const priv32 = Buffer.isBuffer(w.privKey32) ? w.privKey32 : Buffer.from(w.privKey32 || w.secretKeyHex, 'hex');
+      const pub32 = Buffer.from(ed25519.getPublicKey(priv32));
+      const sender = w.address || encodeAlgorandAddress(pub32);
+      const params = {
+        fromAddress: sender,
+        toAddress: destAddr,
+        feeMicroAlgos: Number(txParams.feeMicroAlgos ?? 1000),
+        firstValid: Number(txParams.firstValid ?? 1),
+        lastValid: Number(txParams.lastValid ?? 1001),
+        genesisId: txParams.genesisId || 'mainnet-v1.0',
+        genesisHashBase64: txParams.genesisHashBase64 || Buffer.alloc(32, 1).toString('base64'),
+        noteText: fillMemo,
+      };
+      const built = assetCfg.asaId !== undefined && assetCfg.asaId !== null
+        ? buildAlgorandAssetTransferTx({ ...params, assetId: Number(assetCfg.asaId), amountAtomic: amt })
+        : buildAlgorandPayTx({ ...params, amountMicroAlgos: amt });
+      const sig64 = Buffer.from(ed25519.sign(built.signingBytes, priv32));
+      const assembled = assembleSignedAlgorandFrostTx({
+        txnMsgpack: built.txnMsgpack,
+        signature64: sig64,
+        signerPub32: pub32,
+      });
+      return {
+        chain: 'ALGO',
+        txid: normalizeChainTxid('ALGO', assembled.txid),
+        vout: 0,
+        rawBase64: assembled.signedBase64,
+        signedBytes: assembled.signedBytes,
+        fillMemo,
+      };
+    }
+
+    if (chain === 'NEAR') {
+      const priv32 = Buffer.isBuffer(w.privKey32) ? w.privKey32 : Buffer.from(w.privKey32 || w.secretKeyHex, 'hex');
+      const pub32 = Buffer.from(ed25519.getPublicKey(priv32));
+      const signerId = w.address || nearImplicitAccountFromEd25519Pub(pub32);
+      const blockHash = txParams.blockHash || '11111111111111111111111111111111';
+      const nonce = BigInt(txParams.nonce ?? 1n);
+      let built;
+      if (assetCfg.tokenContract) {
+        built = buildNearFtTransferTx({
+          signerPub32: pub32,
+          signerId,
+          tokenContractId: assetCfg.tokenContract,
+          receiverId: destAddr,
+          amountAtomic: amt,
+          nonce,
+          blockHash,
+          memo: fillMemo,
+        });
+      } else {
+        const dec = Number(assetCfg.decimals ?? 8);
+        const yoctoScale = dec < 24 ? 10n ** BigInt(24 - dec) : 1n;
+        built = buildNearTransferTx({
+          signerPub32: pub32,
+          signerId,
+          receiverId: destAddr,
+          amountYocto: amt * yoctoScale,
+          nonce,
+          blockHash,
+        });
+      }
+      const sig64 = Buffer.from(ed25519.sign(built.txHash, priv32));
+      const assembled = assembleSignedNearTx({
+        borshTx: built.borshTx,
+        signature64: sig64,
+        signerPub32: pub32,
+      });
+      return {
+        chain: 'NEAR',
+        txid: normalizeChainTxid('NEAR', assembled.txid),
+        vout: 0,
+        senderAccountId: signerId,
+        rawBase64: assembled.signedBase64,
+        fillMemo: assetCfg.tokenContract ? fillMemo : null,
+      };
+    }
+
+    throw new Error(`Unsupported direct L1 delivery chain: ${chain}`);
+  }
+
+  async deliver(params) {
+    const built = this.buildSignedDeliveryTx(params);
+    const broadcaster = this.broadcasters[built.chain];
+    if (typeof broadcaster === 'function') {
+      const broadcastRes = await broadcaster(built, params);
+      return { ...built, broadcastRes };
+    }
+    if (broadcaster && typeof broadcaster.broadcastTx === 'function') {
+      const payload = built.rawHex || built.signedBytes || built.rawBase64;
+      const broadcastRes = await broadcaster.broadcastTx(payload, built.txid);
+      return { ...built, broadcastRes };
+    }
+    if (broadcaster && typeof broadcaster.submitMultiSigned === 'function') {
+      const broadcastRes = await broadcaster.submitMultiSigned(built.rawHex, built.txid);
+      return { ...built, broadcastRes };
+    }
+    if (broadcaster && typeof broadcaster.submitEnvelope === 'function') {
+      const broadcastRes = await broadcaster.submitEnvelope(built.envelopeBuf, built.txid);
+      return { ...built, broadcastRes };
+    }
+    return { ...built, broadcastRes: { ok: true, dryBuildOnly: true } };
+  }
+}
+
+/**
+ * Multi-Venue Cross-Chain Liquidity Aggregator Router
+ *
+ * Queries SuperDex Tier-1 internal pools/CLOB + all registered external venues
+ * (XRPL/Xahau L1 DEX, NEAR Intents 1Click, THORChain/Maya, Solana Jupiter, Kraken Spot)
+ * plus 2-leg pivot compositions (e.g. EVR -> XAH [Xahau DEX] -> XMR [Spot/Atomic]),
+ * returning the highest net output across all 10 chains & 16 assets.
+ */
+class LiquidityAggregatorRouter {
+  constructor({
+    config = {},
+    venues = [],
+    pivotAssets = ['XAH', 'RLUSD', 'XRP', 'BTC', 'USDC_SOL'],
+    protocolFeeBps = 20,
+    solverSpreadBps = 30,
+  } = {}) {
+    this.config = config;
+    this.venues = venues;
+    this.pivotAssets = pivotAssets;
+    this.protocolFeeBps = BigInt(protocolFeeBps);
+    this.solverSpreadBps = BigInt(solverSpreadBps);
+  }
+
+  async _quoteDirectExternal(inputAsset, outputAsset, amountInAtomic) {
+    const supporting = this.venues.filter((v) => typeof v?.supportsPair === 'function' && v.supportsPair(inputAsset, outputAsset));
+    const settled = await Promise.allSettled(
+      supporting.map((v) => v.quoteAssetPair({ inputAsset, outputAsset, amountInAtomic }))
+    );
+    const results = [];
+    for (const r of settled) {
+      if (r.status === 'fulfilled' && r.value?.ok && BigInt(r.value.amountOutAtomic || 0n) > 0n) {
+        results.push(r.value);
+      }
+    }
+    return results;
+  }
+
+  async quoteBestRoute({ inputAsset, outputAsset, amountInAtomic, superdexState = null, allowTwoLeg = true }) {
+    const inAsset = String(inputAsset || '').trim().toUpperCase();
+    const outAsset = String(outputAsset || '').trim().toUpperCase();
+    const amtIn = toBigInt(amountInAtomic, 'amountInAtomic');
+    if (amtIn <= 0n || inAsset === outAsset) {
+      return { ok: false, reason: 'invalid_quote_request', best: null, candidates: [] };
+    }
+
+    const candidates = [];
+
+    if (superdexState) {
+      try {
+        const snap = JSON.parse(JSON.stringify(superdexState));
+        const res = executeMultiHopSwap(snap, this.config, {
+          trader: '__aggregator_quote__',
+          inputAsset: inAsset,
+          outputAsset: outAsset,
+          amountIn: amtIn,
+          minOut: 1n,
+          useBalance: false,
+          maxHops: Number(this.config?.maxSwapHops ?? 4),
+        });
+        if (res.ok && res.amountInRemaining === 0n && res.amountOut > 0n) {
+          candidates.push({
+            ok: true,
+            venue: 'superdex_internal',
+            tier: 1,
+            inputAsset: inAsset,
+            outputAsset: outAsset,
+            amountInAtomic: amtIn,
+            amountOutAtomic: res.amountOut,
+            netSolverOutAtomic: res.amountOut,
+            route: res.route,
+            legs: [{
+              venue: 'superdex_internal',
+              inputAsset: inAsset,
+              outputAsset: outAsset,
+              amountInAtomic: amtIn.toString(),
+              amountOutAtomic: res.amountOut.toString(),
+            }],
+          });
+        }
+      } catch {
+        // ignore internal quote errors
+      }
+    }
+
+    const netInAfterProtocolFee = (amtIn * (BPS_DENOM - this.protocolFeeBps)) / BPS_DENOM;
+
+    const directQuotes = await this._quoteDirectExternal(inAsset, outAsset, netInAfterProtocolFee);
+    for (const q of directQuotes) {
+      const netOut = (BigInt(q.amountOutAtomic) * (BPS_DENOM - this.solverSpreadBps)) / BPS_DENOM;
+      if (netOut > 0n) {
+        candidates.push({
+          ...q,
+          tier: 2,
+          grossAmountInAtomic: amtIn,
+          netSolverOutAtomic: netOut,
+        });
+      }
+    }
+
+    if (allowTwoLeg) {
+      const pivotJobs = [];
+      for (const pivot of this.pivotAssets) {
+        if (pivot === inAsset || pivot === outAsset) continue;
+        pivotJobs.push((async () => {
+          const leg1List = await this._quoteDirectExternal(inAsset, pivot, netInAfterProtocolFee);
+          if (leg1List.length === 0) return null;
+          leg1List.sort((a, b) => (BigInt(b.amountOutAtomic) > BigInt(a.amountOutAtomic) ? 1 : -1));
+          const bestLeg1 = leg1List[0];
+
+          const leg2List = await this._quoteDirectExternal(pivot, outAsset, BigInt(bestLeg1.amountOutAtomic));
+          if (leg2List.length === 0) return null;
+          leg2List.sort((a, b) => (BigInt(b.amountOutAtomic) > BigInt(a.amountOutAtomic) ? 1 : -1));
+          const bestLeg2 = leg2List[0];
+
+          const netOut = (BigInt(bestLeg2.amountOutAtomic) * (BPS_DENOM - this.solverSpreadBps)) / BPS_DENOM;
+          if (netOut <= 0n) return null;
+
+          return {
+            ok: true,
+            venue: `${bestLeg1.venue}+${bestLeg2.venue}`,
+            tier: 2,
+            inputAsset: inAsset,
+            outputAsset: outAsset,
+            amountInAtomic: amtIn,
+            amountOutAtomic: BigInt(bestLeg2.amountOutAtomic),
+            netSolverOutAtomic: netOut,
+            route: [inAsset, pivot, outAsset],
+            legs: [
+              ...(bestLeg1.legs || []),
+              ...(bestLeg2.legs || []),
+            ],
+          };
+        })());
+      }
+      const composed = await Promise.allSettled(pivotJobs);
+      for (const c of composed) {
+        if (c.status === 'fulfilled' && c.value) candidates.push(c.value);
+      }
+    }
+
+    candidates.sort((a, b) => {
+      const oa = BigInt(a.netSolverOutAtomic || a.amountOutAtomic || 0n);
+      const ob = BigInt(b.netSolverOutAtomic || b.amountOutAtomic || 0n);
+      if (oa !== ob) return ob > oa ? 1 : -1;
+      return String(a.venue) < String(b.venue) ? -1 : 1;
+    });
+
+    return {
+      ok: candidates.length > 0,
+      best: candidates[0] || null,
+      candidates,
+    };
+  }
+}
+
+/**
+ * Autonomous Permissionless 10-Chain / 16-Asset Zero-Prefund JIT Solver
+ */
+class SuperDexJitSolver {
+  constructor({
+    config = {},
+    trader,
+    secretKeyHex = null,
+    superdexClient,
+    router,
+    deliveryExecutor = null,
+    sourceLiquidity = null,
+    solverPayoutMode = 'balance',
+    solverPayoutAddresses = {},
+    solverSourceAddresses = {},
+    minEdgeBps = 20,
+    nonceStart = 1,
+    logger = () => {},
+  }) {
+    if (!trader) throw new Error('SuperDexJitSolver requires trader');
+    if (!superdexClient) throw new Error('SuperDexJitSolver requires superdexClient');
+    if (!router) throw new Error('SuperDexJitSolver requires router');
+    this.config = config;
+    this.trader = trader;
+    this.secretKeyHex = secretKeyHex;
+    this.superdexClient = superdexClient;
+    this.router = router;
+    this.deliveryExecutor = deliveryExecutor;
+    this.sourceLiquidity = typeof sourceLiquidity === 'function' ? sourceLiquidity : null;
+    this.solverPayoutMode = solverPayoutMode;
+    this.solverPayoutAddresses = solverPayoutAddresses;
+    this.solverSourceAddresses = solverSourceAddresses;
+    this.minEdgeBps = BigInt(minEdgeBps);
+    this.nonce = Number(nonceStart);
+    this.logger = logger;
+  }
+
+  _nextNonce() {
+    return this.nonce++;
+  }
+
+  async _query(q) {
+    if (typeof this.superdexClient.queryReadQuorum === 'function') {
+      const res = await this.superdexClient.queryReadQuorum(q);
+      if (!res?.ok) throw new Error(`Quorum read failed for ${q.type}`);
+      return res.value;
+    }
+    return this.superdexClient.query(q);
+  }
+
+  async _submit(actionPayload) {
+    const withMeta = {
+      ...actionPayload,
+      trader: this.trader,
+      nonce: this._nextNonce(),
+    };
+    if (typeof this.superdexClient.submitSignedAction === 'function') {
+      if (!this.secretKeyHex) throw new Error('secretKeyHex required for submitSignedAction');
+      return this.superdexClient.submitSignedAction(withMeta, this.secretKeyHex);
+    }
+    const signed = this.secretKeyHex ? signSuperDexAction(withMeta, this.secretKeyHex) : withMeta;
+    return this.superdexClient.submit(signed);
+  }
+
+  async runCycle({ dryRun = false, txParamsByChain = {} } = {}) {
+    const res = await this._query({ type: 'rfq_intents', status: 'open' });
+    const openIntents = Array.isArray(res?.intents) ? res.intents : [];
+    const actions = [];
+
+    for (const intent of openIntents) {
+      const quoteRes = await this.router.quoteBestRoute({
+        inputAsset: intent.inputAsset,
+        outputAsset: intent.outputAsset,
+        amountInAtomic: BigInt(intent.amountIn),
+      });
+      if (!quoteRes.ok || !quoteRes.best) {
+        actions.push({ intentId: intent.id, status: 'skipped', reason: 'no_external_liquidity_quote' });
+        continue;
+      }
+
+      const best = quoteRes.best;
+      const minOut = BigInt(intent.minAmountOut);
+      const netOut = BigInt(best.netSolverOutAtomic);
+      if (netOut < minOut) {
+        actions.push({
+          intentId: intent.id,
+          status: 'skipped',
+          reason: 'quote_below_user_min_out',
+          venue: best.venue,
+          netSolverOutAtomic: netOut.toString(),
+          minAmountOut: minOut.toString(),
+        });
+        continue;
+      }
+
+      const surplus = netOut - minOut;
+      const edgeBps = minOut > 0n ? (surplus * BPS_DENOM) / minOut : 0n;
+      if (edgeBps < this.minEdgeBps) {
+        actions.push({
+          intentId: intent.id,
+          status: 'skipped',
+          reason: 'edge_below_min_threshold',
+          venue: best.venue,
+          edgeBps: edgeBps.toString(),
+        });
+        continue;
+      }
+
+      const promisedAmountOut = minOut;
+      if (dryRun) {
+        actions.push({
+          intentId: intent.id,
+          status: 'planned',
+          venue: best.venue,
+          route: best.route,
+          promisedAmountOut: promisedAmountOut.toString(),
+          expectedSourcedOut: best.amountOutAtomic.toString(),
+          edgeBps: edgeBps.toString(),
+        });
+        continue;
+      }
+
+      const solverPayoutAddr = this.solverPayoutMode === 'l1'
+        ? (this.solverPayoutAddresses[intent.inputChain] || null)
+        : null;
+      const solverSourceAddr = this.solverSourceAddresses[intent.destChain] || null;
+      const lockRes = await this._submit({
+        action: 'lock_rfq_intent',
+        intentId: intent.id,
+        promisedAmountOut: promisedAmountOut.toString(),
+        solverPayoutMode: solverPayoutAddr ? 'l1' : 'balance',
+        ...(solverPayoutAddr ? { solverPayoutAddr } : {}),
+        ...(solverSourceAddr ? { solverSourceAddr } : {}),
+      });
+
+      let sourceRes = null;
+      if (this.sourceLiquidity) {
+        sourceRes = await this.sourceLiquidity({ intent, quote: best, promisedAmountOut });
+      }
+
+      if (!this.deliveryExecutor) {
+        throw new Error('SuperDexJitSolver requires deliveryExecutor in live mode');
+      }
+      const deliveryParams = typeof txParamsByChain === 'function'
+        ? await txParamsByChain(intent, best)
+        : (txParamsByChain[intent.destChain] || {});
+      const delivery = await this.deliveryExecutor.deliver({
+        intentId: intent.id,
+        outputAsset: intent.outputAsset,
+        destChain: intent.destChain,
+        destAddr: intent.destAddr,
+        amountAtomic: promisedAmountOut,
+        txParams: deliveryParams,
+      });
+
+      const claimPayload = {
+        action: 'submit_rfq_delivery',
+        intentId: intent.id,
+        txid: delivery.txid,
+        vout: delivery.vout ?? 0,
+      };
+      if (delivery.txKeyNonceHex) claimPayload.txKeyNonceHex = delivery.txKeyNonceHex;
+      else if (delivery.txKeyPrivHex) claimPayload.txKeyPrivHex = delivery.txKeyPrivHex;
+      if (delivery.senderAccountId) claimPayload.senderAccountId = delivery.senderAccountId;
+
+      const submitRes = await this._submit(claimPayload);
+      this.logger(
+        `[jit-solver] Settling ${intent.id} (${intent.inputAsset}->${intent.outputAsset}) via ${best.venue} tx=${delivery.txid}`
+      );
+      actions.push({
+        intentId: intent.id,
+        status: 'delivery_submitted',
+        venue: best.venue,
+        route: best.route,
+        promisedAmountOut: promisedAmountOut.toString(),
+        deliveryTxid: delivery.txid,
+        deliveryVout: delivery.vout ?? 0,
+        lockRes,
+        sourceRes,
+        submitRes,
+      });
+    }
+
+    return {
+      openIntentsCount: openIntents.length,
+      dryRun,
+      actions,
+    };
+  }
+}
+
 module.exports = {
   encodeBookCurrencyCode,
   formatBookCurrencySpec,
@@ -1026,6 +2273,13 @@ module.exports = {
   simulateL1SellBase,
   simulateL1BuyBase,
   XrplNativeDexVenue,
+  NearIntents1ClickVenue,
+  ThorchainMayaVenue,
+  SolanaJupiterVenue,
+  PublicSpotOrderbookVenue,
+  DirectL1DeliveryExecutor,
+  LiquidityAggregatorRouter,
+  SuperDexJitSolver,
   planMakerQuotes,
   planArbitrageOpportunity,
   SuperDexKeeper,

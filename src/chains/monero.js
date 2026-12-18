@@ -1761,6 +1761,7 @@ function prepareUnsignedMoneroRingCtTx({
   keyImagesByInputKey, // Map<key, Buffer(32)> or obj
   commitsByInputKey, // Map<key, Map<id, commit>> or nested obj
   selectedIds,
+  explicitTxKeyScalar = null,
 }) {
   if (!Array.isArray(inputs) || inputs.length === 0) throw new Error('Monero tx requires >= 1 input');
   if (!Array.isArray(outputs) || outputs.length === 0) throw new Error('Monero tx requires >= 1 output');
@@ -1813,7 +1814,10 @@ function prepareUnsignedMoneroRingCtTx({
     }
   }
   const needAdditionalTxKeys = numSub > 0 && (numStd > 0 || numSub > 1);
-  const txKey = prf.nextScalar();
+  const txKey = explicitTxKeyScalar !== null && explicitTxKeyScalar !== undefined
+    ? Fn.create(BigInt(explicitTxKeyScalar))
+    : prf.nextScalar();
+  if (txKey === 0n) throw new Error('Monero txKey scalar must be non-zero');
   const txPubKeyPt =
     numStd === 0 && numSub === 1 && singleSubDest
       ? mulPoint(pointFromBytes(singleSubDest.spendPubKey), txKey)
@@ -2063,6 +2067,8 @@ function prepareUnsignedMoneroRingCtTx({
     clsagContexts,
     outputMeta,
     enrichedInputs,
+    _txKeyPrivHex: scalarToBytesLE(txKey).toString('hex'),
+    _additionalTxKeysHex: additionalTxKeys.map((k) => scalarToBytesLE(k).toString('hex')),
   };
 }
 
@@ -2168,6 +2174,127 @@ function finalizeMoneroFrostClsagTx({ prepared, sharesByInputKey, selectedIds })
 }
 
 // ---------------------------------------------------------------------------
+// Zero-Footprint Direct-Delivery Proof (Intent-Bound tx_key & RingCT Verification)
+// ---------------------------------------------------------------------------
+const XMR_FILL_TXKEY_DOMAIN = Buffer.from('SDEX1:XMR:FILL:', 'utf8');
+
+function deriveIntentBoundMoneroTxKey(intentId, nonce32) {
+  const cleanId = String(intentId || '').trim();
+  if (!cleanId) throw new Error('intentId is required for intent-bound Monero tx_key');
+  const nonceBuf = toBuf(nonce32, 32, 'txKeyNonce');
+  let r = hashToScalar(XMR_FILL_TXKEY_DOMAIN, Buffer.from(cleanId, 'utf8'), nonceBuf);
+  if (r === 0n) {
+    r = hashToScalar(XMR_FILL_TXKEY_DOMAIN, Buffer.from(cleanId, 'utf8'), nonceBuf, Buffer.from([0x01]));
+  }
+  return {
+    scalar: r,
+    privHex: scalarToBytesLE(r).toString('hex'),
+  };
+}
+
+function verifyMoneroDirectDelivery({
+  rawTxOrParsed,
+  destAddress,
+  minAmountPiconero = 1n,
+  txKeyPrivHex = null,
+  txKeyNonceHex = null,
+  intentId = null,
+  vout = null,
+}) {
+  try {
+    const tx = typeof rawTxOrParsed === 'string' || Buffer.isBuffer(rawTxOrParsed)
+      ? parseRawMoneroTx(rawTxOrParsed)
+      : rawTxOrParsed;
+    if (!tx || tx.version !== 2 || !tx.rct || tx.rct.type === RCT_TYPE_NULL) {
+      return { ok: false, error: 'not_ringct_v2_tx' };
+    }
+
+    const intentBound = Boolean(txKeyNonceHex && intentId);
+    let resolvedPrivHex = txKeyPrivHex ? String(txKeyPrivHex).trim().toLowerCase() : null;
+    if (intentBound) {
+      const nonceHex = String(txKeyNonceHex).trim().toLowerCase();
+      if (!/^[0-9a-f]{64}$/.test(nonceHex)) {
+        return { ok: false, error: 'invalid_tx_key_nonce_hex' };
+      }
+      resolvedPrivHex = deriveIntentBoundMoneroTxKey(intentId, Buffer.from(nonceHex, 'hex')).privHex;
+    }
+
+    if (!resolvedPrivHex || !/^[0-9a-f]{64}$/.test(resolvedPrivHex)) {
+      return { ok: false, error: 'invalid_tx_key_priv_hex' };
+    }
+    const rBuf = Buffer.from(resolvedPrivHex, 'hex');
+    if (!isCanonicalScalar(rBuf)) {
+      return { ok: false, error: 'non_canonical_tx_key' };
+    }
+    const r = bytesLEToScalar(rBuf);
+    if (r === 0n) {
+      return { ok: false, error: 'zero_tx_key' };
+    }
+
+    const dest = decodeMoneroAddress(destAddress);
+    const minAmt = BigInt(minAmountPiconero ?? 1n);
+    const expectedR = dest.isSubaddress
+      ? pointToBytes(mulPoint(pointFromBytes(dest.spendPubKey), r))
+      : pointToBytes(mulBase(r));
+
+    const mainTxPub = tx.extraParsed?.txPubKey || null;
+    const addTxPubs = Array.isArray(tx.extraParsed?.additionalPubKeys) ? tx.extraParsed.additionalPubKeys : [];
+
+    const candidateIndices = vout !== null && vout !== undefined
+      ? [Number(vout)]
+      : tx.vout.map((_, idx) => idx);
+
+    for (const idx of candidateIndices) {
+      if (!Number.isInteger(idx) || idx < 0 || idx >= tx.vout.length) continue;
+      const out = tx.vout[idx];
+      if (!out || !tx.rct.ecdhInfo[idx] || !tx.rct.outPk[idx]) continue;
+
+      // Bind r cryptographically to tx_extra's R (either primary txPubKey or additionalPubKeys[idx])
+      const matchesPrimaryR = Boolean(mainTxPub && expectedR.equals(mainTxPub));
+      const matchesAddR = Boolean(addTxPubs[idx] && expectedR.equals(addTxPubs[idx]));
+      if (!matchesPrimaryR && !matchesAddR) continue;
+
+      const derivation = generateKeyDerivation(dest.viewPubKey, r);
+      const hs = derivationToScalar(derivation, idx);
+      const hsBytes = scalarToBytesLE(hs);
+
+      if (out.viewTag !== null && out.viewTag !== undefined) {
+        if (deriveViewTag(derivation, idx) !== out.viewTag) continue;
+      }
+
+      const expectedOutPub = pointToBytes(mulBase(hs).add(pointFromBytes(dest.spendPubKey)));
+      if (!expectedOutPub.equals(out.key)) continue;
+
+      const decoded = ecdhDecodeAmountV2(tx.rct.ecdhInfo[idx], hsBytes);
+      const expectedCommit = pointToBytes(pedersenCommit(decoded.mask, decoded.amount));
+      if (!expectedCommit.equals(tx.rct.outPk[idx])) continue;
+
+      if (decoded.amount < minAmt) {
+        return {
+          ok: false,
+          error: 'monero_delivery_amount_below_minimum',
+          amountPiconero: decoded.amount,
+          vout: idx,
+        };
+      }
+
+      return {
+        ok: true,
+        txid: tx.txid,
+        vout: idx,
+        amountPiconero: decoded.amount,
+        outPubKeyHex: out.keyHex,
+        intentBound,
+      };
+    }
+
+    return { ok: false, error: 'no_matching_monero_output' };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Standard Single-Key Monero Wallet & 1-of-1 RingCT v2 Transaction Signer
 // ---------------------------------------------------------------------------
 function generateMoneroStandardWallet({ seed32 = null, network = 'mainnet' } = {}) {
@@ -2216,6 +2343,9 @@ function signSingleKeyMoneroRingCtTx({
   network = 'mainnet',
   prfSeed32 = null,
   contextTag = 'single-1of1',
+  intentId = null,
+  txKeyNonce32 = null,
+  explicitTxKeyScalar = null,
 }) {
   const spendPrivBuf = toBuf(spendPrivKey, 32, 'spendPrivKey');
   const viewPrivBuf = toBuf(viewPrivKey, 32, 'viewPrivKey');
@@ -2263,6 +2393,14 @@ function signSingleKeyMoneroRingCtTx({
     noncesByInputKey.set(inp.key, nonceObj.nonces);
   }
 
+  let resolvedExplicitTxKey = explicitTxKeyScalar;
+  let txKeyNonceHex = null;
+  if (intentId && txKeyNonce32) {
+    const nonceBuf = toBuf(txKeyNonce32, 32, 'txKeyNonce32');
+    txKeyNonceHex = nonceBuf.toString('hex');
+    resolvedExplicitTxKey = deriveIntentBoundMoneroTxKey(intentId, nonceBuf).scalar;
+  }
+
   const prepared = prepareUnsignedMoneroRingCtTx({
     inputs: normalizedInputs,
     outputs,
@@ -2275,6 +2413,7 @@ function signSingleKeyMoneroRingCtTx({
     keyImagesByInputKey,
     commitsByInputKey,
     selectedIds,
+    explicitTxKeyScalar: resolvedExplicitTxKey,
   });
 
   const sharesByInputKey = new Map();
@@ -2292,11 +2431,17 @@ function signSingleKeyMoneroRingCtTx({
   }
   noncesByInputKey.clear();
 
-  return finalizeMoneroFrostClsagTx({
+  const finalized = finalizeMoneroFrostClsagTx({
     prepared,
     sharesByInputKey,
     selectedIds,
   });
+  return {
+    ...finalized,
+    txKeyPrivHex: prepared._txKeyPrivHex,
+    additionalTxKeysHex: prepared._additionalTxKeysHex,
+    txKeyNonceHex,
+  };
 }
 
 module.exports = {
@@ -2360,6 +2505,8 @@ module.exports = {
   computeFrostClsagSignShare,
   verifyFrostClsagSignShare,
   finalizeMoneroFrostClsagTx,
+  deriveIntentBoundMoneroTxKey,
+  verifyMoneroDirectDelivery,
   generateMoneroStandardWallet,
   signSingleKeyMoneroRingCtTx,
 };

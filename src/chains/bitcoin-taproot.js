@@ -199,6 +199,74 @@ function scriptPubKeyFromTaprootAddress(address) {
   return buildTaprootVaultScriptPubKey(program);
 }
 
+const BECH32_CONST = 1;
+const VALID_BTC_LTC_HRPS = new Set(['bc', 'tb', 'bcrt', 'ltc', 'tltc', 'rltc']);
+
+function decodeSegwitBech32Address(address) {
+  if (typeof address !== 'string' || address.length < 8 || address.length > 90) {
+    throw new Error('Invalid SegWit Bech32/Bech32m address length');
+  }
+  const hasLower = address !== address.toUpperCase();
+  const hasUpper = address !== address.toLowerCase();
+  if (hasLower && hasUpper) throw new Error('Mixed-case Bech32 address');
+  const norm = address.toLowerCase();
+  const pos = norm.lastIndexOf('1');
+  if (pos < 1 || pos + 7 > norm.length) throw new Error('Invalid Bech32 separator position');
+  const hrp = norm.slice(0, pos);
+  if (!VALID_BTC_LTC_HRPS.has(hrp)) {
+    throw new Error(`Unsupported Bitcoin/Litecoin Bech32 HRP: ${hrp}`);
+  }
+  const dataPart = norm.slice(pos + 1);
+  const decoded = [];
+  for (const ch of dataPart) {
+    const idx = BECH32_CHARSET.indexOf(ch);
+    if (idx === -1) throw new Error(`Invalid Bech32 character: ${ch}`);
+    decoded.push(idx);
+  }
+  const polymod = bech32Polymod([...bech32HrpExpand(hrp), ...decoded]);
+  const payload = decoded.slice(0, -6);
+  const witnessVersion = payload[0];
+  if (witnessVersion === 0) {
+    if (polymod !== BECH32_CONST) throw new Error('Invalid Bech32 v0 checksum');
+    const program = Buffer.from(convertBits(payload.slice(1), 5, 8, false));
+    if (program.length !== 20 && program.length !== 32) {
+      throw new Error('Invalid SegWit v0 witness program length');
+    }
+    return { hrp, witnessVersion, program };
+  }
+  if (witnessVersion === 1) {
+    if (polymod !== BECH32M_CONST) throw new Error('Invalid Bech32m v1 checksum');
+    const program = Buffer.from(convertBits(payload.slice(1), 5, 8, false));
+    if (program.length !== 32) {
+      throw new Error('Invalid Taproot witness program length');
+    }
+    return { hrp, witnessVersion, program };
+  }
+  throw new Error(`Unsupported SegWit witness version: ${witnessVersion}`);
+}
+
+function encodeBech32V0(hrp, program) {
+  const progBuf = Buffer.isBuffer(program) ? program : Buffer.from(program);
+  if (progBuf.length !== 20 && progBuf.length !== 32) {
+    throw new Error('SegWit v0 witness program must be 20 or 32 bytes');
+  }
+  const lowerHrp = hrp.toLowerCase();
+  const data = [0, ...convertBits(progBuf, 8, 5, true)];
+  const values = [...bech32HrpExpand(lowerHrp), ...data, 0, 0, 0, 0, 0, 0];
+  const polymod = bech32Polymod(values) ^ BECH32_CONST;
+  const checksum = [];
+  for (let i = 0; i < 6; i++) checksum.push((polymod >>> (5 * (5 - i))) & 31);
+  return `${lowerHrp}1${[...data, ...checksum].map((d) => BECH32_CHARSET[d]).join('')}`;
+}
+
+function scriptPubKeyFromAddress(address) {
+  const { witnessVersion, program } = decodeSegwitBech32Address(address);
+  if (witnessVersion === 1) {
+    return buildTaprootVaultScriptPubKey(program);
+  }
+  return Buffer.concat([Buffer.from([0x00, program.length]), program]);
+}
+
 function encodeCScriptNumPush(num) {
   if (!Number.isInteger(num) || num < 0) {
     throw new RangeError('CScriptNum must be a non-negative integer');
@@ -293,6 +361,7 @@ function deriveSingleKeyTaprootWallet(privKey32, { network = 'mainnet', merkleRo
     address: taprootAddressFromOutputPubX(tweak.outputPubX, network),
     scriptPubKeyHex: buildTaprootVaultScriptPubKey(tweak.outputPubX).toString('hex'),
     tweakedPrivBytes,
+    privKey32: Buffer.from(priv),
   };
 }
 
@@ -712,10 +781,13 @@ module.exports = {
   readVarInt,
   encodeBech32m,
   decodeBech32m,
+  encodeBech32V0,
+  decodeSegwitBech32Address,
   taprootAddressFromOutputPubX,
   litecoinTaprootAddressFromOutputPubX,
   buildTaprootVaultScriptPubKey,
   scriptPubKeyFromTaprootAddress,
+  scriptPubKeyFromAddress,
   buildCsvRecoveryScript,
   computeTapLeafHash,
   computeTapTweak,

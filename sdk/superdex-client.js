@@ -405,6 +405,52 @@ function buildCreditMemo(traderId) {
   return `SDEX1:CREDIT:${clean}`;
 }
 
+/**
+ * Builds a canonical `SDEX1:RFQ:...` memo for zero-prefund JIT cross-chain settlement
+ * across all 10 chains & 16 assets. Requires a strictly positive `minOutAtomic`.
+ */
+function buildRfqMemo({
+  outputAsset,
+  destChain = null,
+  destAddr,
+  minOutAtomic,
+  ttlRounds = null,
+}) {
+  const out = String(outputAsset || '').trim().toUpperCase();
+  if (!/^[A-Z0-9_]{2,16}$/.test(out)) throw new Error(`Invalid outputAsset: ${outputAsset}`);
+  const chain = String(destChain || SUPERDEX_COMPLIANT_CATALOG[out]?.chain || out).toUpperCase();
+  if (!SUPPORTED_CHAINS.includes(chain)) throw new Error(`Unsupported destChain: ${chain}`);
+  const cleanDest = String(destAddr || '').trim();
+  if (!cleanDest || cleanDest.length < 2 || cleanDest.length > 130) {
+    throw new Error('Invalid destination address');
+  }
+  const minOutStr = typeof minOutAtomic === 'bigint' ? minOutAtomic.toString() : String(minOutAtomic ?? '0').trim();
+  if (!/^\d+$/.test(minOutStr) || BigInt(minOutStr) <= 0n) {
+    throw new Error(`RFQ requires positive minOutAtomic (got ${minOutAtomic})`);
+  }
+  const base = `SDEX1:RFQ:${out}:${chain}:${cleanDest}:${minOutStr}`;
+  if (ttlRounds !== null && ttlRounds !== undefined) {
+    const ttl = Number(ttlRounds);
+    if (!Number.isSafeInteger(ttl) || ttl < 5 || ttl > 5000) {
+      throw new Error(`Invalid ttlRounds (must be 5..5000): ${ttlRounds}`);
+    }
+    return `${base}:${ttl}`;
+  }
+  return base;
+}
+
+/**
+ * Builds the canonical L1 direct-delivery proof memo (`SDEX1:FILL:<intentId>`),
+ * designed to fit strictly within Stellar's 28-byte `MEMO_TEXT` limit.
+ */
+function buildRfqFillMemo(intentId) {
+  const clean = String(intentId || '').trim();
+  if (!/^[0-9a-zA-Z_-]{3,40}$/.test(clean)) {
+    throw new Error(`Invalid intentId for RFQ fill memo: ${intentId}`);
+  }
+  return `SDEX1:FILL:${clean}`;
+}
+
 function decimalToAtomicString(amountDecimal, decimals) {
   const s = String(amountDecimal ?? '0').trim();
   if (!/^\d+(\.\d+)?$/.test(s)) return '0';
@@ -762,6 +808,38 @@ class SuperDexQuorumClient {
       errors,
     };
   }
+
+  async getRfqIntents({ status = null, inputAsset = null, outputAsset = null } = {}) {
+    const q = { type: 'rfq_intents' };
+    if (status) q.status = status;
+    if (inputAsset) q.inputAsset = inputAsset;
+    if (outputAsset) q.outputAsset = outputAsset;
+    return this.queryReadQuorum(q);
+  }
+
+  async getRfqIntent(intentId) {
+    return this.queryReadQuorum({ type: 'rfq_intent', intentId });
+  }
+
+  async createRfqIntent(params, secretKeyHex) {
+    return this.submitSignedAction({ action: 'create_rfq_intent', ...params }, secretKeyHex);
+  }
+
+  async cancelRfqIntent(params, secretKeyHex) {
+    return this.submitSignedAction({ action: 'cancel_rfq_intent', ...params }, secretKeyHex);
+  }
+
+  async lockRfqIntent(params, secretKeyHex) {
+    return this.submitSignedAction({ action: 'lock_rfq_intent', ...params }, secretKeyHex);
+  }
+
+  async fillRfqInternal(params, secretKeyHex) {
+    return this.submitSignedAction({ action: 'fill_rfq_internal', ...params }, secretKeyHex);
+  }
+
+  async submitRfqDelivery(params, secretKeyHex) {
+    return this.submitSignedAction({ action: 'submit_rfq_delivery', ...params }, secretKeyHex);
+  }
 }
 
 module.exports = {
@@ -777,6 +855,8 @@ module.exports = {
   verifySuperDexAction,
   buildSwapMemo,
   buildCreditMemo,
+  buildRfqMemo,
+  buildRfqFillMemo,
   buildL1DepositUri,
   isValidMoneroAddress,
   SuperDexQuorumClient,
