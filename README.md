@@ -145,6 +145,66 @@ npm run build:sashimono   # Sealed Node-20 bundle + deterministic Sashimono bund
 npm run build:web         # Zero-Node-polyfill browser bundle -> web/superdex-browser.js
 ```
 
+### Docker Image (GitHub Container Registry)
+
+Every push to `main` and every `v*.*.*` tag builds, smoke-tests, and publishes a live `linux/amd64` Docker image to GitHub Packages at `ghcr.io/xrplnick/superdex`:
+
+```bash
+# Run the web terminal & operator dashboard daemon on port 8420
+docker pull ghcr.io/xrplnick/superdex:latest
+docker run --rm -p 8420:8420 ghcr.io/xrplnick/superdex:latest
+
+# Or invoke the multi-cluster JIT solver CLI inside the same image
+docker run --rm \
+  -v "$(pwd)/solver-data:/data/solver-state" \
+  -e SUPERDEX_KEEPER_SECRET_HEX="$SUPERDEX_KEEPER_SECRET_HEX" \
+  ghcr.io/xrplnick/superdex:latest \
+  node scripts/run-keeper.js --solve-rfq \
+    --wallets /data/solver-state/wallets.json \
+    --state-dir /data/solver-state \
+    --federation-peers https://cluster-a.example:30333,https://cluster-b.example:30333
+```
+
+### Multi-Cluster `FederatedSolverMesh`, Persistent Reservations & Pluggable Stores
+
+Run **one** `FederatedSolverMesh` process against any number of SuperDex clusters rather than launching multiple uncoordinated solver processes against the same L1 wallet file:
+
+- **Persistent `0600` Reservations (`AtomicFileReservationStore`)**: `SolverQuoteResponder` saves active commitments atomically (`tmp` -> `0600` -> `rename`) into `<stateDir>/solver-reservations-<scopeKey>.json` keyed by wallet/solver scope, prunes expired entries on startup, and promotes quoted reservations to `locked` / `delivery_submitted` holds until BFT settlement completes or expires.
+- **Cross-Instance Wallet Lock (`WalletScopedLock`)**: Before quoting or solving, `--solve-rfq` and `npm run up -- --mode evernode` acquire an exclusive `0600` lockfile (`solver-wallet-<scopeKey>.lock`) backed by PID liveness and a heartbeat lease (`SOLVER_WALLET_LOCKED` on live contention; automatic reclamation after an abrupt crash).
+- **Pluggable Store Interface (`SolverReservationStore`)**: Multi-server liquidity providers that coordinate across hosts can pass a custom Redis or PostgreSQL store to `FederatedSolverMesh` / `SolverQuoteResponder` (set `shared: true` to reload cross-node reservations inside each check-and-reserve critical section):
+
+```js
+const { FederatedSolverMesh } = require('./sdk/keeper');
+
+const redisReservationStore = {
+  shared: true,
+  async loadAll() { /* return Reservation[] */ },
+  async upsert(reservation) { /* HSET / INSERT ON CONFLICT */ },
+  async remove(quoteId) { /* HDEL / DELETE */ },
+  async pruneExpired(nowMs) { /* delete expiresAtMs <= nowMs */ },
+  async close() { /* disconnect client */ },
+};
+
+const mesh = new FederatedSolverMesh({
+  secretKeyHex: process.env.SUPERDEX_KEEPER_SECRET_HEX,
+  router,
+  wallets,
+  chainStateProvider,
+  deliveryExecutor,
+  peerUrls: [
+    'https://cluster-us.example:30333',
+    'https://cluster-eu.example:34231',
+    'https://cluster-ap.example:31400',
+  ],
+  minRemoteQuorumThreshold: 7,
+  reservationStore: redisReservationStore, // or omit & pass stateDir for atomic 0600 JSON
+});
+
+await mesh.quoteResponder.init();
+mesh.startQuoteResponder();
+await mesh.runCycle();
+```
+
 ### Local, Testnet & Advanced Staged Deployments
 
 ```bash

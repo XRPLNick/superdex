@@ -3,6 +3,7 @@ dist/
 .local-cluster/
 .testnet-cluster/
 .mainnet-cluster/
+.solver-state/
 deploy/testnet/out/
 deploy/mainnet/out/
 wallets*.json
@@ -10,6 +11,7 @@ cluster.mainnet.json
 cluster*.backup.json
 *archive*.json
 *.key
+*.lock
 *.tmp
 *.log
 .superdex-operator-token

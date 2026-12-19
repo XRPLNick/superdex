@@ -3949,4 +3949,480 @@ describe('Universal 10-Chain / 16-Asset Zero-Prefund JIT Liquidity Aggregator', 
     });
     assert.equal(refused, null, 'Must fail closed when requireSpendableInventory=true without chainStateProvider');
   });
+
+  it('Offline Live Mode daemon returns zero fallback spot prices and zero offline quotes when upstream & solvers are unreachable', async () => {
+    const { createSashimonoWebServer } = require('../deploy/sashimono-web-daemon');
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sdex-offline-live-'));
+    const webDir = path.join(tmpDir, 'web');
+    fs.mkdirSync(webDir, { recursive: true });
+    fs.writeFileSync(path.join(webDir, 'index.html'), '<h1>offline-live-test</h1>');
+
+    const offlineHttp = async () => ({ statusCode: 503, headers: {}, text: '{}' });
+    const srv = createSashimonoWebServer({
+      webDir,
+      clusterWebMeta: {
+        clusterId: 'superdex-offline-live-test',
+        mode: 'evernode',
+        quorumThreshold: 7,
+        quorumSize: 10,
+        endpoints: ['wss://127.0.0.1:9999'],
+      },
+      httpClient: offlineHttp,
+    });
+
+    try {
+      const info = await srv.listen(0, '127.0.0.1');
+      const base = `http://127.0.0.1:${info.port}`;
+
+      const pxRes = JSON.parse((await httpRequest(`${base}/api/l1/live-prices`, { method: 'GET' })).text);
+      assert.equal(pxRes.ok, false);
+      assert.deepEqual(pxRes.prices, {});
+
+      const qRes = JSON.parse(
+        (
+          await httpRequest(`${base}/api/federation/quote`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              inputAsset: 'EVR',
+              outputAsset: 'XMR',
+              amountInAtomic: '100000000',
+              timeoutMs: 200,
+            }),
+          })
+        ).text
+      );
+      assert.equal(qRes.ok, true);
+      assert.equal(qRes.executable, false);
+      assert.equal(qRes.bestSolverQuote, null);
+      assert.equal(qRes.liveMarketQuote, null);
+      assert.equal(qRes.reason, 'no_active_solver_quote');
+
+      // Static verification: web/app.js must strictly gate quoteDeterministicMatrix & SEED_USD_PRICES out of Live Mode
+      const appSrc = fs.readFileSync(path.join(__dirname, '..', 'web', 'app.js'), 'utf8');
+      const jitFnStart = appSrc.indexOf('function computeJitRfqQuote(');
+      const detIdx = appSrc.indexOf('aggregator.quoteDeterministicMatrix(', jitFnStart);
+      const liveCutIdx = appSrc.indexOf("if (currentMode === 'live') {", jitFnStart);
+      assert.ok(liveCutIdx > jitFnStart && liveCutIdx < detIdx, 'Live Mode must return before quoteDeterministicMatrix');
+    } finally {
+      await srv.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('SolverQuoteResponder persists 0600 reservations across restarts, prunes expired entries, and retains locked/delivery_submitted swaps until settlement', async () => {
+    const { generateTraderIdentity } = require('../sdk/superdex-client');
+    const {
+      SolverQuoteResponder,
+      AtomicFileReservationStore,
+      computeSolverWalletScopeKey,
+    } = require('../sdk/solver-federation');
+    const { generateMoneroStandardWallet } = require('../src/chains/monero');
+
+    const mainnetCfg = JSON.parse(
+      fs.readFileSync(path.join(__dirname, '..', 'config', 'superdex.config.mainnet.json'), 'utf8')
+    );
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sdex-res-persist-'));
+    const walletPath = path.join(tmpDir, 'wallets.mainnet.json');
+    const solverId = generateTraderIdentity();
+    const xmrWallet = generateMoneroStandardWallet();
+    fs.writeFileSync(walletPath, JSON.stringify({ XMR: { address: xmrWallet.primaryAddress } }), { mode: 0o600 });
+
+    let clockMs = 1_750_300_000_000;
+    const mockRouter = {
+      config: mainnetCfg,
+      async quoteBestRoute({ inputAsset, outputAsset }) {
+        if (inputAsset === 'EVR' && outputAsset === 'XMR') {
+          return {
+            ok: true,
+            best: {
+              venue: 'bitrue_l2+kraken_l2',
+              route: ['EVR', 'USD', 'XMR'],
+              amountOutAtomic: 600_000_000_000n,
+              netSolverOutAtomic: 600_000_000_000n,
+            },
+          };
+        }
+        return { ok: false, error: 'unsupported' };
+      },
+    };
+
+    const makeResponder = (idObj = solverId) => new SolverQuoteResponder({
+      secretKeyHex: idObj.secretKeyHex,
+      router: mockRouter,
+      clusterId: 'cluster-persist-test',
+      inventoryProvider: async ({ asset }) => (asset === 'XMR' ? 1_000_000_000_000n : 0n),
+      wallets: { XMR: xmrWallet },
+      config: mainnetCfg,
+      stateDir: tmpDir,
+      walletFilePath: walletPath,
+      minEdgeBps: 0,
+      quoteTtlMs: 20_000,
+      lockedSwapHoldMs: 120_000,
+      slowChainLockedHoldMs: 180_000,
+      inventoryCacheTtlMs: 0,
+      nowFn: () => clockMs,
+    });
+
+    try {
+      const r1 = makeResponder();
+      assert.ok(r1.reservationStore instanceof AtomicFileReservationStore);
+      assert.equal(
+        r1.scopeKey,
+        computeSolverWalletScopeKey({ wallets: { XMR: xmrWallet }, walletFilePath: walletPath })
+      );
+
+      // Seed an already-expired entry on disk to confirm startup pruning
+      await r1.reservationStore.upsert({
+        quoteId: 'stale-quote-pre-restart',
+        status: 'quoted',
+        createdAtMs: clockMs - 50_000,
+        updatedAtMs: clockMs - 50_000,
+        expiresAtMs: clockMs - 1_000,
+        inputAsset: 'EVR',
+        outputAsset: 'XMR',
+        amountsByAsset: { XMR: '900000000000' },
+      });
+
+      const initRes = await r1.init();
+      assert.equal(initRes.pruned, 1, 'Expired persisted reservation must be pruned on startup');
+      assert.equal(r1.getReservedAtomic('XMR', clockMs), 0n);
+
+      // Sign a live 0.60 XMR quote and verify atomic 0600 file on disk
+      const q1 = await r1.quoteAndSignRequest({
+        inputAsset: 'EVR',
+        outputAsset: 'XMR',
+        amountInAtomic: '1500000000',
+      });
+      assert.ok(q1, 'First 0.60 XMR quote must succeed');
+      assert.equal(fs.existsSync(r1.reservationFilePath), true);
+      const stat = fs.statSync(r1.reservationFilePath);
+      assert.equal(stat.mode & 0o777, 0o600, 'Reservation JSON file must have 0600 permissions');
+
+      // Simulate restart with a brand-new ephemeral solverId sharing the same wallet -> reservation survives!
+      const freshEphemeralId = generateTraderIdentity();
+      const r2 = makeResponder(freshEphemeralId);
+      const restartInit = await r2.init();
+      assert.equal(restartInit.loaded, 1);
+      assert.equal(r2.getReservedAtomic('XMR', clockMs), 600_060_000_000n);
+      const blockedAfterRestart = await r2.quoteAndSignRequest({
+        inputAsset: 'EVR',
+        outputAsset: 'XMR',
+        amountInAtomic: '1500000000',
+      });
+      assert.equal(blockedAfterRestart, null, 'Restarted responder must retain active commitment and prevent double-commit');
+
+      // Promote reservation when swap locks, then advance clock past original 20s quote TTL
+      const lockedRec = await r2.lockReservationForIntent(
+        {
+          id: 'rfq-persist-1',
+          quoteId: q1.quoteId,
+          inputAsset: 'EVR',
+          outputAsset: 'XMR',
+          promisedAmountOut: q1.guaranteedOutAtomic,
+          activateXahAccount: false,
+        },
+        { clusterId: 'cluster-persist-test', promisedAmountOut: q1.guaranteedOutAtomic }
+      );
+      assert.equal(lockedRec.status, 'locked');
+      assert.equal(lockedRec.intentId, 'rfq-persist-1');
+
+      clockMs += 45_000; // Well past original 20s quote TTL
+      assert.equal(
+        r2.getReservedAtomic('XMR', clockMs),
+        600_060_000_000n,
+        'Locked swap reservation must remain alive past original quote TTL'
+      );
+
+      // Mark delivery submitted (waiting on Monero 10-conf finality) and simulate another restart
+      const delivRec = await r2.markDeliverySubmitted('rfq-persist-1', {
+        clusterId: 'cluster-persist-test',
+        quoteId: q1.quoteId,
+        txid: 'aa'.repeat(32),
+        outputAsset: 'XMR',
+      });
+      assert.equal(delivRec.status, 'delivery_submitted');
+      assert.equal(delivRec.deliveryTxid, 'aa'.repeat(32));
+
+      const r3 = makeResponder();
+      await r3.init();
+      assert.equal(r3.getReservedAtomic('XMR', clockMs), 600_060_000_000n);
+      assert.equal(r3.getReservationSummary(clockMs).deliverySubmittedCount, 1);
+
+      // Reconcile while still delivery_submitted -> keeps alive & extends hold lease
+      clockMs += 100_000;
+      const keepStats = await r3.reconcileClusterIntents({
+        clusterId: 'cluster-persist-test',
+        solverId: solverId.traderId,
+        intents: [{
+          id: 'rfq-persist-1',
+          quoteId: q1.quoteId,
+          status: 'delivery_submitted',
+          winningSolver: solverId.traderId,
+          inputAsset: 'EVR',
+          outputAsset: 'XMR',
+          promisedAmountOut: q1.guaranteedOutAtomic,
+        }],
+      });
+      assert.equal(keepStats.extended, 1);
+      assert.equal(keepStats.released, 0);
+      assert.equal(r3.getReservedAtomic('XMR', clockMs), 600_060_000_000n);
+
+      // Reconcile once BFT cluster marks intent settled -> releases memory + disk reservation
+      const settleStats = await r3.reconcileClusterIntents({
+        clusterId: 'cluster-persist-test',
+        solverId: solverId.traderId,
+        intents: [{
+          id: 'rfq-persist-1',
+          quoteId: q1.quoteId,
+          status: 'settled',
+          winningSolver: solverId.traderId,
+          inputAsset: 'EVR',
+          outputAsset: 'XMR',
+          promisedAmountOut: q1.guaranteedOutAtomic,
+        }],
+      });
+      assert.equal(settleStats.released, 1);
+      assert.equal(r3.getReservedAtomic('XMR', clockMs), 0n);
+
+      const diskAfterSettle = JSON.parse(fs.readFileSync(r3.reservationFilePath, 'utf8'));
+      assert.deepEqual(diskAfterSettle.reservations, {});
+
+      const qAfterSettle = await r3.quoteAndSignRequest({
+        inputAsset: 'EVR',
+        outputAsset: 'XMR',
+        amountInAtomic: '1500000000',
+      });
+      assert.ok(qAfterSettle, 'New quote must succeed after settled swap releases reservation');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('WalletScopedLock blocks concurrent uncoordinated processes, reclaims stale dead-PID/expired locks, and supports pluggable shared reservationStore', async () => {
+    const { generateTraderIdentity } = require('../sdk/superdex-client');
+    const {
+      WalletScopedLock,
+      SolverQuoteResponder,
+    } = require('../sdk/solver-federation');
+    const { generateMoneroStandardWallet } = require('../src/chains/monero');
+
+    const mainnetCfg = JSON.parse(
+      fs.readFileSync(path.join(__dirname, '..', 'config', 'superdex.config.mainnet.json'), 'utf8')
+    );
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sdex-wallet-lock-'));
+    const xmrWallet = generateMoneroStandardWallet();
+    const walletPath = path.join(tmpDir, 'wallets.mainnet.json');
+    fs.writeFileSync(walletPath, JSON.stringify({ XMR: { address: xmrWallet.primaryAddress } }), { mode: 0o600 });
+
+    let clockMs = 1_750_400_000_000;
+    const locks = [];
+    try {
+      // 1. Live lock prevents second uncoordinated solver process against same wallet
+      const lockA = new WalletScopedLock({
+        stateDir: tmpDir,
+        walletFilePath: walletPath,
+        wallets: { XMR: xmrWallet },
+        leaseTtlMs: 30_000,
+        heartbeatMs: 60_000,
+        nowFn: () => clockMs,
+        pid: process.pid,
+        hostname: 'solver-host-1',
+        isPidAliveFn: (p) => p === process.pid,
+      });
+      locks.push(lockA);
+      const infoA = lockA.acquire();
+      assert.equal(infoA.pid, process.pid);
+      assert.equal(fs.statSync(lockA.lockFilePath).mode & 0o777, 0o600);
+
+      const lockB = new WalletScopedLock({
+        stateDir: tmpDir,
+        walletFilePath: walletPath,
+        wallets: { XMR: xmrWallet },
+        leaseTtlMs: 30_000,
+        heartbeatMs: 60_000,
+        nowFn: () => clockMs + 5_000,
+        pid: process.pid + 1,
+        hostname: 'solver-host-1',
+        isPidAliveFn: (p) => p === process.pid,
+      });
+      locks.push(lockB);
+      assert.throws(
+        () => lockB.acquire(),
+        (err) => err && err.code === 'SOLVER_WALLET_LOCKED' && err.lockInfo?.instanceId === infoA.instanceId
+      );
+
+      // 2. Clean release allows lockB to acquire immediately
+      assert.equal(lockA.release(), true);
+      assert.equal(fs.existsSync(lockA.lockFilePath), false);
+      const infoB = lockB.acquire();
+      assert.equal(infoB.pid, process.pid + 1);
+      lockB.release();
+
+      // 3. Stale lock reclamation on dead PID (same host)
+      fs.writeFileSync(
+        lockA.lockFilePath,
+        JSON.stringify({
+          version: 1,
+          scopeKey: lockA.scopeKey,
+          instanceId: 'crashed-dead-pid-instance',
+          pid: 999999,
+          hostname: 'solver-host-1',
+          acquiredAtMs: clockMs,
+          heartbeatAtMs: clockMs,
+          leaseTtlMs: 30_000,
+        }),
+        { mode: 0o600 }
+      );
+      const lockC = new WalletScopedLock({
+        stateDir: tmpDir,
+        walletFilePath: walletPath,
+        wallets: { XMR: xmrWallet },
+        leaseTtlMs: 30_000,
+        heartbeatMs: 60_000,
+        nowFn: () => clockMs + 2_000,
+        pid: process.pid,
+        hostname: 'solver-host-1',
+        isPidAliveFn: (p) => p !== 999999,
+      });
+      locks.push(lockC);
+      const infoC = lockC.acquire();
+      assert.equal(infoC.instanceId, lockC.instanceId);
+      lockC.release();
+
+      // 4. Stale lock reclamation on expired lease (different host)
+      fs.writeFileSync(
+        lockA.lockFilePath,
+        JSON.stringify({
+          version: 1,
+          scopeKey: lockA.scopeKey,
+          instanceId: 'expired-remote-host-instance',
+          pid: 12345,
+          hostname: 'other-host-9',
+          acquiredAtMs: clockMs - 60_000,
+          heartbeatAtMs: clockMs - 40_000,
+          leaseTtlMs: 30_000,
+        }),
+        { mode: 0o600 }
+      );
+      const lockD = new WalletScopedLock({
+        stateDir: tmpDir,
+        walletFilePath: walletPath,
+        wallets: { XMR: xmrWallet },
+        leaseTtlMs: 30_000,
+        heartbeatMs: 60_000,
+        nowFn: () => clockMs,
+        pid: process.pid,
+        hostname: 'solver-host-1',
+        isPidAliveFn: () => true,
+      });
+      locks.push(lockD);
+      const infoD = lockD.acquire();
+      assert.equal(infoD.instanceId, lockD.instanceId);
+      lockD.release();
+
+      // 5. Pluggable async shared reservationStore (Redis/DB style) coordinates two separate responders
+      const backingDb = new Map();
+      let upsertCalls = 0;
+      const sharedRedisStyleStore = {
+        shared: true,
+        async loadAll() {
+          await new Promise((r) => setTimeout(r, 2));
+          return [...backingDb.values()].map((v) => JSON.parse(JSON.stringify(v)));
+        },
+        async upsert(rec) {
+          upsertCalls += 1;
+          await new Promise((r) => setTimeout(r, 2));
+          backingDb.set(rec.quoteId, JSON.parse(JSON.stringify(rec)));
+          return rec;
+        },
+        async remove(quoteId) {
+          await new Promise((r) => setTimeout(r, 2));
+          return backingDb.delete(quoteId);
+        },
+        async pruneExpired(nowMs) {
+          const removed = [];
+          for (const [k, rec] of backingDb.entries()) {
+            if (Number(rec.expiresAtMs || 0) <= nowMs) {
+              backingDb.delete(k);
+              removed.push(k);
+            }
+          }
+          return removed;
+        },
+        async close() {},
+      };
+
+      const sharedRouter = {
+        config: mainnetCfg,
+        async quoteBestRoute() {
+          return {
+            ok: true,
+            best: {
+              venue: 'bitrue_l2+kraken_l2',
+              route: ['EVR', 'USD', 'XMR'],
+              amountOutAtomic: 600_000_000_000n,
+              netSolverOutAtomic: 600_000_000_000n,
+            },
+          };
+        },
+      };
+
+      const id1 = generateTraderIdentity();
+      const id2 = generateTraderIdentity();
+      const resp1 = new SolverQuoteResponder({
+        secretKeyHex: id1.secretKeyHex,
+        router: sharedRouter,
+        inventoryProvider: async () => 1_000_000_000_000n,
+        wallets: { XMR: xmrWallet },
+        config: mainnetCfg,
+        reservationStore: sharedRedisStyleStore,
+        minEdgeBps: 0,
+        quoteTtlMs: 30_000,
+        inventoryCacheTtlMs: 0,
+        nowFn: () => clockMs,
+      });
+      const resp2 = new SolverQuoteResponder({
+        secretKeyHex: id2.secretKeyHex,
+        router: sharedRouter,
+        inventoryProvider: async () => 1_000_000_000_000n,
+        wallets: { XMR: xmrWallet },
+        config: mainnetCfg,
+        reservationStore: sharedRedisStyleStore,
+        minEdgeBps: 0,
+        quoteTtlMs: 30_000,
+        inventoryCacheTtlMs: 0,
+        nowFn: () => clockMs,
+      });
+
+      const qFromServer1 = await resp1.quoteAndSignRequest({
+        inputAsset: 'EVR',
+        outputAsset: 'XMR',
+        amountInAtomic: '1500000000',
+      });
+      assert.ok(qFromServer1, 'Server 1 must sign first 0.60 XMR quote');
+      assert.equal(upsertCalls, 1);
+
+      const qFromServer2Blocked = await resp2.quoteAndSignRequest({
+        inputAsset: 'EVR',
+        outputAsset: 'XMR',
+        amountInAtomic: '1500000000',
+      });
+      assert.equal(qFromServer2Blocked, null, 'Server 2 must see Server 1 reservation via shared store and refuse double-commit');
+
+      await resp1.completeIntentReservation(null, { quoteId: qFromServer1.quoteId });
+      const qFromServer2AfterRelease = await resp2.quoteAndSignRequest({
+        inputAsset: 'EVR',
+        outputAsset: 'XMR',
+        amountInAtomic: '1500000000',
+      });
+      assert.ok(qFromServer2AfterRelease, 'Server 2 must succeed once Server 1 releases reservation in shared store');
+    } finally {
+      for (const l of locks) {
+        try { l.release(); } catch {}
+      }
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

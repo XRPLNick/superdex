@@ -20,6 +20,11 @@
  *      improving user swap prices automatically when multiple solvers compete.
  */
 
+const crypto = require('crypto');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
 const {
   SuperDexQuorumClient,
   deriveTraderIdentity,
@@ -32,6 +37,8 @@ const { computeXahActivationBundle } = require('./aggregator-browser');
 const { httpRequest } = require('../src/bridge/rpc-adapters');
 
 const BPS_DENOM = 10000n;
+const SLOW_FINALITY_CHAINS = new Set(['XMR', 'BTC', 'LTC', 'ZEC', 'DASH', 'ADA']);
+const TERMINAL_INTENT_STATUSES = new Set(['settled', 'cancelled', 'expired', 'refunded', 'failed']);
 
 const DEFAULT_QUOTE_FEE_BUFFER_BY_ASSET = {
   XMR: 60_000_000n,
@@ -132,12 +139,530 @@ function resolveMeshSolverWallets(wallets = {}) {
     }
   }
   if (wallets.tenant && !out.XAH) out.XAH = wallets.tenant;
+  if (wallets.trader && typeof wallets.trader === 'object') {
+    for (const [k, v] of Object.entries(wallets.trader)) {
+      if (v && typeof v === 'object' && !out[String(k).toUpperCase()]) {
+        out[String(k).toUpperCase()] = v;
+      }
+    }
+  }
   if (wallets.solver && typeof wallets.solver === 'object') {
     for (const [k, v] of Object.entries(wallets.solver)) {
       if (v && typeof v === 'object') out[String(k).toUpperCase()] = v;
     }
   }
   return out;
+}
+
+/**
+ * Computes a deterministic, non-secret scope key (`scope_<16hex>`) identifying a solver's
+ * wallet set / wallet file / solver ID. Never hashes private keys, seeds, or view keys.
+ */
+function computeSolverWalletScopeKey({
+  solverId = null,
+  wallets = {},
+  solverSourceAddresses = {},
+  walletFilePath = null,
+} = {}) {
+  const parts = [];
+  const addrEntries = new Set();
+  const normalizedWallets = resolveMeshSolverWallets(wallets);
+  for (const [chain, w] of Object.entries(normalizedWallets)) {
+    const addr = w?.address || w?.account || w?.primaryAddress || null;
+    if (addr) addrEntries.add(`${String(chain).toUpperCase()}:${String(addr).trim()}`);
+  }
+  for (const [chain, addr] of Object.entries(solverSourceAddresses || {})) {
+    if (addr) addrEntries.add(`${String(chain).toUpperCase()}:${String(addr).trim()}`);
+  }
+  if (addrEntries.size > 0) {
+    for (const entry of [...addrEntries].sort()) {
+      parts.push(`addr:${entry}`);
+    }
+  } else if (walletFilePath && typeof walletFilePath === 'string' && walletFilePath.trim()) {
+    const resolved = path.resolve(walletFilePath.trim());
+    let canonical = resolved;
+    try {
+      canonical = fs.realpathSync(resolved);
+    } catch {
+      // file may not exist yet; fall back to path.resolve
+    }
+    parts.push(`file:${canonical}`);
+  } else if (solverId) {
+    parts.push(`solver:${String(solverId).trim()}`);
+  } else {
+    parts.push('default');
+  }
+  const digest = crypto.createHash('sha256').update(parts.join('\n')).digest('hex').slice(0, 16);
+  return `scope_${digest}`;
+}
+
+function cloneReservationRecord(rec) {
+  if (!rec || typeof rec !== 'object') return null;
+  const amountsByAsset = {};
+  for (const [k, v] of Object.entries(rec.amountsByAsset || {})) {
+    if (v !== undefined && v !== null) {
+      amountsByAsset[String(k).toUpperCase()] = String(v);
+    }
+  }
+  return {
+    quoteId: String(rec.quoteId || ''),
+    status: rec.status === 'locked' || rec.status === 'delivery_submitted' ? rec.status : 'quoted',
+    intentId: rec.intentId ? String(rec.intentId) : null,
+    clusterId: rec.clusterId ? String(rec.clusterId) : null,
+    deliveryTxid: rec.deliveryTxid ? String(rec.deliveryTxid) : null,
+    createdAtMs: Number(rec.createdAtMs || 0),
+    updatedAtMs: Number(rec.updatedAtMs || rec.createdAtMs || 0),
+    expiresAtMs: Number(rec.expiresAtMs || 0),
+    inputAsset: rec.inputAsset ? String(rec.inputAsset).toUpperCase() : '',
+    outputAsset: rec.outputAsset ? String(rec.outputAsset).toUpperCase() : '',
+    amountsByAsset,
+  };
+}
+
+/**
+ * Default pluggable in-memory reservation store implementing the SolverReservationStore contract:
+ *   - async loadAll() -> Reservation[]
+ *   - async upsert(reservation) -> Reservation
+ *   - async remove(quoteId) -> boolean
+ *   - async pruneExpired(nowMs) -> string[] (removed quoteIds)
+ *   - async close() -> void
+ * Multi-server LPs can pass any Redis/Postgres implementation with this interface (set `shared = true`
+ * to refresh cross-instance reservations inside each check-and-reserve critical section).
+ */
+class InMemoryReservationStore {
+  constructor() {
+    this._records = new Map();
+    this.shared = false;
+  }
+
+  async loadAll() {
+    return [...this._records.values()].map(cloneReservationRecord);
+  }
+
+  async upsert(reservation) {
+    const cloned = cloneReservationRecord(reservation);
+    if (!cloned || !cloned.quoteId) throw new Error('InMemoryReservationStore.upsert requires reservation.quoteId');
+    this._records.set(cloned.quoteId, cloned);
+    return cloneReservationRecord(cloned);
+  }
+
+  async remove(quoteId) {
+    return this._records.delete(String(quoteId || ''));
+  }
+
+  async pruneExpired(nowMs = Date.now()) {
+    const refNow = Number(nowMs);
+    const removed = [];
+    for (const [k, rec] of this._records.entries()) {
+      if (!rec || Number(rec.expiresAtMs || 0) <= refNow) {
+        this._records.delete(k);
+        removed.push(k);
+      }
+    }
+    return removed;
+  }
+
+  async close() {}
+}
+
+/**
+ * Crash-safe atomic 0600 JSON reservation store keyed by wallet/solver scope.
+ * Writes via unique temp file -> explicit chmod 0600 -> atomic rename into place.
+ */
+class AtomicFileReservationStore {
+  constructor({
+    filePath,
+    scopeKey = null,
+    solverId = null,
+    mode = 0o600,
+    dirMode = 0o700,
+    logger = () => {},
+  } = {}) {
+    if (!filePath || typeof filePath !== 'string') {
+      throw new Error('AtomicFileReservationStore requires filePath');
+    }
+    this.filePath = path.resolve(filePath);
+    this.scopeKey = scopeKey ? String(scopeKey) : null;
+    this.solverId = solverId ? String(solverId) : null;
+    this.mode = mode;
+    this.dirMode = dirMode;
+    this.logger = logger;
+    this.shared = false;
+    this._cache = null;
+  }
+
+  _readDiskMap() {
+    if (!fs.existsSync(this.filePath)) return {};
+    try {
+      const raw = fs.readFileSync(this.filePath, 'utf8');
+      if (!raw || !raw.trim()) return {};
+      const parsed = JSON.parse(raw);
+      const source = parsed && typeof parsed === 'object' && parsed.reservations && typeof parsed.reservations === 'object'
+        ? parsed.reservations
+        : (parsed && typeof parsed === 'object' ? parsed : {});
+      const out = {};
+      for (const [k, v] of Object.entries(source)) {
+        const cloned = cloneReservationRecord({ ...v, quoteId: v?.quoteId || k });
+        if (cloned && cloned.quoteId) out[cloned.quoteId] = cloned;
+      }
+      return out;
+    } catch (err) {
+      this.logger(`[reservation-store] Warning: could not parse ${this.filePath} (${err?.message || err}); starting fresh`);
+      return {};
+    }
+  }
+
+  _writeDiskMap(mapObj) {
+    const dir = path.dirname(this.filePath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true, mode: this.dirMode });
+      try {
+        fs.chmodSync(dir, this.dirMode);
+      } catch {
+        // ignore best-effort dir chmod on non-POSIX filesystems
+      }
+    }
+    const payload = {
+      version: 1,
+      scopeKey: this.scopeKey,
+      solverId: this.solverId,
+      updatedAtMs: Date.now(),
+      reservations: mapObj,
+    };
+    const tmpPath = `${this.filePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2) + '\n', { encoding: 'utf8', mode: this.mode });
+    try {
+      fs.chmodSync(tmpPath, this.mode);
+    } catch {
+      // ignore on platforms without POSIX chmod
+    }
+    fs.renameSync(tmpPath, this.filePath);
+    try {
+      fs.chmodSync(this.filePath, this.mode);
+    } catch {
+      // ignore on platforms without POSIX chmod
+    }
+  }
+
+  _ensureCache() {
+    if (this._cache === null) {
+      this._cache = this._readDiskMap();
+    }
+    return this._cache;
+  }
+
+  async loadAll() {
+    this._cache = this._readDiskMap();
+    return Object.values(this._cache).map(cloneReservationRecord);
+  }
+
+  async upsert(reservation) {
+    const cloned = cloneReservationRecord(reservation);
+    if (!cloned || !cloned.quoteId) {
+      throw new Error('AtomicFileReservationStore.upsert requires reservation.quoteId');
+    }
+    const mapObj = this._ensureCache();
+    mapObj[cloned.quoteId] = cloned;
+    this._writeDiskMap(mapObj);
+    return cloneReservationRecord(cloned);
+  }
+
+  async remove(quoteId) {
+    const key = String(quoteId || '');
+    const mapObj = this._ensureCache();
+    if (!Object.prototype.hasOwnProperty.call(mapObj, key)) return false;
+    delete mapObj[key];
+    this._writeDiskMap(mapObj);
+    return true;
+  }
+
+  async pruneExpired(nowMs = Date.now()) {
+    const refNow = Number(nowMs);
+    const mapObj = this._ensureCache();
+    const removed = [];
+    for (const [k, rec] of Object.entries(mapObj)) {
+      if (!rec || Number(rec.expiresAtMs || 0) <= refNow) {
+        delete mapObj[k];
+        removed.push(k);
+      }
+    }
+    if (removed.length > 0) {
+      this._writeDiskMap(mapObj);
+    }
+    return removed;
+  }
+
+  async close() {}
+}
+
+function isPidAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (err) {
+    if (err && err.code === 'EPERM') return true;
+    return false;
+  }
+}
+
+/**
+ * Cross-instance wallet-scoped lockfile with PID liveness check + heartbeat lease TTL.
+ * Prevents two uncoordinated solver processes from sharing the same wallet file simultaneously,
+ * while safely reclaiming stale lockfiles left behind after an abrupt crash/SIGKILL.
+ */
+class WalletScopedLock {
+  constructor({
+    lockFilePath = null,
+    stateDir = null,
+    scopeKey = null,
+    walletFilePath = null,
+    solverId = null,
+    wallets = {},
+    solverSourceAddresses = {},
+    leaseTtlMs = 30_000,
+    heartbeatMs = 10_000,
+    nowFn = () => Date.now(),
+    isPidAliveFn = isPidAlive,
+    hostname = os.hostname(),
+    pid = process.pid,
+    mode = 0o600,
+    dirMode = 0o700,
+    logger = () => {},
+  } = {}) {
+    this.solverId = solverId ? String(solverId) : null;
+    this.scopeKey = scopeKey || computeSolverWalletScopeKey({
+      solverId: this.solverId,
+      wallets,
+      solverSourceAddresses,
+      walletFilePath,
+    });
+    if (lockFilePath) {
+      this.lockFilePath = path.resolve(lockFilePath);
+    } else if (stateDir) {
+      this.lockFilePath = path.join(path.resolve(stateDir), `solver-wallet-${this.scopeKey}.lock`);
+    } else if (walletFilePath) {
+      this.lockFilePath = path.join(path.dirname(path.resolve(walletFilePath)), `solver-wallet-${this.scopeKey}.lock`);
+    } else {
+      this.lockFilePath = path.join(os.tmpdir(), `superdex-solver-wallet-${this.scopeKey}.lock`);
+    }
+    this.instanceId = crypto.randomBytes(12).toString('hex');
+    this.leaseTtlMs = Math.max(2_000, Number(leaseTtlMs || 30_000));
+    this.heartbeatMs = Math.max(500, Math.min(Math.floor(this.leaseTtlMs / 2), Number(heartbeatMs || 10_000)));
+    this.nowFn = typeof nowFn === 'function' ? nowFn : () => Date.now();
+    this.isPidAliveFn = typeof isPidAliveFn === 'function' ? isPidAliveFn : isPidAlive;
+    this.hostname = String(hostname || os.hostname());
+    this.pid = Number(pid || process.pid);
+    this.mode = mode;
+    this.dirMode = dirMode;
+    this.logger = logger;
+
+    this._acquired = false;
+    this._acquiredAtMs = null;
+    this._heartbeatTimer = null;
+    this._onProcessExit = () => {
+      try {
+        this.release();
+      } catch {
+        // ignore exit cleanup errors
+      }
+    };
+  }
+
+  _buildPayload(nowMs) {
+    return {
+      version: 1,
+      scopeKey: this.scopeKey,
+      solverId: this.solverId,
+      instanceId: this.instanceId,
+      pid: this.pid,
+      hostname: this.hostname,
+      acquiredAtMs: this._acquiredAtMs || nowMs,
+      heartbeatAtMs: nowMs,
+      leaseTtlMs: this.leaseTtlMs,
+    };
+  }
+
+  _readLockRecord() {
+    try {
+      const raw = fs.readFileSync(this.lockFilePath, 'utf8');
+      if (!raw || !raw.trim()) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return { _missing: true };
+      return null;
+    }
+  }
+
+  _isLockRecordAlive(rec, nowMs) {
+    if (!rec || typeof rec !== 'object' || rec._missing) return false;
+    const leaseMs = Math.max(1000, Number(rec.leaseTtlMs || this.leaseTtlMs));
+    const lastBeat = Number(rec.heartbeatAtMs || rec.acquiredAtMs || 0);
+    if (!Number.isFinite(lastBeat) || lastBeat + leaseMs <= nowMs) {
+      return false;
+    }
+    if (rec.hostname && rec.hostname === this.hostname && Number.isInteger(rec.pid) && rec.pid > 0) {
+      if (!this.isPidAliveFn(rec.pid)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  _startHeartbeat() {
+    if (this._heartbeatTimer) clearInterval(this._heartbeatTimer);
+    this._heartbeatTimer = setInterval(() => {
+      try {
+        this.renew();
+      } catch (err) {
+        this.logger(`[wallet-lock] Lease renewal warning for ${this.lockFilePath}: ${err?.message || err}`);
+      }
+    }, this.heartbeatMs);
+    if (typeof this._heartbeatTimer.unref === 'function') {
+      this._heartbeatTimer.unref();
+    }
+    process.once('exit', this._onProcessExit);
+  }
+
+  acquire() {
+    if (this._acquired) {
+      return this._buildPayload(Number(this.nowFn()));
+    }
+    const dir = path.dirname(this.lockFilePath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true, mode: this.dirMode });
+      try {
+        fs.chmodSync(dir, this.dirMode);
+      } catch {
+        // ignore
+      }
+    }
+
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const nowMs = Number(this.nowFn());
+      this._acquiredAtMs = nowMs;
+      const payload = this._buildPayload(nowMs);
+      const serialized = JSON.stringify(payload, null, 2) + '\n';
+      try {
+        const fd = fs.openSync(this.lockFilePath, 'wx', this.mode);
+        try {
+          fs.writeFileSync(fd, serialized, 'utf8');
+        } finally {
+          fs.closeSync(fd);
+        }
+        try {
+          fs.chmodSync(this.lockFilePath, this.mode);
+        } catch {
+          // ignore
+        }
+        const check = this._readLockRecord();
+        if (check && !check._missing && check.instanceId === this.instanceId) {
+          this._acquired = true;
+          this._startHeartbeat();
+          return payload;
+        }
+      } catch (err) {
+        if (!err || err.code !== 'EEXIST') {
+          throw err;
+        }
+        const existing = this._readLockRecord();
+        if (existing && existing._missing) {
+          continue;
+        }
+        if (this._isLockRecordAlive(existing, nowMs)) {
+          const lockErr = new Error(
+            `Solver wallet scope ${this.scopeKey} is already locked by pid=${existing.pid} ` +
+            `host=${existing.hostname || 'unknown'} instance=${existing.instanceId || 'unknown'} ` +
+            `(lockfile=${this.lockFilePath}). Do not run two uncoordinated solver processes against ` +
+            `the same wallet file — run one FederatedSolverMesh across multiple clusters or use a ` +
+            `coordinated shared reservationStore.`
+          );
+          lockErr.code = 'SOLVER_WALLET_LOCKED';
+          lockErr.lockInfo = existing;
+          lockErr.lockFilePath = this.lockFilePath;
+          throw lockErr;
+        }
+        // Stale lockfile (dead PID or expired lease): verify unchanged before unlinking so we don't clobber a racing winner
+        const recheck = this._readLockRecord();
+        if (recheck && recheck._missing) continue;
+        const stillSameStale =
+          (!existing && !recheck) ||
+          (existing && recheck &&
+            existing.instanceId === recheck.instanceId &&
+            existing.heartbeatAtMs === recheck.heartbeatAtMs);
+        if (stillSameStale) {
+          try {
+            fs.unlinkSync(this.lockFilePath);
+            this.logger(
+              `[wallet-lock] Reclaimed stale solver wallet lock ${this.lockFilePath} ` +
+              `(prev pid=${existing?.pid ?? '?'}, host=${existing?.hostname ?? '?'})`
+            );
+          } catch (unlinkErr) {
+            if (!unlinkErr || unlinkErr.code !== 'ENOENT') throw unlinkErr;
+          }
+        }
+      }
+    }
+
+    const raceErr = new Error(`Failed to acquire solver wallet lock after concurrent reclamation attempts: ${this.lockFilePath}`);
+    raceErr.code = 'SOLVER_WALLET_LOCKED';
+    raceErr.lockFilePath = this.lockFilePath;
+    throw raceErr;
+  }
+
+  renew() {
+    if (!this._acquired) return false;
+    const existing = this._readLockRecord();
+    if (!existing || existing._missing || existing.instanceId !== this.instanceId) {
+      this._acquired = false;
+      if (this._heartbeatTimer) {
+        clearInterval(this._heartbeatTimer);
+        this._heartbeatTimer = null;
+      }
+      return false;
+    }
+    const payload = this._buildPayload(Number(this.nowFn()));
+    const tmpPath = `${this.lockFilePath}.${this.instanceId}.renew.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2) + '\n', { encoding: 'utf8', mode: this.mode });
+    try {
+      fs.chmodSync(tmpPath, this.mode);
+    } catch {
+      // ignore
+    }
+    fs.renameSync(tmpPath, this.lockFilePath);
+    try {
+      fs.chmodSync(this.lockFilePath, this.mode);
+    } catch {
+      // ignore
+    }
+    return true;
+  }
+
+  release() {
+    if (this._heartbeatTimer) {
+      clearInterval(this._heartbeatTimer);
+      this._heartbeatTimer = null;
+    }
+    try {
+      process.removeListener('exit', this._onProcessExit);
+    } catch {
+      // ignore
+    }
+    if (!this._acquired) return false;
+    this._acquired = false;
+    const existing = this._readLockRecord();
+    if (existing && !existing._missing && existing.instanceId === this.instanceId) {
+      try {
+        fs.unlinkSync(this.lockFilePath);
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') throw err;
+      }
+      return true;
+    }
+    return false;
+  }
 }
 
 class FederatedSolverMesh {
@@ -173,6 +698,12 @@ class FederatedSolverMesh {
     venues = null,
     announceIntervalMs = 60_000,
     nonceStart = 1,
+    reservationStore = null,
+    reservationFilePath = null,
+    stateDir = null,
+    walletFilePath = null,
+    lockedSwapHoldMs = 15 * 60 * 1000,
+    slowChainLockedHoldMs = 30 * 60 * 1000,
     logger = () => {},
   } = {}) {
     if (!secretKeyHex) throw new Error('FederatedSolverMesh requires secretKeyHex');
@@ -239,6 +770,12 @@ class FederatedSolverMesh {
       deliveryFeeBufferByAsset: this.deliveryFeeBufferByAsset,
       minEdgeBps: Number(this.minEdgeBps),
       maxIntentAtomicByAsset: this.maxIntentAtomicByAsset,
+      reservationStore,
+      reservationFilePath,
+      stateDir,
+      walletFilePath,
+      lockedSwapHoldMs,
+      slowChainLockedHoldMs,
       logger: this.logger,
     });
   }
@@ -433,6 +970,13 @@ class FederatedSolverMesh {
     ]);
     const currentRound = Number(statusRes?.lastRound ?? 0);
     const allIntents = Array.isArray(rfqRes?.intents) ? rfqRes.intents : [];
+    if (this.quoteResponder) {
+      await this.quoteResponder.reconcileClusterIntents({
+        clusterId: clusterKey,
+        intents: allIntents,
+        solverId: this.trader,
+      });
+    }
     const candidates = allIntents.filter((i) => {
       if (!i) return false;
       if (i.status === 'open') return true;
@@ -564,6 +1108,12 @@ class FederatedSolverMesh {
       const verifyRes = await this._queryCluster(client, { type: 'rfq_intent', intentId: intent.id }).catch(() => null);
       const lockedIntent = verifyRes?.intent || null;
       if (lockedIntent && lockedIntent.winningSolver !== this.trader) {
+        if (intent.quoteId && this.quoteResponder) {
+          await this.quoteResponder.completeIntentReservation(intent.id, {
+            clusterId: clusterKey,
+            quoteId: intent.quoteId,
+          });
+        }
         actions.push({
           clusterId: clusterKey,
           intentId: intent.id,
@@ -571,6 +1121,13 @@ class FederatedSolverMesh {
           reason: `lost_federated_lock_race:${lockedIntent.winningSolver || 'none'}`,
         });
         continue;
+      }
+
+      if (this.quoteResponder) {
+        await this.quoteResponder.lockReservationForIntent(lockedIntent || intent, {
+          clusterId: clusterKey,
+          promisedAmountOut,
+        });
       }
 
       let sourceRes = null;
@@ -637,8 +1194,13 @@ class FederatedSolverMesh {
       if (delivery.senderAccountId) claimPayload.senderAccountId = delivery.senderAccountId;
 
       const submitRes = await this._submitCluster(client, clusterKey, claimPayload);
-      if (intent.quoteId && this.quoteResponder) {
-        this.quoteResponder.releaseReservation(intent.quoteId);
+      if (this.quoteResponder) {
+        await this.quoteResponder.markDeliverySubmitted(intent.id, {
+          clusterId: clusterKey,
+          quoteId: intent.quoteId || null,
+          txid: delivery.txid,
+          outputAsset: intent.outputAsset,
+        });
       }
       this.logger(
         `[federation-mesh] Delivered ${intent.id} on ${clusterKey} (${intent.inputAsset}->${intent.outputAsset}) via ${best.venue} tx=${delivery.txid}`
@@ -712,6 +1274,13 @@ class SolverQuoteResponder {
     waitMs = 3500,
     maxIssuedQuotes = 256,
     routeCacheTtlMs = 2000,
+    reservationStore = null,
+    reservationFilePath = null,
+    stateDir = null,
+    walletFilePath = null,
+    scopeKey = null,
+    lockedSwapHoldMs = 15 * 60 * 1000,
+    slowChainLockedHoldMs = 30 * 60 * 1000,
     nowFn = () => Date.now(),
     logger = () => {},
   } = {}) {
@@ -741,22 +1310,178 @@ class SolverQuoteResponder {
     this.waitMs = Math.max(250, Math.min(5000, Number(waitMs || 3500)));
     this.maxIssuedQuotes = Math.max(16, Number(maxIssuedQuotes || 256));
     this.routeCacheTtlMs = Math.max(0, Number(routeCacheTtlMs ?? 2000));
+    this.lockedSwapHoldMs = Math.max(60_000, Number(lockedSwapHoldMs || 15 * 60 * 1000));
+    this.slowChainLockedHoldMs = Math.max(this.lockedSwapHoldMs, Number(slowChainLockedHoldMs || 30 * 60 * 1000));
     this.nowFn = typeof nowFn === 'function' ? nowFn : () => Date.now();
     this.logger = logger;
 
+    this.scopeKey = scopeKey || computeSolverWalletScopeKey({
+      solverId: this.solverId,
+      wallets: this.wallets,
+      solverSourceAddresses: this.solverSourceAddresses,
+      walletFilePath,
+    });
+    if (reservationStore) {
+      this.reservationStore = reservationStore;
+      this.reservationFilePath = reservationStore.filePath || null;
+    } else if (reservationFilePath) {
+      this.reservationFilePath = path.resolve(reservationFilePath);
+      this.reservationStore = new AtomicFileReservationStore({
+        filePath: this.reservationFilePath,
+        scopeKey: this.scopeKey,
+        solverId: this.solverId,
+        logger: this.logger,
+      });
+    } else if (stateDir) {
+      this.reservationFilePath = path.join(path.resolve(stateDir), `solver-reservations-${this.scopeKey}.json`);
+      this.reservationStore = new AtomicFileReservationStore({
+        filePath: this.reservationFilePath,
+        scopeKey: this.scopeKey,
+        solverId: this.solverId,
+        logger: this.logger,
+      });
+    } else {
+      this.reservationFilePath = null;
+      this.reservationStore = new InMemoryReservationStore();
+    }
+
     this.issuedQuotes = new Map();
     this.activeReservations = new Map();
+    this._intentToReservationKey = new Map();
     this._inventoryCache = new Map();
     this._routeCache = new Map();
     this._reserveLock = Promise.resolve();
+    this._storeOpTail = Promise.resolve();
+    this._initialized = false;
+    this._initPromise = null;
     this._peerUrls = new Set();
     this._activeLoops = new Map();
     this._running = false;
     this.setPeerUrls(peerUrls);
   }
 
+  _enqueueStoreOp(fn) {
+    const run = this._storeOpTail.then(fn, fn);
+    this._storeOpTail = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  async flush() {
+    await this._reserveLock;
+    await this._storeOpTail;
+  }
+
+  _intentIndexKey(intentId, clusterId = null) {
+    return `${clusterId ? String(clusterId) : ''}:${String(intentId || '')}`;
+  }
+
+  _indexReservation(rec) {
+    if (!rec || !rec.intentId) return;
+    this._intentToReservationKey.set(this._intentIndexKey(rec.intentId, rec.clusterId), rec.quoteId);
+    this._intentToReservationKey.set(this._intentIndexKey(rec.intentId, null), rec.quoteId);
+  }
+
+  _unindexReservation(rec) {
+    if (!rec || !rec.intentId) return;
+    const exact = this._intentIndexKey(rec.intentId, rec.clusterId);
+    if (this._intentToReservationKey.get(exact) === rec.quoteId) {
+      this._intentToReservationKey.delete(exact);
+    }
+    const bare = this._intentIndexKey(rec.intentId, null);
+    if (this._intentToReservationKey.get(bare) === rec.quoteId) {
+      this._intentToReservationKey.delete(bare);
+    }
+  }
+
+  _findReservationKeyForIntent(intentId, clusterId = null, quoteId = null) {
+    if (quoteId && this.activeReservations.has(quoteId)) return quoteId;
+    if (intentId) {
+      const exact = this._intentToReservationKey.get(this._intentIndexKey(intentId, clusterId));
+      if (exact && this.activeReservations.has(exact)) return exact;
+      const bare = this._intentToReservationKey.get(this._intentIndexKey(intentId, null));
+      if (bare && this.activeReservations.has(bare)) return bare;
+      for (const [k, rec] of this.activeReservations.entries()) {
+        if (rec?.intentId === intentId && (!clusterId || !rec.clusterId || rec.clusterId === clusterId)) {
+          return k;
+        }
+      }
+    }
+    return null;
+  }
+
+  _holdTtlForAsset(outputAsset, overrideMs = null) {
+    if (overrideMs !== null && overrideMs !== undefined && Number.isFinite(Number(overrideMs)) && Number(overrideMs) > 0) {
+      return Number(overrideMs);
+    }
+    const chain = this._chainForAsset(outputAsset);
+    return SLOW_FINALITY_CHAINS.has(chain) ? this.slowChainLockedHoldMs : this.lockedSwapHoldMs;
+  }
+
+  async _syncFromStore(nowMs = Number(this.nowFn())) {
+    const rawLoaded = await this.reservationStore.loadAll();
+    const list = Array.isArray(rawLoaded)
+      ? rawLoaded
+      : (rawLoaded && typeof rawLoaded === 'object' ? Object.values(rawLoaded) : []);
+    this.activeReservations.clear();
+    this._intentToReservationKey.clear();
+    let expiredCount = 0;
+    for (const item of list) {
+      const rec = cloneReservationRecord(item);
+      if (!rec || !rec.quoteId) continue;
+      if (Number(rec.expiresAtMs || 0) <= nowMs) {
+        expiredCount += 1;
+        continue;
+      }
+      this.activeReservations.set(rec.quoteId, rec);
+      this._indexReservation(rec);
+    }
+    if (expiredCount > 0) {
+      if (typeof this.reservationStore.pruneExpired === 'function') {
+        await this.reservationStore.pruneExpired(nowMs);
+      } else {
+        for (const item of list) {
+          if (item?.quoteId && Number(item.expiresAtMs || 0) <= nowMs) {
+            await this.reservationStore.remove(item.quoteId);
+          }
+        }
+      }
+    }
+    return { loaded: this.activeReservations.size, pruned: expiredCount };
+  }
+
+  async init() {
+    if (this._initialized) return { loaded: this.activeReservations.size, pruned: 0 };
+    if (!this._initPromise) {
+      this._initPromise = (async () => {
+        const res = await this._syncFromStore(Number(this.nowFn()));
+        this._initialized = true;
+        return res;
+      })().catch((err) => {
+        this._initPromise = null;
+        throw err;
+      });
+    }
+    return this._initPromise;
+  }
+
   _withReserveLock(fn) {
-    const run = this._reserveLock.then(fn, fn);
+    const run = this._reserveLock.then(async () => {
+      if (!this._initialized) {
+        await this.init();
+      }
+      if (this.reservationStore?.shared === true) {
+        await this._syncFromStore(Number(this.nowFn()));
+      }
+      return fn();
+    }, async () => {
+      if (!this._initialized) {
+        await this.init();
+      }
+      if (this.reservationStore?.shared === true) {
+        await this._syncFromStore(Number(this.nowFn()));
+      }
+      return fn();
+    });
     this._reserveLock = run.then(() => undefined, () => undefined);
     return run;
   }
@@ -773,11 +1498,42 @@ class SolverQuoteResponder {
 
   pruneExpiredReservations(nowMs = this.nowFn()) {
     const refNow = Number(nowMs);
+    const removed = [];
     for (const [qId, rec] of this.activeReservations.entries()) {
       if (!rec || Number(rec.expiresAtMs || 0) <= refNow) {
         this.activeReservations.delete(qId);
+        this._unindexReservation(rec);
+        removed.push(qId);
       }
     }
+    if (removed.length > 0 && typeof this.reservationStore?.pruneExpired === 'function') {
+      this._enqueueStoreOp(() => this.reservationStore.pruneExpired(refNow)).catch((err) => {
+        this.logger(`[quote-responder] Reservation prune persist warning: ${err?.message || err}`);
+      });
+    }
+    return removed;
+  }
+
+  async _pruneExpiredPersist(nowMs = Number(this.nowFn())) {
+    const refNow = Number(nowMs);
+    const removed = [];
+    for (const [qId, rec] of this.activeReservations.entries()) {
+      if (!rec || Number(rec.expiresAtMs || 0) <= refNow) {
+        this.activeReservations.delete(qId);
+        this._unindexReservation(rec);
+        removed.push(qId);
+      }
+    }
+    if (removed.length > 0) {
+      if (typeof this.reservationStore.pruneExpired === 'function') {
+        await this.reservationStore.pruneExpired(refNow);
+      } else {
+        for (const qId of removed) {
+          await this.reservationStore.remove(qId);
+        }
+      }
+    }
+    return removed;
   }
 
   getReservedAtomic(asset, nowMs = this.nowFn()) {
@@ -794,13 +1550,20 @@ class SolverQuoteResponder {
   getReservationSummary(nowMs = this.nowFn()) {
     this.pruneExpiredReservations(nowMs);
     const reservedByAsset = {};
+    let lockedCount = 0;
+    let deliverySubmittedCount = 0;
     for (const rec of this.activeReservations.values()) {
+      if (rec.status === 'locked') lockedCount += 1;
+      else if (rec.status === 'delivery_submitted') deliverySubmittedCount += 1;
       for (const [asset, amtStr] of Object.entries(rec.amountsByAsset || {})) {
         reservedByAsset[asset] = (BigInt(reservedByAsset[asset] || '0') + BigInt(amtStr || '0')).toString();
       }
     }
     return {
+      scopeKey: this.scopeKey,
       activeQuotesCount: this.activeReservations.size,
+      lockedSwapsCount: lockedCount,
+      deliverySubmittedCount,
       reservedByAsset,
     };
   }
@@ -809,10 +1572,240 @@ class SolverQuoteResponder {
     const rec = this.activeReservations.get(quoteId);
     if (!rec) return false;
     this.activeReservations.delete(quoteId);
+    this._unindexReservation(rec);
     for (const asset of Object.keys(rec.amountsByAsset || {})) {
       this._inventoryCache.delete(asset);
     }
+    this._enqueueStoreOp(() => this.reservationStore.remove(quoteId)).catch((err) => {
+      this.logger(`[quote-responder] Reservation remove persist warning: ${err?.message || err}`);
+    });
     return true;
+  }
+
+  async lockReservationForIntent(intent, { clusterId = null, promisedAmountOut = null, holdTtlMs = null } = {}) {
+    if (!intent || !intent.id) return null;
+    return this._withReserveLock(async () => {
+      const nowMs = Number(this.nowFn());
+      const resolvedCluster = clusterId || intent.clusterId || this.clusterId || null;
+      const existingKey = this._findReservationKeyForIntent(intent.id, resolvedCluster, intent.quoteId || null);
+      const existing = existingKey ? this.activeReservations.get(existingKey) : null;
+      const key = existingKey || intent.quoteId || `intent:${resolvedCluster || 'local'}:${intent.id}`;
+      const outputAsset = String(intent.outputAsset || existing?.outputAsset || '').trim().toUpperCase();
+      const inputAsset = String(intent.inputAsset || existing?.inputAsset || '').trim().toUpperCase();
+      const outAmt = promisedAmountOut ?? intent.promisedAmountOut ?? intent.minAmountOut ?? null;
+
+      let amountsByAsset = existing?.amountsByAsset ? { ...existing.amountsByAsset } : {};
+      if (outputAsset && outAmt !== null && outAmt !== undefined) {
+        const req = this.computeRequiredInventory({
+          outputAsset,
+          guaranteedOutAtomic: outAmt,
+          activateXahAccount: Boolean(intent.activateXahAccount),
+        });
+        amountsByAsset = {};
+        for (const [asset, amtBig] of Object.entries(req)) {
+          amountsByAsset[asset] = amtBig.toString();
+        }
+      }
+
+      const holdMs = this._holdTtlForAsset(outputAsset, holdTtlMs);
+      const rec = cloneReservationRecord({
+        quoteId: key,
+        status: existing?.status === 'delivery_submitted' ? 'delivery_submitted' : 'locked',
+        intentId: intent.id,
+        clusterId: resolvedCluster || existing?.clusterId || null,
+        deliveryTxid: existing?.deliveryTxid || null,
+        createdAtMs: existing?.createdAtMs || nowMs,
+        updatedAtMs: nowMs,
+        expiresAtMs: Math.max(Number(existing?.expiresAtMs || 0), nowMs + holdMs),
+        inputAsset,
+        outputAsset,
+        amountsByAsset,
+      });
+      this.activeReservations.set(key, rec);
+      this._indexReservation(rec);
+      for (const asset of Object.keys(rec.amountsByAsset || {})) {
+        this._inventoryCache.delete(asset);
+      }
+      await this.reservationStore.upsert(rec);
+      return cloneReservationRecord(rec);
+    });
+  }
+
+  async markDeliverySubmitted(intentId, { clusterId = null, quoteId = null, txid = null, outputAsset = null, holdTtlMs = null } = {}) {
+    if (!intentId && !quoteId) return null;
+    return this._withReserveLock(async () => {
+      const nowMs = Number(this.nowFn());
+      const key = this._findReservationKeyForIntent(intentId, clusterId, quoteId);
+      if (!key) return null;
+      const existing = this.activeReservations.get(key);
+      if (!existing) return null;
+      const outAsset = String(outputAsset || existing.outputAsset || '').trim().toUpperCase();
+      const holdMs = this._holdTtlForAsset(outAsset, holdTtlMs);
+      const rec = cloneReservationRecord({
+        ...existing,
+        status: 'delivery_submitted',
+        intentId: intentId || existing.intentId,
+        clusterId: clusterId || existing.clusterId,
+        deliveryTxid: txid || existing.deliveryTxid || null,
+        updatedAtMs: nowMs,
+        expiresAtMs: Math.max(Number(existing.expiresAtMs || 0), nowMs + holdMs),
+      });
+      this.activeReservations.set(key, rec);
+      this._indexReservation(rec);
+      for (const asset of Object.keys(rec.amountsByAsset || {})) {
+        this._inventoryCache.delete(asset);
+      }
+      await this.reservationStore.upsert(rec);
+      return cloneReservationRecord(rec);
+    });
+  }
+
+  async completeIntentReservation(intentId, { clusterId = null, quoteId = null } = {}) {
+    if (!intentId && !quoteId) return false;
+    return this._withReserveLock(async () => {
+      const key = this._findReservationKeyForIntent(intentId, clusterId, quoteId);
+      if (!key) return false;
+      const rec = this.activeReservations.get(key);
+      if (!rec) return false;
+      this.activeReservations.delete(key);
+      this._unindexReservation(rec);
+      for (const asset of Object.keys(rec.amountsByAsset || {})) {
+        this._inventoryCache.delete(asset);
+      }
+      await this.reservationStore.remove(key);
+      return true;
+    });
+  }
+
+  async reconcileClusterIntents({
+    clusterId = null,
+    intents = [],
+    solverId = this.solverId,
+    holdTtlMs = null,
+  } = {}) {
+    return this._withReserveLock(async () => {
+      const nowMs = Number(this.nowFn());
+      const prunedIds = await this._pruneExpiredPersist(nowMs);
+      const stats = {
+        kept: 0,
+        extended: 0,
+        adopted: 0,
+        released: 0,
+        pruned: prunedIds.length,
+      };
+      const list = Array.isArray(intents) ? intents : [];
+      const byIntentId = new Map();
+      const byQuoteId = new Map();
+      for (const it of list) {
+        if (!it || !it.id) continue;
+        byIntentId.set(it.id, it);
+        if (it.quoteId) byQuoteId.set(it.quoteId, it);
+      }
+
+      const toRemove = [];
+      const toUpsert = [];
+
+      for (const [key, rec] of this.activeReservations.entries()) {
+        const matchesCluster = !clusterId || !rec.clusterId || rec.clusterId === clusterId;
+        if (!matchesCluster) continue;
+        const intent = (rec.intentId && byIntentId.get(rec.intentId)) || byQuoteId.get(key) || null;
+        if (!intent) continue;
+
+        const isTerminal = TERMINAL_INTENT_STATUSES.has(String(intent.status || '').toLowerCase());
+        const outbid = Boolean(intent.winningSolver && intent.winningSolver !== solverId);
+        if (isTerminal || outbid) {
+          toRemove.push({ key, rec });
+          continue;
+        }
+        const isOurActive =
+          (intent.status === 'locked' || intent.status === 'delivery_submitted') &&
+          intent.winningSolver === solverId;
+        if (isOurActive) {
+          const holdMs = this._holdTtlForAsset(intent.outputAsset || rec.outputAsset, holdTtlMs);
+          const nextExpiry = Math.max(Number(rec.expiresAtMs || 0), nowMs + holdMs);
+          const needsUpdate =
+            rec.status !== intent.status ||
+            rec.intentId !== intent.id ||
+            (clusterId && rec.clusterId !== clusterId) ||
+            nextExpiry > Number(rec.expiresAtMs || 0);
+          if (needsUpdate) {
+            const updated = cloneReservationRecord({
+              ...rec,
+              status: intent.status,
+              intentId: intent.id,
+              clusterId: clusterId || rec.clusterId || null,
+              deliveryTxid: intent.deliveryTxid || rec.deliveryTxid || null,
+              updatedAtMs: nowMs,
+              expiresAtMs: nextExpiry,
+            });
+            toUpsert.push({ key, rec: updated });
+            stats.extended += 1;
+          } else {
+            stats.kept += 1;
+          }
+        }
+      }
+
+      for (const { key, rec } of toRemove) {
+        this.activeReservations.delete(key);
+        this._unindexReservation(rec);
+        for (const asset of Object.keys(rec.amountsByAsset || {})) {
+          this._inventoryCache.delete(asset);
+        }
+        await this.reservationStore.remove(key);
+        stats.released += 1;
+      }
+
+      for (const { key, rec } of toUpsert) {
+        this.activeReservations.set(key, rec);
+        this._indexReservation(rec);
+        await this.reservationStore.upsert(rec);
+      }
+
+      // Adopt any active locked/delivery_submitted intent owned by this solver not yet tracked (e.g. crash recovery)
+      for (const intent of list) {
+        if (!intent || !intent.id) continue;
+        if (intent.winningSolver !== solverId) continue;
+        if (intent.status !== 'locked' && intent.status !== 'delivery_submitted') continue;
+        const existingKey = this._findReservationKeyForIntent(intent.id, clusterId, intent.quoteId || null);
+        if (existingKey) continue;
+        const outAmt = intent.promisedAmountOut ?? intent.minAmountOut;
+        if (!intent.outputAsset || outAmt === undefined || outAmt === null) continue;
+        const req = this.computeRequiredInventory({
+          outputAsset: intent.outputAsset,
+          guaranteedOutAtomic: outAmt,
+          activateXahAccount: Boolean(intent.activateXahAccount),
+        });
+        const amountsByAsset = {};
+        for (const [asset, amtBig] of Object.entries(req)) {
+          amountsByAsset[asset] = amtBig.toString();
+        }
+        const holdMs = this._holdTtlForAsset(intent.outputAsset, holdTtlMs);
+        const key = intent.quoteId || `intent:${clusterId || 'local'}:${intent.id}`;
+        const adopted = cloneReservationRecord({
+          quoteId: key,
+          status: intent.status,
+          intentId: intent.id,
+          clusterId: clusterId || this.clusterId || null,
+          deliveryTxid: intent.deliveryTxid || null,
+          createdAtMs: nowMs,
+          updatedAtMs: nowMs,
+          expiresAtMs: nowMs + holdMs,
+          inputAsset: intent.inputAsset || '',
+          outputAsset: intent.outputAsset,
+          amountsByAsset,
+        });
+        this.activeReservations.set(key, adopted);
+        this._indexReservation(adopted);
+        for (const asset of Object.keys(adopted.amountsByAsset || {})) {
+          this._inventoryCache.delete(asset);
+        }
+        await this.reservationStore.upsert(adopted);
+        stats.adopted += 1;
+      }
+
+      return stats;
+    });
   }
 
   computeRequiredInventory({ outputAsset, guaranteedOutAtomic, activateXahAccount = false }) {
@@ -965,7 +1958,7 @@ class SolverQuoteResponder {
 
     return this._withReserveLock(async () => {
       const nowMs = Number(this.nowFn());
-      this.pruneExpiredReservations(nowMs);
+      await this._pruneExpiredPersist(nowMs);
 
       let requiredByAsset = null;
       if (this.requireSpendableInventory) {
@@ -1018,14 +2011,21 @@ class SolverQuoteResponder {
         for (const [asset, amtBig] of Object.entries(requiredByAsset)) {
           amountsByAsset[asset] = amtBig.toString();
         }
-        this.activeReservations.set(signed.quoteId, {
+        const rec = cloneReservationRecord({
           quoteId: signed.quoteId,
+          status: 'quoted',
+          intentId: null,
+          clusterId: signed.clusterId || null,
+          deliveryTxid: null,
           createdAtMs: nowMs,
+          updatedAtMs: nowMs,
           expiresAtMs: signed.expiresAtMs,
           inputAsset,
           outputAsset,
           amountsByAsset,
         });
+        this.activeReservations.set(signed.quoteId, rec);
+        await this.reservationStore.upsert(rec);
       }
 
       if (this.issuedQuotes.size >= this.maxIssuedQuotes) {
@@ -1102,6 +2102,9 @@ class SolverQuoteResponder {
   start() {
     if (this._running) return this;
     this._running = true;
+    this.init().catch((err) => {
+      this.logger(`[quote-responder] Reservation store startup hydrate warning: ${err?.message || err}`);
+    });
     for (const base of this._peerUrls) {
       this._spawnPeerLoop(base);
     }
@@ -1114,6 +2117,9 @@ class SolverQuoteResponder {
       if (loopState.timer) clearTimeout(loopState.timer);
     }
     this._activeLoops.clear();
+    if (typeof this.reservationStore?.close === 'function') {
+      Promise.resolve(this.reservationStore.close()).catch(() => {});
+    }
   }
 }
 
@@ -1121,6 +2127,11 @@ module.exports = {
   signFederationAnnouncement,
   verifyFederationAnnouncement,
   normalizePeerUrl,
+  computeSolverWalletScopeKey,
+  InMemoryReservationStore,
+  AtomicFileReservationStore,
+  WalletScopedLock,
+  isPidAlive,
   SolverQuoteResponder,
   FederatedSolverMesh,
   signExecutableSolverQuote,

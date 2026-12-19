@@ -320,6 +320,8 @@
   let railsDrawerOpen = false;
   let selectedPair = 'BTC/USDC_SOL';
   let engineState = null;
+  let sandboxEngineState = null;
+  let liveEngineState = null;
   let savedXmrBackup = null;
   let tapeEvents = [];
   let modalSide = 'from';
@@ -332,6 +334,7 @@
   let lowerBookTab = 'book'; // 'book' | 'trades' | 'pools'
   let obLayout = 'split'; // 'split' | 'stacked'
   let recentTradesByPair = {};
+  let liveTradesByPair = {};
   const customTokenTrades = {};
   let lastChartSeries = null;
   let lastDepthGeom = null;
@@ -388,7 +391,18 @@
   const decOf = (asset) => amounts.getAssetDecimals(SANDBOX_CONFIG, asset);
   const toAtomic = (decStr, asset) => amounts.parseDecimalToAtomic(String(decStr), decOf(asset), { truncate: true });
   const tickerOf = (asset) => Icons.DISPLAY_TICKER[asset] || asset;
-  const getUsdPrice = (asset) => liveUsdPrices[asset] || SEED_USD_PRICES[asset] || 0;
+  const getUsdPrice = (asset) => {
+    if (currentMode === 'live') {
+      const px = liveSpotPricesMap[asset];
+      return Number.isFinite(px) && px > 0 ? px : 0;
+    }
+    return liveUsdPrices[asset] || SEED_USD_PRICES[asset] || 0;
+  };
+  const safeCrossSpot = (baseAsset, quoteAsset) => {
+    const b = getUsdPrice(baseAsset);
+    const q = getUsdPrice(quoteAsset);
+    return b > 0 && q > 0 ? b / q : 0;
+  };
 
   // -------------------------------------------------------------------------
   // 1:1 Uniswap 24-Currency FX Engine & 14-Language i18n Engine (Zero Emojis)
@@ -715,6 +729,8 @@
     const c = curInfo();
     const px = getUsdPrice(asset);
     const rawNum = Number(amounts.formatAtomicToDecimal(atomic, decOf(asset)));
+    if (!Number.isFinite(rawNum) || rawNum <= 0) return fmtFiatZero(false);
+    if (currentMode === 'live' && (!Number.isFinite(px) || px <= 0)) return '—';
     const val = rawNum * px * c.rate;
     if (!Number.isFinite(val) || val <= 0) return fmtFiatZero(false);
     if (c.zeroDec) {
@@ -728,6 +744,7 @@
 
   function fmtTokenUsdPrice(num) {
     const c = curInfo();
+    if (currentMode === 'live' && (!Number.isFinite(Number(num)) || Number(num) <= 0)) return '—';
     const val = Number(num) * c.rate;
     if (!Number.isFinite(val) || val <= 0) return fmtFiatZero(true);
     if (c.zeroDec) {
@@ -791,6 +808,28 @@
   }
 
   function deriveLiveUsdPrices(state) {
+    const now = Date.now();
+    if (currentMode === 'live') {
+      for (const sym of Object.keys(SEED_USD_PRICES)) {
+        const oldPx = Number.isFinite(liveUsdPrices[sym]) ? liveUsdPrices[sym] : 0;
+        const liveFeedPx = Number.isFinite(liveSpotPricesMap[sym]) && liveSpotPricesMap[sym] > 0
+          ? liveSpotPricesMap[sym]
+          : 0;
+        prevUsdPrices[sym] = oldPx;
+        liveUsdPrices[sym] = liveFeedPx;
+        if (liveFeedPx > 0 && oldPx > 0 && Math.abs(liveFeedPx - oldPx) / Math.max(oldPx, 1e-9) > 1e-6) {
+          tokenPriceDir[sym] = liveFeedPx > oldPx ? 1 : -1;
+        } else {
+          tokenPriceDir[sym] = 0;
+        }
+        if (liveFeedPx > 0) {
+          if (!tokenLiveTicks[sym]) tokenLiveTicks[sym] = [];
+          tokenLiveTicks[sym].push({ px: liveFeedPx, ts: now });
+          if (tokenLiveTicks[sym].length > 24) tokenLiveTicks[sym].shift();
+        }
+      }
+      return;
+    }
     if (!state || !state.pools) return;
     const next = {
       RLUSD: 1.0,
@@ -812,7 +851,6 @@
         }
       }
     }
-    const now = Date.now();
     for (const sym of Object.keys(SEED_USD_PRICES)) {
       const oldPx = liveUsdPrices[sym] || SEED_USD_PRICES[sym];
       const liveFeedPx = liveSpotFeedActive && Number.isFinite(liveSpotPricesMap[sym]) && liveSpotPricesMap[sym] > 0
@@ -834,6 +872,19 @@
     }
   }
 
+  function syncFloatingOrbPrices() {
+    if (!el.floatingOrbs) return;
+    el.floatingOrbs.querySelectorAll('[data-orb-price]').forEach((node) => {
+      const sym = node.dataset.orbPrice;
+      node.textContent = fmtTokenUsdPrice(getUsdPrice(sym));
+    });
+    el.floatingOrbs.querySelectorAll('[data-orb-delta]').forEach((node) => {
+      const sym = node.dataset.orbDelta;
+      const m = getTokenMetrics(sym);
+      node.innerHTML = currentMode === 'live' && !(m.px > 0) ? '—' : renderUniDeltaHtml(m.pct1d);
+    });
+  }
+
   async function pollLiveMarketPrices() {
     try {
       const res = await fetch('/api/l1/live-prices', { cache: 'no-store' });
@@ -846,7 +897,9 @@
         const px = Number(rawPx);
         if (!Number.isFinite(px) || px <= 0) continue;
         liveSpotPricesMap[sym] = px;
-        const oldPx = liveUsdPrices[sym] || SEED_USD_PRICES[sym] || px;
+        const oldPx = currentMode === 'live'
+          ? (liveUsdPrices[sym] || px)
+          : (liveUsdPrices[sym] || SEED_USD_PRICES[sym] || px);
         prevUsdPrices[sym] = oldPx;
         liveUsdPrices[sym] = px;
         if (Math.abs(px - oldPx) / Math.max(oldPx, 1e-9) > 1e-6) {
@@ -861,10 +914,13 @@
         liveSpotFeedActive = true;
         renderSwapPanel();
         renderLandingLiveMarkets();
+        syncFloatingOrbPrices();
         renderBentoVisuals();
         if (activeView === 'explore') {
           if (activeTokenPage) renderTokenDetailPage(activeTokenPage, { animateOdo: false });
           else renderExploreDirectory();
+        } else if (activeView === 'book') {
+          renderOrderbookPanel();
         }
       }
     } catch {
@@ -881,11 +937,69 @@
   }
 
   function fmtNumPrice(num) {
-    if (!Number.isFinite(num) || num <= 0) return '0';
+    if (!Number.isFinite(num) || num <= 0) return currentMode === 'live' ? '—' : '0';
     if (num >= 1000) return num.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     if (num >= 1) return num.toLocaleString(undefined, { minimumFractionDigits: 4, maximumFractionDigits: 4 });
     if (num >= 0.001) return num.toLocaleString(undefined, { minimumFractionDigits: 6, maximumFractionDigits: 6 });
     return num.toLocaleString(undefined, { minimumFractionDigits: 8, maximumFractionDigits: 8 });
+  }
+
+  function initLiveClusterState() {
+    return {
+      version: 1,
+      clusterId: hostedClusterMeta?.clusterId || 'superdex-live',
+      lastRound: Number(hostedClusterMeta?.lastRound || 0),
+      lastTimestampMs: Date.now(),
+      nextOrderSeq: 0,
+      nextIntentSeq: 0,
+      nextStreamSeq: 0,
+      isLiveClusterState: true,
+      vaultAddresses: { ...(hostedClusterMeta?.vaultAddresses || {}) },
+      vaultTotals: {},
+      balances: {},
+      lockedBalances: {},
+      treasuryBalances: { EVR: '0' },
+      orderbooks: {},
+      pools: {},
+      streamingSwaps: [],
+    };
+  }
+
+  function enterLiveMode({ openClusterDrawer = false } = {}) {
+    currentMode = 'live';
+    if (!liveEngineState) liveEngineState = initLiveClusterState();
+    if (hostedClusterMeta?.vaultAddresses) {
+      liveEngineState.vaultAddresses = { ...liveEngineState.vaultAddresses, ...hostedClusterMeta.vaultAddresses };
+    }
+    if (hostedClusterMeta?.clusterId) {
+      liveEngineState.clusterId = hostedClusterMeta.clusterId;
+    }
+    if (hostedClusterMeta?.lastRound) {
+      liveEngineState.lastRound = Number(hostedClusterMeta.lastRound);
+    }
+    engineState = liveEngineState;
+    if (!liveQuoteState.executable && !liveQuoteState.liveMarketQuote) {
+      liveQuoteState.key = '';
+      liveQuoteState.loading = false;
+      liveQuoteState.error = null;
+    }
+    el.modeLive.classList.add('active');
+    el.modeSandbox.classList.remove('active');
+    if (openClusterDrawer) el.clusterDrawer.classList.remove('hidden');
+    deriveLiveUsdPrices(engineState);
+    renderAll();
+    if (!liveSpotFeedActive) pollLiveMarketPrices();
+  }
+
+  function enterSandboxMode() {
+    currentMode = 'sandbox';
+    if (!sandboxEngineState) sandboxEngineState = initSandboxState();
+    engineState = sandboxEngineState;
+    el.modeSandbox.classList.add('active');
+    el.modeLive.classList.remove('active');
+    el.clusterDrawer.classList.add('hidden');
+    deriveLiveUsdPrices(engineState);
+    renderAll();
   }
 
   function fmtCompactUsd(usdVal) {
@@ -1615,6 +1729,7 @@
     liveQuoteState.solverQuotesCount = 0;
     liveQuoteState.error = null;
     renderSwapPanel();
+    if (activeView === 'explore' && activeTokenPage) renderTokenSwapWidget(activeTokenPage);
 
     try {
       const res = await fetch('/api/federation/quote', {
@@ -1662,6 +1777,7 @@
           liveQuoteState.error = data?.reason || 'no_active_solver_quote';
         }
         renderSwapPanel();
+        if (activeView === 'explore' && activeTokenPage) renderTokenSwapWidget(activeTokenPage);
         return liveQuoteState;
       }
     } catch {
@@ -1676,7 +1792,6 @@
           outputAsset: toAsset,
           amountInAtomic: amtIn,
           getDecimals: decOf,
-          getUsdPrice,
           protocolFeeBps: 25,
           activateXahWallet: Boolean(wantActivateXah && toAsset === 'EVR'),
         });
@@ -1705,6 +1820,7 @@
     liveQuoteState.fetchedAtMs = Date.now();
     liveQuoteState.error = 'no_active_solver_quote';
     renderSwapPanel();
+    if (activeView === 'explore' && activeTokenPage) renderTokenSwapWidget(activeTokenPage);
     return liveQuoteState;
   }
 
@@ -1899,7 +2015,20 @@
       }
     }
 
-    // Priority 3: Offline / Pending Fetch Placeholder (explicitly non-executable!)
+    // Live Mode: NEVER compute or display offline deterministic pricing estimates!
+    if (currentMode === 'live') {
+      const isLoading = Boolean(liveQuoteState.loading);
+      return {
+        ok: false,
+        isJitRfq: true,
+        isExecutableSolverQuote: false,
+        quoteLoading: isLoading,
+        quoteOrigin: isLoading ? 'loading_live_quote' : 'unavailable_live',
+        error: isLoading ? 'Fetching executable solver quote...' : 'Executable solver quote required',
+      };
+    }
+
+    // Sandbox Mode Only: Offline / Pending Fetch Placeholder (explicitly non-executable!)
     const res = aggregator.quoteDeterministicMatrix({
       inputAsset: fromAsset,
       outputAsset: toAsset,
@@ -2075,6 +2204,7 @@
     return {
       ok: Boolean(activeQuote && activeQuote.ok),
       empty: false,
+      loading: Boolean(activeQuote?.quoteLoading),
       error: activeQuote?.error || null,
       fromAsset,
       toAsset,
@@ -2305,6 +2435,13 @@
     const count = 42;
     const now = Date.now();
     const { baseAsset, quoteAsset } = amounts.parsePair(pair);
+    const safeSpot = Number.isFinite(spotPrice) && spotPrice > 0 ? spotPrice : 0;
+    if (safeSpot <= 0) {
+      return Array.from({ length: count }, (_, i) => {
+        const ts = new Date(now - (count - 1 - i) * cfg.stepMs);
+        return { idx: i, open: 0, high: 0, low: 0, close: 0, volume: 0, ts, label: i === count - 1 ? 'Now' : cfg.fmt(ts) };
+      });
+    }
     const baseVolRef = (pair.includes('BTC') || pair.includes('USDC_SOL') ? 45_000 : 19_000) / (getUsdPrice(baseAsset) || 1);
 
     if (tf === 'ALL') {
@@ -2312,9 +2449,9 @@
       const qProf = TOKEN_PROFILES[quoteAsset];
       const bAth = bProf?.ath || getUsdPrice(baseAsset);
       const qRef = qProf?.stable ? 1.0 : Math.max(getUsdPrice(quoteAsset), (qProf?.ath || 1) * 0.45);
-      const peakRatio = Math.max(spotPrice * 1.15, bAth / Math.max(qRef, 1e-6));
+      const peakRatio = Math.max(safeSpot * 1.15, bAth / Math.max(qRef, 1e-6));
       const peakIdx = Math.max(6, Math.min(count - 6, Math.round((count - 6) * (bProf?.athPeakFrac || 0.65))));
-      const startRatio = Math.max(spotPrice * 0.18, Math.min(spotPrice * 0.55, peakRatio * 0.12));
+      const startRatio = Math.max(safeSpot * 0.18, Math.min(safeSpot * 0.55, peakRatio * 0.12));
       const out = [];
       let prevC = startRatio;
       for (let i = 0; i < count; i++) {
@@ -2325,11 +2462,11 @@
           target *= 1 + Math.sin(t * Math.PI * 3.2) * 0.14 + (rand() - 0.5) * 0.08;
         } else {
           const t = (i - peakIdx) / (count - 1 - peakIdx);
-          target = peakRatio + (spotPrice - peakRatio) * Math.pow(t, 0.85);
+          target = peakRatio + (safeSpot - peakRatio) * Math.pow(t, 0.85);
           target *= 1 + Math.sin(t * Math.PI * 2.4) * 0.09 + (rand() - 0.5) * 0.06;
         }
         const open = i === 0 ? startRatio : prevC;
-        const close = i === count - 1 ? spotPrice : (i === peakIdx ? peakRatio * 0.985 : Math.max(startRatio * 0.5, Math.min(peakRatio * 0.99, target)));
+        const close = i === count - 1 ? safeSpot : (i === peakIdx ? peakRatio * 0.985 : Math.max(startRatio * 0.5, Math.min(peakRatio * 0.99, target)));
         const high = i === peakIdx ? peakRatio : Math.max(open, close) * (1 + rand() * 0.05);
         const low = Math.min(open, close) * (1 - rand() * 0.05);
         const ts = new Date(now - (count - 1 - i) * cfg.stepMs);
@@ -2358,7 +2495,7 @@
       cur = close;
     }
     // Scale strictly so final close equals live AMM/CLOB spotPrice
-    const scale = spotPrice / (raw[raw.length - 1].close || 1);
+    const scale = safeSpot / (raw[raw.length - 1].close || 1);
     return raw.map((r, i) => {
       const ts = new Date(now - (count - 1 - i) * cfg.stepMs);
       return {
@@ -2366,7 +2503,7 @@
         open: r.open * scale,
         high: r.high * scale,
         low: r.low * scale,
-        close: i === count - 1 ? spotPrice : r.close * scale,
+        close: i === count - 1 ? safeSpot : r.close * scale,
         volume: r.volFactor * baseVolRef,
         ts,
         label: i === count - 1 ? 'Now' : cfg.fmt(ts),
@@ -2715,7 +2852,7 @@
     const { baseAsset, quoteAsset } = amounts.parsePair(pair);
     const spotNum = pool && BigInt(pool.baseReserve) > 0n
       ? priceScaledToNum((BigInt(pool.quoteReserve) * amounts.PRICE_SCALE) / BigInt(pool.baseReserve), pair)
-      : (getUsdPrice(baseAsset) / getUsdPrice(quoteAsset));
+      : safeCrossSpot(baseAsset, quoteAsset);
 
     const bars = buildMarketSeries(pair, chartTimeframe, spotNum);
     lastChartSeries = { pair, tf: chartTimeframe, bars, quoteT: tickerOf(quoteAsset), pool };
@@ -2801,8 +2938,8 @@
     el.limitQuoteInline.innerHTML = `${Icons.getAssetSvg(lQuote, 20)}<span>${tickerOf(lQuote)}</span>`;
     el.inlineLimitPairHint.textContent = directPair ? `${tickerOf(lBase)}/${tickerOf(lQuote)} CLOB` : `Book: ${tickerOf(lBase)}/${tickerOf(lQuote)}`;
     if (activeExecTab === 'limit' && !el.inlineLimitPrice.dataset.userEdited) {
-      const px = getUsdPrice(lBase) / getUsdPrice(lQuote);
-      el.inlineLimitPrice.value = px >= 10 ? px.toFixed(2) : px.toFixed(5);
+      const px = safeCrossSpot(lBase, lQuote);
+      el.inlineLimitPrice.value = px > 0 ? (px >= 10 ? px.toFixed(2) : px.toFixed(5)) : '';
     }
 
     // Compute 3-rail pure-BigInt route matrix
@@ -2811,12 +2948,16 @@
     renderRouteComparisonCards(matrix);
 
     if (!matrix.ok) {
-      el.swapEstimatedOut.textContent = '0';
+      const isLiveNonEmpty = currentMode === 'live' && !matrix.empty;
+      const isLiveLoading = isLiveNonEmpty && Boolean(matrix.loading);
+      el.swapEstimatedOut.textContent = isLiveNonEmpty ? (isLiveLoading ? '…' : '—') : '0';
       el.swapEstimatedOut.classList.add('is-empty');
-      el.toUsd.textContent = fmtFiatZero(false);
-      el.quoteDeltaPill.textContent = '';
+      el.toUsd.textContent = isLiveNonEmpty ? '—' : fmtFiatZero(false);
+      el.quoteDeltaPill.textContent = isLiveNonEmpty
+        ? (isLiveLoading ? 'Requesting Solver Quote...' : 'No Live Quote')
+        : '';
       el.quoteDeltaPill.dataset.execQuote = '0';
-      el.quoteDeltaPill.classList.remove('is-rfq');
+      el.quoteDeltaPill.classList.toggle('is-rfq', isLiveNonEmpty);
       el.quoteAccordion.classList.toggle('hidden', Boolean(matrix.empty));
       el.accordionRateText.textContent = `1 ${fromTicker} = —`;
       el.quoteRoutePath.textContent = '—';
@@ -2828,8 +2969,10 @@
       el.btnExecuteSwap.classList.add('is-muted');
       el.btnExecuteSwap.classList.remove('is-rfq');
       el.btnExecuteSwap.disabled = true;
-      if (el.ctaSpinner) el.ctaSpinner.classList.add('hidden');
-      el.btnCtaLabel.textContent = matrix.empty ? t('cta.enterAmount', 'Enter an amount') : (matrix.error || t('cta.enterAmount', 'Enter an amount'));
+      if (el.ctaSpinner) el.ctaSpinner.classList.toggle('hidden', !isLiveLoading);
+      el.btnCtaLabel.textContent = matrix.empty
+        ? t('cta.enterAmount', 'Enter an amount')
+        : (isLiveLoading ? 'Fetching executable solver quote...' : (matrix.error || t('cta.enterAmount', 'Enter an amount')));
       renderDepositDrawer(null);
       return;
     }
@@ -3008,10 +3151,13 @@
   }
 
   function getPairTrades(pair) {
+    if (currentMode === 'live') {
+      return liveTradesByPair[pair] || [];
+    }
     if (!recentTradesByPair[pair]) {
       const { baseAsset, quoteAsset } = amounts.parsePair(pair);
       const rand = makePrng(hashSeed(`trades::${pair}`));
-      const mid = getUsdPrice(baseAsset) / getUsdPrice(quoteAsset);
+      const mid = safeCrossSpot(baseAsset, quoteAsset);
       const baseUsd = getUsdPrice(baseAsset);
       const now = Date.now();
       const offsetsSec = [11, 34, 72, 138, 255, 390, 560, 790, 1080, 1340, 1710, 2140];
@@ -3046,7 +3192,9 @@
     const { baseAsset } = amounts.parsePair(pair);
     const numBase = Number(String(sizeStr).replace(/,/g, ''));
     const usdEst = Number.isFinite(numBase) ? numBase * getUsdPrice(baseAsset) : 0;
-    const list = getPairTrades(pair);
+    const list = currentMode === 'live'
+      ? (liveTradesByPair[pair] || (liveTradesByPair[pair] = []))
+      : getPairTrades(pair);
     const tsMs = Date.now();
     list.unshift({
       tsMs,
@@ -3143,8 +3291,9 @@
         const pool = engineState.pools[p];
         const spotNum = pool && BigInt(pool.baseReserve) > 0n
           ? priceScaledToNum((BigInt(pool.quoteReserve) * amounts.PRICE_SCALE) / BigInt(pool.baseReserve), p)
-          : (getUsdPrice(baseAsset) / getUsdPrice(quoteAsset));
+          : safeCrossSpot(baseAsset, quoteAsset);
         const spark = renderMiniSparklineSvg(p, spotNum);
+        const showDash = currentMode === 'live' && !(spotNum > 0);
         return `<button type="button" class="pro-related-card" data-rel-pair="${p}">
           <div class="pro-rel-top">
             <span class="pair-dual-icons">${Icons.getAssetSvg(baseAsset, 24)}${Icons.getAssetSvg(quoteAsset, 24)}</span>
@@ -3153,7 +3302,7 @@
           <div class="pro-rel-name">${tickerOf(baseAsset)} / ${tickerOf(quoteAsset)}</div>
           <div class="pro-rel-bottom tabular">
             <span class="mono">${fmtNumPrice(spotNum)}</span>
-            <span class="${spark.isUp ? 'bull-text' : 'bear-text'}">${spark.deltaStr}</span>
+            <span class="${showDash ? 'muted-text' : (spark.isUp ? 'bull-text' : 'bear-text')}">${showDash ? '—' : spark.deltaStr}</span>
           </div>
         </button>`;
       })
@@ -3173,8 +3322,9 @@
       .map((item) => {
         const m = getTokenMetrics(item.sym);
         const priceStr = fmtTokenUsdPrice(m.px);
+        const isLiveUnavailable = currentMode === 'live' && !(m.px > 0);
         const pct = Number.isFinite(m.pct1d) ? m.pct1d : 0;
-        const deltaCls = Math.abs(pct) < 0.005 ? 'muted-text' : (pct >= 0 ? 'bull-text' : 'bear-text');
+        const deltaCls = isLiveUnavailable || Math.abs(pct) < 0.005 ? 'muted-text' : (pct >= 0 ? 'bull-text' : 'bear-text');
         return `<button type="button" class="bento-token-row" data-open-token="${item.sym}">
           <span class="bento-tok-left">
             ${Icons.renderTokenAvatar(item.sym, { size: 36, showChainBadge: true })}
@@ -3185,7 +3335,7 @@
           </span>
           <span class="bento-tok-right tabular">
             <span class="bento-tok-price" data-bento-price="${item.sym}">${priceStr}</span>
-            <span class="bento-tok-delta ${deltaCls}" data-bento-delta="${item.sym}">${renderUniDeltaHtml(pct)}</span>
+            <span class="bento-tok-delta ${deltaCls}" data-bento-delta="${item.sym}">${isLiveUnavailable ? '—' : renderUniDeltaHtml(pct)}</span>
           </span>
         </button>`;
       })
@@ -3403,7 +3553,7 @@
     el.orderAmountLabel.textContent = `Amount (${baseT})`;
 
     // KPIs & 24h sentiment flow bar
-    let spotNum = getUsdPrice(baseAsset) / getUsdPrice(quoteAsset);
+    let spotNum = safeCrossSpot(baseAsset, quoteAsset);
     if (pool && BigInt(pool.baseReserve) > 0n) {
       const spotScaled = (BigInt(pool.quoteReserve) * amounts.PRICE_SCALE) / BigInt(pool.baseReserve);
       const spotFormatted = fmtPriceScaled(spotScaled, pair);
@@ -3442,7 +3592,7 @@
       el.proVolSold.textContent = `${fmtFiatZero(false)} vault needed`;
       el.proSentBuy.style.width = '100%';
       el.proSentSell.style.width = '0%';
-      if (!el.orderPrice.dataset.userEdited) el.orderPrice.value = fmtNumPrice(spotNum).replace(/,/g, '');
+      if (!el.orderPrice.dataset.userEdited) el.orderPrice.value = spotNum > 0 ? fmtNumPrice(spotNum).replace(/,/g, '') : '';
       if (!el.orderAmount.dataset.userEdited) el.orderAmount.value = '';
     }
 
@@ -3890,15 +4040,19 @@
     const cfg = TF_CONFIG[tf] || TF_CONFIG['1D'];
     const profile = TOKEN_PROFILES[sym] || TOKEN_PROFILES.SOL;
     const livePx = getUsdPrice(sym);
-    const seedPx = SEED_USD_PRICES[sym] || livePx || 1;
-    const rand = makePrng(hashSeed(`tokusd::${sym}::${tf}`));
     const count = 46;
+    if (currentMode === 'live' && !(livePx > 0)) {
+      const emptyRaw = Array.from({ length: count }, () => ({ open: 0, high: 0, low: 0, close: 0, vFac: 0 }));
+      return { cfg, raw: emptyRaw, scale: 0, livePx: 0 };
+    }
+    const anchorPx = currentMode === 'live' ? livePx : (livePx || SEED_USD_PRICES[sym] || 1);
+    const rand = makePrng(hashSeed(`tokusd::${sym}::${tf}`));
 
     // All-Time trajectory: spans multi-year market cycle peaking at exact CoinMarketCap ATH
     if (tf === 'ALL' && !profile.stable) {
-      const ath = Math.max(profile.ath || seedPx, livePx);
+      const ath = Math.max(profile.ath || anchorPx, livePx);
       const peakIdx = Math.max(6, Math.min(count - 6, Math.round((count - 6) * (profile.athPeakFrac || 0.65))));
-      const startPx = Math.max(seedPx * 0.14, Math.min(seedPx * 0.42, ath * 0.08));
+      const startPx = Math.max(anchorPx * 0.14, Math.min(anchorPx * 0.42, ath * 0.08));
       const raw = [];
       let prevC = startPx;
       for (let i = 0; i < count; i++) {
@@ -3940,7 +4094,7 @@
       raw.push({ open, high: wickUp, low: wickDn, close, vFac });
       cur = close;
     }
-    const scale = seedPx / (raw[raw.length - 1].close || 1);
+    const scale = anchorPx / (raw[raw.length - 1].close || 1);
     return { cfg, raw, scale, livePx };
   }
 
@@ -3977,12 +4131,13 @@
     const pct1d = open1d > 0 ? ((px - open1d) / open1d) * 100 : 0;
 
     const prng = makePrng(hashSeed(`tokmetrics::${sym}`));
-    const vol1d = Math.max(tvlUsd * (1.15 + prng() * 1.4), 120_000 + prng() * 680_000);
-    const buyPct = Math.round(45 + prng() * 16);
-    const boughtUsd = (vol1d * buyPct) / 100;
-    const soldUsd = vol1d - boughtUsd;
-    const buyTxns = Math.round(280 + prng() * 2600);
-    const sellTxns = Math.round(240 + prng() * 2400);
+    const isLiveOffline = currentMode === 'live' && !(px > 0);
+    const vol1d = isLiveOffline ? 0 : Math.max(tvlUsd * (1.15 + prng() * 1.4), 120_000 + prng() * 680_000);
+    const buyPct = isLiveOffline ? 50 : Math.round(45 + prng() * 16);
+    const boughtUsd = isLiveOffline ? 0 : (vol1d * buyPct) / 100;
+    const soldUsd = isLiveOffline ? 0 : vol1d - boughtUsd;
+    const buyTxns = isLiveOffline ? 0 : Math.round(280 + prng() * 2600);
+    const sellTxns = isLiveOffline ? 0 : Math.round(240 + prng() * 2400);
 
     return {
       sym,
@@ -4316,7 +4471,9 @@
       if (exploreChainFilter !== 'ALL' && bMeta?.chain !== exploreChainFilter && qMeta?.chain !== exploreChainFilter) {
         continue;
       }
-      const list = getPairTrades(pair);
+      const list = currentMode === 'live'
+      ? (liveTradesByPair[pair] || (liveTradesByPair[pair] = []))
+      : getPairTrades(pair);
       for (const t of list.slice(0, 4)) {
         const isBuy = t.side === 'buy';
         const sellSym = isBuy ? quoteAsset : baseAsset;
@@ -4795,7 +4952,9 @@
     const merged = [...(customTokenTrades[sym] || [])];
     for (const pair of pairs) {
       const { baseAsset, quoteAsset } = amounts.parsePair(pair);
-      const list = getPairTrades(pair);
+      const list = currentMode === 'live'
+      ? (liveTradesByPair[pair] || (liveTradesByPair[pair] = []))
+      : getPairTrades(pair);
       for (const t of list) {
         const isBase = baseAsset === sym;
         const tokSide = isBase ? t.side : (t.side === 'buy' ? 'sell' : 'buy');
@@ -4877,6 +5036,16 @@
     }
     const amtIn = toAtomic(rawAmt, tokSwapSell);
     if (amtIn <= 0n) return { ok: false, reason: 'amount' };
+    if (currentMode === 'live') {
+      const rfq = computeJitRfqQuote(tokSwapSell, tokSwapBuy, amtIn);
+      if (rfq.ok) return { ok: true, quote: rfq };
+      return {
+        ok: false,
+        reason: rfq.quoteLoading ? 'loading' : 'error',
+        loading: Boolean(rfq.quoteLoading),
+        error: rfq.error || 'Executable solver quote required',
+      };
+    }
     const hybrid = computeHybridQuote(tokSwapSell, tokSwapBuy, amtIn, 1);
     if (hybrid.ok) return { ok: true, quote: hybrid };
     const rfq = computeJitRfqQuote(tokSwapSell, tokSwapBuy, amtIn);
@@ -4921,13 +5090,16 @@
 
     const qRes = computeTokenWidgetQuote();
     if (!qRes.ok) {
-      el.tokSwapOut.textContent = '0';
+      const isLiveLoading = qRes.reason === 'loading';
+      const isLiveUnavailable = currentMode === 'live' && qRes.reason === 'error';
+      el.tokSwapOut.textContent = isLiveLoading ? '…' : (isLiveUnavailable ? '—' : '0');
       el.tokSwapOut.classList.add('is-empty');
-      el.tokBuyUsd.textContent = fmtFiatZero(false);
-      el.tokDeltaTag.textContent = '';
+      el.tokBuyUsd.textContent = (isLiveLoading || isLiveUnavailable) ? '—' : fmtFiatZero(false);
+      el.tokDeltaTag.textContent = isLiveLoading ? 'Requesting Solver Quote...' : (isLiveUnavailable ? 'No Live Quote' : '');
       el.tokQuoteLine.classList.add('hidden');
       el.btnTokSwapCta.classList.add('is-tinted');
       el.btnTokSwapCta.classList.remove('is-ready');
+      el.btnTokSwapCta.disabled = Boolean(isLiveLoading || isLiveUnavailable);
       el.btnTokSwapCta.textContent = qRes.reason === 'select'
         ? t('cta.selectToken', 'Select a token')
         : qRes.reason === 'amount'
@@ -4940,7 +5112,11 @@
     el.tokSwapOut.textContent = fmtAsset(q.amountOut, tokSwapBuy, 6);
     el.tokSwapOut.classList.remove('is-empty');
     el.tokBuyUsd.textContent = fmtUsd(q.amountOut, tokSwapBuy);
-    el.tokDeltaTag.textContent = q.isJitRfq ? '0-Prefund JIT' : 'Hybrid CLOB+AMM';
+    if (currentMode === 'live') {
+      el.tokDeltaTag.textContent = q.isExecutableSolverQuote ? 'Executable Solver Quote' : 'Live Orderbook Indicative';
+    } else {
+      el.tokDeltaTag.textContent = q.isJitRfq ? '0-Prefund JIT' : 'Hybrid CLOB+AMM';
+    }
 
     const inN = Number(amounts.formatAtomicToDecimal(q.amtIn, decOf(tokSwapSell)));
     const outN = Number(amounts.formatAtomicToDecimal(q.amountOut, decOf(tokSwapBuy)));
@@ -4948,9 +5124,19 @@
     el.tokQuoteLine.innerHTML = `<span>1 ${tickerOf(tokSwapSell)} = ${fmtNumPrice(rate)} ${tickerOf(tokSwapBuy)}</span>`;
     el.tokQuoteLine.classList.remove('hidden');
 
-    el.btnTokSwapCta.classList.remove('is-tinted');
-    el.btnTokSwapCta.classList.add('is-ready');
-    el.btnTokSwapCta.textContent = `Swap ${tickerOf(tokSwapSell)} for ${tickerOf(tokSwapBuy)}`;
+    if (currentMode === 'live' && !q.isExecutableSolverQuote) {
+      el.btnTokSwapCta.classList.add('is-tinted');
+      el.btnTokSwapCta.classList.remove('is-ready');
+      el.btnTokSwapCta.disabled = true;
+      el.btnTokSwapCta.textContent = 'Executable solver quote required';
+    } else {
+      el.btnTokSwapCta.classList.remove('is-tinted');
+      el.btnTokSwapCta.classList.add('is-ready');
+      el.btnTokSwapCta.disabled = false;
+      el.btnTokSwapCta.textContent = currentMode === 'live'
+        ? 'Approve Executable Swap'
+        : `Swap ${tickerOf(tokSwapSell)} for ${tickerOf(tokSwapBuy)}`;
+    }
   }
 
   function handleTokenSwapExecute() {
@@ -4969,6 +5155,19 @@
       return;
     }
     const q = qRes.quote;
+    if (currentMode === 'live') {
+      if (!q.isExecutableSolverQuote || !q.solverQuote) {
+        showFeedback(el.tokSwapFeedback, 'Executable solver quote required before approving live transactions.', true);
+        return;
+      }
+      el.swapFromAsset.value = tokSwapSell;
+      el.swapToAsset.value = tokSwapBuy;
+      el.swapAmountIn.value = (el.tokSwapIn?.value || '').trim();
+      setWorkspaceView('trade');
+      renderSwapPanel();
+      handleExecuteSwap();
+      return;
+    }
     const fromBal = orderbook.getBalance(engineState, traderIdentity.traderId, q.fromAsset);
     if (currentMode === 'sandbox' && fromBal < q.amtIn) {
       showFeedback(el.tokSwapFeedback, `Insufficient ${tickerOf(q.fromAsset)} balance in sandbox wallet.`, true);
@@ -5262,8 +5461,9 @@
     if (document.hidden || isAnimatingExec || !engineState) return;
     liveTickSeq += 1;
 
-    // Live Quorum Mode: poll readonly validator cluster when connected
-    if (currentMode === 'live' && liveClient) {
+    // Live Quorum Mode: poll readonly validator cluster when connected (never run synthetic sandbox ticks in Live Mode)
+    if (currentMode === 'live') {
+      if (!liveClient) return;
       try {
         const statusRes = await liveClient.queryReadQuorum({ type: 'status' });
         if (statusRes.quorumMet && statusRes.value?.lastRound) {
@@ -5421,6 +5621,7 @@
     renderTopTelemetry();
     renderSwapPanel();
     renderLandingLiveMarkets();
+    syncFloatingOrbPrices();
     renderBentoVisuals();
     renderOrderbookPanel();
     renderVaultMatrix();
@@ -6185,19 +6386,21 @@
       if (statusRes.quorumMet && statusRes.value) {
         el.liveStatusDot.className = 'status-dot emerald';
         el.clusterConnectStatus.textContent = `Quorum verified (${statusRes.agreedCount}/${statusRes.totalEndpoints}) · Round #${statusRes.value.lastRound}`;
+        if (!liveEngineState) liveEngineState = initLiveClusterState();
         if (vaultsRes.quorumMet && vaultsRes.value?.vaultAddresses) {
-          engineState.vaultAddresses = { ...engineState.vaultAddresses, ...vaultsRes.value.vaultAddresses };
-          if (vaultsRes.value.vaultTotals) engineState.vaultTotals = { ...engineState.vaultTotals, ...vaultsRes.value.vaultTotals };
+          liveEngineState.vaultAddresses = { ...liveEngineState.vaultAddresses, ...vaultsRes.value.vaultAddresses };
+          if (vaultsRes.value.vaultTotals) liveEngineState.vaultTotals = { ...liveEngineState.vaultTotals, ...vaultsRes.value.vaultTotals };
         }
         if (statusRes.value.treasuryBalances) {
-          engineState.treasuryBalances = { ...engineState.treasuryBalances, ...statusRes.value.treasuryBalances };
+          liveEngineState.treasuryBalances = { ...liveEngineState.treasuryBalances, ...statusRes.value.treasuryBalances };
         }
-        engineState.lastRound = statusRes.value.lastRound || engineState.lastRound;
+        liveEngineState.lastRound = statusRes.value.lastRound || liveEngineState.lastRound;
+        if (currentMode === 'live') engineState = liveEngineState;
         renderAll();
         if (!silentToast) showToast(`Connected to Evernode Quorum (${statusRes.agreedCount}/${statusRes.totalEndpoints})`);
       } else {
         el.liveStatusDot.className = 'status-dot crimson';
-        el.clusterConnectStatus.textContent = `Quorum not met (${statusRes.agreedCount}/${quorum} required). Running locally in Sandbox.`;
+        el.clusterConnectStatus.textContent = `Quorum not met (${statusRes.agreedCount}/${quorum} required). Awaiting live validators.`;
       }
     } catch (err) {
       el.liveStatusDot.className = 'status-dot crimson';
@@ -6214,12 +6417,7 @@
       if (!meta || !Array.isArray(meta.endpoints) || meta.endpoints.length === 0) return;
       el.clusterEndpoints.value = meta.endpoints.join('\n');
       el.clusterQuorum.value = String(meta.quorumThreshold || meta.endpoints.length);
-      if (meta.vaultAddresses) {
-        engineState.vaultAddresses = { ...engineState.vaultAddresses, ...meta.vaultAddresses };
-      }
-      currentMode = 'live';
-      el.modeLive.classList.add('active');
-      el.modeSandbox.classList.remove('active');
+      enterLiveMode({ openClusterDrawer: false });
       await handleConnectLiveCluster({ silentToast: true });
     } catch {
       // Static file or offline launch without /superdex-meta.json — stay in Sandbox
@@ -6630,19 +6828,11 @@
 
     // Sandbox vs Live Quorum
     el.modeSandbox.addEventListener('click', () => {
-      currentMode = 'sandbox';
-      el.modeSandbox.classList.add('active');
-      el.modeLive.classList.remove('active');
-      el.clusterDrawer.classList.add('hidden');
-      renderSwapPanel();
+      enterSandboxMode();
     });
     el.modeLive.addEventListener('click', () => {
-      currentMode = 'live';
-      el.modeLive.classList.add('active');
-      el.modeSandbox.classList.remove('active');
-      el.clusterDrawer.classList.remove('hidden');
+      enterLiveMode({ openClusterDrawer: true });
       closePopovers();
-      renderSwapPanel();
     });
     el.btnConnectCluster.addEventListener('click', () => handleConnectLiveCluster());
 
@@ -6969,8 +7159,9 @@
       const toAsset = el.swapToAsset.value;
       const directPair = SANDBOX_CONFIG.pairs.find((p) => p === `${fromAsset}/${toAsset}` || p === `${toAsset}/${fromAsset}`);
       const { baseAsset, quoteAsset } = amounts.parsePair(directPair || selectedPair);
-      const px = (getUsdPrice(baseAsset) / getUsdPrice(quoteAsset)) * (1 + offsetBps / 10000);
-      el.inlineLimitPrice.value = px >= 10 ? px.toFixed(2) : px.toFixed(5);
+      const baseSpot = safeCrossSpot(baseAsset, quoteAsset);
+      const px = baseSpot > 0 ? baseSpot * (1 + offsetBps / 10000) : 0;
+      el.inlineLimitPrice.value = px > 0 ? (px >= 10 ? px.toFixed(2) : px.toFixed(5)) : '';
       el.inlineLimitPrice.dataset.userEdited = '1';
     });
     el.inlineLimitPrice.addEventListener('input', () => { el.inlineLimitPrice.dataset.userEdited = '1'; });
@@ -7750,14 +7941,14 @@
       const pool = engineState.pools[pair];
       const spotNum = pool && BigInt(pool.baseReserve) > 0n
         ? priceScaledToNum((BigInt(pool.quoteReserve) * amounts.PRICE_SCALE) / BigInt(pool.baseReserve), pair)
-        : (getUsdPrice(baseAsset) / getUsdPrice(quoteAsset));
+        : safeCrossSpot(baseAsset, quoteAsset);
 
       let targetPx = spotNum;
       if (preset === 'bid') targetPx = book.bids?.[0] ? priceScaledToNum(book.bids[0].priceScaled, pair) : spotNum * 0.9988;
       else if (preset === 'ask') targetPx = book.asks?.[0] ? priceScaledToNum(book.asks[0].priceScaled, pair) : spotNum * 1.0012;
       else if (preset === 'plus1') targetPx = spotNum * 1.01;
 
-      el.orderPrice.value = fmtNumPrice(targetPx).replace(/,/g, '');
+      el.orderPrice.value = targetPx > 0 ? fmtNumPrice(targetPx).replace(/,/g, '') : '';
       el.orderPrice.dataset.userEdited = '1';
       updateTicketSummary();
     });
@@ -7864,7 +8055,9 @@
   initTheme();
   initLocalePreferences();
   hydrateQuickPairIcons();
-  engineState = initSandboxState();
+  sandboxEngineState = initSandboxState();
+  liveEngineState = initLiveClusterState();
+  engineState = sandboxEngineState;
   deriveLiveUsdPrices(engineState);
   renderBentoVisuals();
   renderFloatingOrbs();

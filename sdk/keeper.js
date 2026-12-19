@@ -3819,6 +3819,7 @@ class SuperDexJitSolver {
     solverSourceAddresses = {},
     minEdgeBps = 20,
     deliverBestNetOut = false,
+    quoteResponder = null,
     nonceStart = 1,
     logger = () => {},
   }) {
@@ -3844,6 +3845,7 @@ class SuperDexJitSolver {
     this.solverSourceAddresses = solverSourceAddresses;
     this.minEdgeBps = BigInt(minEdgeBps);
     this.deliverBestNetOut = Boolean(deliverBestNetOut);
+    this.quoteResponder = quoteResponder || null;
     this.nonce = Number(nonceStart);
     this.logger = logger;
   }
@@ -3886,8 +3888,20 @@ class SuperDexJitSolver {
   }
 
   async runCycle({ dryRun = false, txParamsByChain = {} } = {}) {
-    const res = await this._query({ type: 'rfq_intents', status: 'open' });
-    const openIntents = Array.isArray(res?.intents) ? res.intents : [];
+    const res = this.quoteResponder
+      ? await this._query({ type: 'rfq_intents' })
+      : await this._query({ type: 'rfq_intents', status: 'open' });
+    const allIntents = Array.isArray(res?.intents) ? res.intents : [];
+    if (this.quoteResponder) {
+      await this.quoteResponder.reconcileClusterIntents({
+        clusterId: this.config?.clusterId || null,
+        intents: allIntents,
+        solverId: this.trader,
+      });
+    }
+    const openIntents = this.quoteResponder
+      ? allIntents.filter((i) => i && (!i.status || i.status === 'open'))
+      : allIntents;
     const actions = [];
     const solverAddrs = this._allSolverAddresses();
 
@@ -3995,6 +4009,12 @@ class SuperDexJitSolver {
         ...(solverPayoutAddr ? { solverPayoutAddr } : {}),
         ...(solverSourceAddr ? { solverSourceAddr } : {}),
       });
+      if (this.quoteResponder) {
+        await this.quoteResponder.lockReservationForIntent(intent, {
+          clusterId: this.config?.clusterId || null,
+          promisedAmountOut,
+        });
+      }
 
       let sourceRes = null;
       if (this.sourceLiquidity) {
@@ -4063,6 +4083,14 @@ class SuperDexJitSolver {
       if (delivery.senderAccountId) claimPayload.senderAccountId = delivery.senderAccountId;
 
       const submitRes = await this._submit(claimPayload);
+      if (this.quoteResponder) {
+        await this.quoteResponder.markDeliverySubmitted(intent.id, {
+          clusterId: this.config?.clusterId || null,
+          quoteId: intent.quoteId || null,
+          txid: delivery.txid,
+          outputAsset: intent.outputAsset,
+        });
+      }
 
       let rebalanceRes = null;
       if (this.autoRebalanceAfterFill && !sourceRes) {
@@ -4233,6 +4261,11 @@ const {
   signFederationAnnouncement,
   verifyFederationAnnouncement,
   normalizePeerUrl,
+  computeSolverWalletScopeKey,
+  InMemoryReservationStore,
+  AtomicFileReservationStore,
+  WalletScopedLock,
+  isPidAlive,
   SolverQuoteResponder,
   FederatedSolverMesh,
   signExecutableSolverQuote,
@@ -4260,6 +4293,11 @@ module.exports = {
   DirectL1DeliveryExecutor,
   LiquidityAggregatorRouter,
   SuperDexJitSolver,
+  computeSolverWalletScopeKey,
+  InMemoryReservationStore,
+  AtomicFileReservationStore,
+  WalletScopedLock,
+  isPidAlive,
   SolverQuoteResponder,
   FederatedSolverMesh,
   signFederationAnnouncement,

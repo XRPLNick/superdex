@@ -74,6 +74,7 @@ const {
   SuperDexJitSolver,
   SolverQuoteResponder,
   FederatedSolverMesh,
+  WalletScopedLock,
   signFederationAnnouncement,
 } = require('../../sdk/keeper');
 
@@ -727,6 +728,26 @@ async function runAutonomousJitSolver({
   );
   const solverWallets = resolveSolverWallets(wallets);
   const solverId = generateTraderIdentity();
+  const walletLock = new WalletScopedLock({
+    stateDir: OUT_DIR,
+    walletFilePath: WALLETS_FILE,
+    solverId: solverId.traderId,
+    wallets: solverWallets,
+    logger: (msg) => console.log(`  ${msg}`),
+  });
+  walletLock.acquire();
+  let quoteResponder = null;
+  let stopped = false;
+  const stopAll = () => {
+    stopped = true;
+    if (quoteResponder) quoteResponder.stop();
+    try {
+      walletLock.release();
+    } catch {
+      // ignore release errors on shutdown
+    }
+  };
+  try {
   const router = buildAllVenuesRouter(mainnetCfg, { protocolFeeBps: Number(feeBps || 25), solverSpreadBps: 25 });
   const xmrCacheFiles = [
     path.join(OUT_DIR, 'solver-xmr-cache.json'),
@@ -781,6 +802,8 @@ async function runAutonomousJitSolver({
         localSolverPayoutMode: 'balance',
         minEdgeBps: 0,
         deliverBestNetOut: true,
+        stateDir: OUT_DIR,
+        walletFilePath: WALLETS_FILE,
         logger: (msg) => console.log(`  [federation-mesh] ${msg}`),
       })
     : new SuperDexJitSolver({
@@ -829,8 +852,8 @@ async function runAutonomousJitSolver({
 
   const localWebUrls = nodes.map((n) => n.webUrl).filter(Boolean);
   const quotePeerUrls = [...new Set([...localWebUrls, ...peersList])];
-  let quoteResponder = null;
   if (solver instanceof FederatedSolverMesh) {
+    await solver.quoteResponder.init();
     solver.quoteResponder.setPeerUrls(quotePeerUrls);
     solver.startQuoteResponder();
     quoteResponder = solver.quoteResponder;
@@ -844,41 +867,45 @@ async function runAutonomousJitSolver({
       wallets: solverWallets,
       config: mainnetCfg,
       requireSpendableInventory: true,
+      stateDir: OUT_DIR,
+      walletFilePath: WALLETS_FILE,
       minEdgeBps: 0,
       logger: (msg) => console.log(`  [quote-responder] ${msg}`),
     });
+    await quoteResponder.init();
+    solver.quoteResponder = quoteResponder;
     quoteResponder.start();
   }
 
-  console.log(`  [jit-solver] Connected to ${nodes.length}/${nodes.length} Evernode validators · executable quote responder active (${quotePeerUrls.length} endpoint(s)) · polling open RFQ intents every ${Math.round(solverIntervalMs / 1000)}s (Press Ctrl+C to stop).`);
-  let stopped = false;
-  const stopAll = () => {
-    stopped = true;
-    if (quoteResponder) quoteResponder.stop();
-  };
+  console.log(
+    `  [jit-solver] Connected to ${nodes.length}/${nodes.length} Evernode validators · ` +
+    `executable quote responder active (${quotePeerUrls.length} endpoint(s), lock=${path.basename(walletLock.lockFilePath)}) · ` +
+    `polling open RFQ intents every ${Math.round(solverIntervalMs / 1000)}s (Press Ctrl+C to stop).`
+  );
   process.on('SIGINT', stopAll);
   process.on('SIGTERM', stopAll);
 
   let cycleNum = 0;
-  try {
-    while (!stopped) {
-      cycleNum += 1;
-      try {
-        await announceLocalHeartbeat();
-        const report = await solver.runCycle({ dryRun: false });
-        for (const act of report.actions || []) {
-          if (act.status === 'delivery_submitted') {
-            console.log(`  [jit-solver] Delivered ${act.intentId} via ${act.venue} -> tx=${act.deliveryTxid} (promised=${act.promisedAmountOut})`);
-          } else if (act.status === 'skipped' && (cycleNum === 1 || cycleNum % 10 === 0)) {
-            console.log(`  [jit-solver] Skipped ${act.intentId}: ${act.reason}`);
-          }
+  while (!stopped) {
+    cycleNum += 1;
+    try {
+      await announceLocalHeartbeat();
+      const report = await solver.runCycle({ dryRun: false });
+      for (const act of report.actions || []) {
+        if (act.status === 'delivery_submitted') {
+          console.log(`  [jit-solver] Delivered ${act.intentId} via ${act.venue} -> tx=${act.deliveryTxid} (promised=${act.promisedAmountOut})`);
+        } else if (act.status === 'skipped' && (cycleNum === 1 || cycleNum % 10 === 0)) {
+          console.log(`  [jit-solver] Skipped ${act.intentId}: ${act.reason}`);
         }
-      } catch (err) {
-        console.error(`  [jit-solver] Cycle #${cycleNum} warning: ${err?.message || err}`);
       }
-      if (!stopped) await sleep(Math.max(3000, Number(solverIntervalMs || 12000)));
+    } catch (err) {
+      console.error(`  [jit-solver] Cycle #${cycleNum} warning: ${err?.message || err}`);
     }
+    if (!stopped) await sleep(Math.max(3000, Number(solverIntervalMs || 12000)));
+  }
   } finally {
+    process.removeListener('SIGINT', stopAll);
+    process.removeListener('SIGTERM', stopAll);
     stopAll();
   }
   return cluster;

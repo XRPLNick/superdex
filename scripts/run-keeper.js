@@ -34,7 +34,9 @@ const {
   DirectL1DeliveryExecutor,
   LiquidityAggregatorRouter,
   SuperDexJitSolver,
+  SolverQuoteResponder,
   FederatedSolverMesh,
+  WalletScopedLock,
   SuperDexKeeper,
 } = require('../sdk/keeper');
 
@@ -57,6 +59,9 @@ function printHelp() {
     '  --min-remote-quorum <N>              Minimum BFT quorum threshold required on remote federation clusters (default: 3)',
     '  --config <FILE>                      SuperDex config JSON (default: config/superdex.config.example.json)',
     '  --wallets <FILE|JSON>                Per-chain solver L1 wallets JSON ({ BTC, LTC, XMR, SOL, ALGO, NEAR, ADA, XRP, XAH, XLM })',
+    '  --state-dir <DIR>                    Directory for persistent 0600 reservation JSON & wallet lockfile (default: .solver-state)',
+    '  --reservation-file <FILE>            Explicit 0600 JSON file path for persistent solver quote reservations',
+    '  --no-wallet-lock                     Disable wallet-scoped PID/lease lockfile (only when using a coordinated external reservationStore)',
     '  --auto-source                        Pre-delivery JIT upstream sourcing when solver L1 balance is below required amount',
     '  --auto-rebalance                     Post-fill automatic upstream hedge/replenishment after delivering from float',
     '  --withdraw-spot                      Withdraw sourced Kraken/Bitrue spot proceeds directly to solver L1 wallet',
@@ -101,6 +106,9 @@ function parseCli(argv) {
     clusterFile: null,
     configPath: path.join(ROOT, 'config', 'superdex.config.example.json'),
     walletsFile: null,
+    stateDir: path.join(ROOT, '.solver-state'),
+    reservationFile: null,
+    noWalletLock: false,
     rebalanceTargets: null,
     autoSource: false,
     autoRebalance: false,
@@ -132,6 +140,9 @@ function parseCli(argv) {
     else if (a === '--cluster' && argv[i + 1]) opts.clusterFile = argv[++i];
     else if (a === '--config' && argv[i + 1]) opts.configPath = argv[++i];
     else if (a === '--wallets' && argv[i + 1]) opts.walletsFile = argv[++i];
+    else if (a === '--state-dir' && argv[i + 1]) opts.stateDir = argv[++i];
+    else if (a === '--reservation-file' && argv[i + 1]) opts.reservationFile = argv[++i];
+    else if (a === '--no-wallet-lock') opts.noWalletLock = true;
     else if (a === '--rebalance-targets' && argv[i + 1]) opts.rebalanceTargets = argv[++i];
     else if (a === '--auto-source') opts.autoSource = true;
     else if (a === '--auto-rebalance') opts.autoRebalance = true;
@@ -274,6 +285,29 @@ async function main() {
       throw new Error('--solve-rfq requires --endpoints, --cluster, or --federation-peers');
     }
     const trader = opts.trader || (opts.secretKeyHex ? deriveTraderIdentity(opts.secretKeyHex).traderId : 'solver-readonly');
+    const walletFilePath = opts.walletsFile && fs.existsSync(opts.walletsFile) ? path.resolve(opts.walletsFile) : null;
+    let walletLock = null;
+    if (!opts.dryRun && !opts.noWalletLock) {
+      walletLock = new WalletScopedLock({
+        stateDir: opts.stateDir,
+        walletFilePath,
+        solverId: trader,
+        wallets,
+        logger: (msg) => console.log(msg),
+      });
+      walletLock.acquire();
+    }
+    const releaseAll = (responder) => {
+      if (responder) responder.stop();
+      if (walletLock) {
+        try {
+          walletLock.release();
+        } catch {
+          // ignore release error
+        }
+      }
+    };
+
     const router = buildDefaultAggregatorRouter(config);
     const chainStateProvider = new SolverChainStateProvider({ config, wallets });
     const broadcasters = createDefaultBroadcasters({ config });
@@ -300,22 +334,60 @@ async function main() {
         pollUpstreamSettlement: opts.pollUpstream,
         withdrawSpotToL1: opts.withdrawSpot,
         minEdgeBps: opts.minEdgeBps,
+        stateDir: opts.stateDir,
+        reservationFilePath: opts.reservationFile,
+        walletFilePath,
         logger: (msg) => console.log(msg),
       });
+      await mesh.quoteResponder.init();
+      if (!opts.dryRun && !opts.once) {
+        mesh.startQuoteResponder();
+      }
+      const onShutdown = () => {
+        releaseAll(mesh.quoteResponder);
+        process.exit(0);
+      };
+      process.once('SIGINT', onShutdown);
+      process.once('SIGTERM', onShutdown);
+
       const runMesh = async () => {
         const report = await mesh.runCycle({ dryRun: opts.dryRun });
         console.log(JSON.stringify(report, null, 2));
       };
-      await runMesh();
-      if (!opts.once) {
-        setInterval(() => {
-          runMesh().catch((err) => console.error('[federation-mesh] cycle error:', err.message));
-        }, opts.intervalMs);
+      try {
+        await runMesh();
+        if (!opts.once) {
+          setInterval(() => {
+            runMesh().catch((err) => console.error('[federation-mesh] cycle error:', err.message));
+          }, opts.intervalMs);
+        } else {
+          releaseAll(mesh.quoteResponder);
+        }
+      } catch (err) {
+        releaseAll(mesh.quoteResponder);
+        throw err;
       }
       return;
     }
 
     const superdexClient = new SuperDexQuorumClient({ endpoints: opts.endpoints });
+    let quoteResponder = null;
+    if (opts.secretKeyHex) {
+      quoteResponder = new SolverQuoteResponder({
+        secretKeyHex: opts.secretKeyHex,
+        router,
+        clusterId: config.clusterId || null,
+        chainStateProvider,
+        wallets,
+        config,
+        stateDir: opts.stateDir,
+        reservationFilePath: opts.reservationFile,
+        walletFilePath,
+        minEdgeBps: opts.minEdgeBps,
+        logger: (msg) => console.log(msg),
+      });
+      await quoteResponder.init();
+    }
     const solver = new SuperDexJitSolver({
       config,
       trader,
@@ -325,6 +397,7 @@ async function main() {
       wallets,
       chainStateProvider,
       deliveryExecutor,
+      quoteResponder,
       autoSourceOnShortfall: opts.autoSource,
       autoRebalanceAfterFill: opts.autoRebalance,
       pollUpstreamSettlement: opts.pollUpstream,
@@ -332,15 +405,29 @@ async function main() {
       minEdgeBps: opts.minEdgeBps,
       logger: (msg) => console.log(msg),
     });
+    const onShutdown = () => {
+      releaseAll(quoteResponder);
+      process.exit(0);
+    };
+    process.once('SIGINT', onShutdown);
+    process.once('SIGTERM', onShutdown);
+
     const runSolve = async () => {
       const report = await solver.runCycle({ dryRun: opts.dryRun });
       console.log(JSON.stringify(report, null, 2));
     };
-    await runSolve();
-    if (!opts.once) {
-      setInterval(() => {
-        runSolve().catch((err) => console.error('[jit-solver] cycle error:', err.message));
-      }, opts.intervalMs);
+    try {
+      await runSolve();
+      if (!opts.once) {
+        setInterval(() => {
+          runSolve().catch((err) => console.error('[jit-solver] cycle error:', err.message));
+        }, opts.intervalMs);
+      } else {
+        releaseAll(quoteResponder);
+      }
+    } catch (err) {
+      releaseAll(quoteResponder);
+      throw err;
     }
     return;
   }
