@@ -53,6 +53,7 @@ const {
   inspectPublicEvrPanelTelemetry,
 } = require('../../src/crypto/enclave');
 const { httpRequest } = require('../../src/bridge/rpc-adapters');
+const { assessQuorumTrust } = require('../../src/bridge/quorum-guard');
 const { fetchVerifiedEvrPanelDirectory } = require('../testnet/discover-hosts');
 const { buildSashimonoBundle, uploadSashimonoBundle } = require('../testnet/sashimono-bundle');
 const { sha256Hex } = require('../sashimono-web-daemon');
@@ -333,6 +334,14 @@ function verifyPublicTlsCert(hostIpOrDomain, port, servername, timeoutMs = 6000)
   });
 }
 
+const DEFAULT_KNOWN_BROKEN_DOMAINS = Object.freeze([
+  'nodethecode.com',
+  'evernode.vip',
+  'aholtonode.com',
+  'nodeharbor.dev',
+  'bitbuster.dev',
+]);
+
 const MULTI_PART_PUBLIC_SUFFIXES = new Set([
   'co.uk', 'org.uk', 'net.uk', 'ac.uk', 'gov.uk',
   'com.au', 'net.au', 'org.au',
@@ -437,8 +446,8 @@ function inferCandidateSashimonoUserPorts(domain) {
   const match = firstLabel.match(/(\d+)$/);
   if (match) {
     const n = Number(match[1]);
-    if (Number.isInteger(n) && n >= 1 && n <= 95) {
-      return [30000 + n * 100 + 21, 30000 + n * 100 + 22];
+    if (Number.isInteger(n) && n >= 1 && n <= 355) {
+      return [30000 + n * 100 + 21, 30000 + n * 100 + 22, 30000 + n * 100 + 23];
     }
   }
   return [26201];
@@ -456,6 +465,7 @@ const RAW_SOCKET_ERROR_CODES = new Set([
   'ECONNABORTED',
   'ENETDOWN',
   'EHOSTDOWN',
+  'ERR_SOCKET_CLOSED',
 ]);
 
 function isTlsVerificationError(err) {
@@ -466,7 +476,10 @@ function isTlsVerificationError(err) {
     return true;
   }
   const msg = String(err.message || '');
-  return /certificate|tls|ssl|handshake|alert|altnames|hostname/i.test(msg);
+  if (/socket hang up|disconnected before secure tls connection|socket closed|econnreset|etimedout|econnrefused/i.test(msg)) {
+    return false;
+  }
+  return /certificate|self[- ]signed|unable to verify|altname|hostname|expired|untrusted|sslv3 alert|tlsv1 alert|handshake failure/i.test(msg);
 }
 
 function probeTlsTrustState(hostIpOrDomain, port, servername, { timeoutMs = 3500, ca = undefined, tlsConnectFn = tls.connect } = {}) {
@@ -603,6 +616,18 @@ function handlePostLeaseVerificationResult(host, { portsOk, gpTcpPort, tlsTruste
     includeAsn: true,
   });
   return { accepted: false, blacklistResult };
+}
+
+function canSelectHostForDiversity(host, { usedIp, usedS16, usedDom, asnCounts, maxPerAsn = 1 } = {}) {
+  if (!host) return false;
+  if (usedIp && host.ip && usedIp.has(host.ip)) return false;
+  if (usedS16 && host.slash16 && usedS16.has(host.slash16)) return false;
+  const dom = host.rootDomain || extractRegistrableDomain(host.domain || '');
+  if (usedDom && dom && usedDom.has(dom)) return false;
+  const asn = String(host.asn || '').trim().toUpperCase();
+  const cap = Math.max(1, Number(maxPerAsn || 1));
+  if (asnCounts && asn && (asnCounts.get(asn) || 0) >= cap) return false;
+  return true;
 }
 
 function strictHttpsGet(urlStr, timeoutMs = 8000) {
@@ -1302,13 +1327,30 @@ function computeQuorumSecurityPosture({ quorumSize = 10, quorumThreshold = 7, no
   const list = Array.isArray(nodes) ? nodes : [];
   const uniqueAsns = new Set(list.map((nd) => nd && nd.asn).filter(Boolean)).size;
   const uniqueSubnets = new Set(list.map((nd) => nd && nd.slash16).filter(Boolean)).size;
-  const asnDiverse = list.length === 0 ? true : uniqueAsns >= Math.min(list.length, n);
+  const asnCountMap = new Map();
+  for (const nd of list) {
+    const asn = nd && nd.asn ? String(nd.asn).trim().toUpperCase() : '';
+    if (asn) asnCountMap.set(asn, (asnCountMap.get(asn) || 0) + 1);
+  }
+  const maxAsnConcentration = asnCountMap.size > 0 ? Math.max(...asnCountMap.values()) : 0;
+  const maxAllowedPerAsn = n >= 8 ? 2 : 1;
+  const subnetCheckOk = uniqueSubnets === 0 || uniqueSubnets >= Math.min(list.length, n);
+  const asnDiverse = list.length === 0
+    ? true
+    : (
+        maxAsnConcentration > 0 &&
+        maxAsnConcentration <= maxAllowedPerAsn &&
+        uniqueAsns >= Math.min(list.length, Math.ceil(n / maxAllowedPerAsn)) &&
+        subnetCheckOk
+      );
   const tier = n <= 2 ? 'canary' : (n <= 4 ? 'standard' : (n <= 6 ? 'compact' : (n <= 9 ? 'sovereign' : 'production')));
   const productionGrade = n >= 4 && t >= 3 && crashFaultTolerance >= 1;
   const recommendation = !productionGrade
     ? 'Canary quorum has 0 crash fault tolerance (1 offline host halts consensus). Upgrade to 7-of-10 (--quorum-profile production) for production BFT.'
     : (n >= 10
-      ? 'Production 7-of-10 BFT active (tolerates 3 simultaneous validator failures across 10 distinct BGP ASNs).'
+      ? (list.length > 0 && uniqueSubnets > 0
+        ? `Production 7-of-10 BFT active (tolerates 3 simultaneous validator failures across ${uniqueAsns} BGP ASNs / ${uniqueSubnets} distinct /16 subnets).`
+        : 'Production 7-of-10 BFT active (tolerates 3 simultaneous validator failures across 10 distinct BGP ASNs).')
       : (n >= 7
         ? 'Sovereign 5-of-7 BFT active (tolerates 2 simultaneous validator failures). Upgrade to 7-of-10 (--quorum-profile production) for f=3 fault tolerance.'
         : 'Compact/Standard BFT active (f=1 fault tolerance). Upgrade to 7-of-10 (--quorum-profile production) for f=3 fault tolerance and 7-ASN collusion bound.'));
@@ -1386,7 +1428,20 @@ async function spinupEvernode({
     return { needsFunding: true, xahauAddress: wallets.tenant.address };
   }
 
-  // 1. Clean orphaned URITokens + ensure EVR trustline + ensure Xahau entry vault
+  // 1. Clean orphaned partial leases & URITokens + ensure EVR trustline + ensure Xahau entry vault
+  if (fs.existsSync(ACTIVE_CLUSTER_FILE)) {
+    try {
+      const priorCluster = JSON.parse(fs.readFileSync(ACTIVE_CLUSTER_FILE, 'utf8'));
+      if (priorCluster && priorCluster.clusterLocked !== true && Array.isArray(priorCluster.nodes) && priorCluster.nodes.length > 0) {
+        console.log(`[Phase 0] Cleaning up ${priorCluster.nodes.length} partial lease(s) from prior incomplete spin-up...`);
+        await teardownActiveCluster().catch(() => {});
+        try { fs.rmSync(ACTIVE_CLUSTER_FILE, { force: true }); } catch { /* ignore */ }
+        xahTenant = await queryXrplAccount(XAHAU_RPC_URL, wallets.tenant.address, { peer: EVR_ISSUER, currency: 'EVR' });
+      }
+    } catch {
+      // ignore unreadable cluster manifest
+    }
+  }
   const burnedPrior = await burnLingeringUriTokens(wallets);
   if (burnedPrior.length > 0) {
     console.log(`[Phase 0] Burned ${burnedPrior.length} lingering URIToken(s) to reclaim XAH reserve.`);
@@ -1492,6 +1547,10 @@ async function spinupEvernode({
     badIps.has(h.ip) ||
     envExcludes.some((ex) => String(h.domain || '').toLowerCase().includes(ex) || String(h.ip || '').includes(ex));
 
+  const fleetBlacklist = createFleetDiscoveryBlacklist({
+    initialDomains: process.env.SUPERDEX_ALLOW_BROKEN_DOMAINS === '1' ? [] : DEFAULT_KNOWN_BROKEN_DOMAINS,
+  });
+
   const prioritized = dirList
     .map((h) => ({
       address: h.address,
@@ -1513,6 +1572,7 @@ async function spinupEvernode({
         (badAsns.has(a.asn) ? 1 : 0) - (badAsns.has(b.asn) ? 1 : 0) ||
         a.leaseEvr - b.leaseEvr ||
         (b.isV31 ? 1 : 0) - (a.isV31 ? 1 : 0) ||
+        (a.freeSlots < 3 ? 0 : 1) - (b.freeSlots < 3 ? 0 : 1) ||
         b.freeSlots - a.freeSlots
     );
 
@@ -1520,7 +1580,7 @@ async function spinupEvernode({
   const perDomainCount = new Map();
   const shortlist = [];
   for (const h of prioritized) {
-    if (isExcludedHost(h)) continue;
+    if (isExcludedHost(h) || fleetBlacklist.isBlocked(h).blocked) continue;
     const asnCount = perAsnCount.get(h.asn) || 0;
     const domCount = h.rootDomain ? (perDomainCount.get(h.rootDomain) || 0) : 0;
     if (asnCount >= 8 || (h.rootDomain && domCount >= 3)) continue;
@@ -1529,7 +1589,6 @@ async function spinupEvernode({
     shortlist.push(h);
   }
 
-  const fleetBlacklist = createFleetDiscoveryBlacklist();
   const enrichedHosts = [];
   for (let i = 0; i < shortlist.length; i += 12) {
     const batch = shortlist.slice(i, i + 12);
@@ -1682,15 +1741,58 @@ async function spinupEvernode({
     const usedIp = new Set();
     const usedS16 = new Set();
     const usedDom = new Set();
-    const usedAsn = new Set();
+    const asnCounts = new Map();
     const inboundVerified = new Set();
-    const addUsed = (n) => { usedIp.add(n.ip); usedS16.add(n.slash16); usedDom.add(n.rootDomain); usedAsn.add(n.asn); };
-    const removeUsed = (n) => { usedIp.delete(n.ip); usedS16.delete(n.slash16); usedDom.delete(n.rootDomain); usedAsn.delete(n.asn); };
+    const addUsed = (n) => {
+      usedIp.add(n.ip);
+      usedS16.add(n.slash16);
+      usedDom.add(n.rootDomain);
+      const asn = String(n.asn || '').trim().toUpperCase();
+      if (asn) asnCounts.set(asn, (asnCounts.get(asn) || 0) + 1);
+    };
+    const removeUsed = (n) => {
+      usedIp.delete(n.ip);
+      usedS16.delete(n.slash16);
+      usedDom.delete(n.rootDomain);
+      const asn = String(n.asn || '').trim().toUpperCase();
+      if (asn) {
+        const next = (asnCounts.get(asn) || 0) - 1;
+        if (next <= 0) asnCounts.delete(asn);
+        else asnCounts.set(asn, next);
+      }
+    };
 
-    while (queue.length > 0 && nodes.length < targetClusterSize) {
+    const maxSecondPassPerAsn = targetClusterSize >= 8 ? Math.min(2, Math.max(1, targetQuorum - 1)) : 1;
+    let currentMaxPerAsn = 1;
+    let deferredAsnPassQueue = [];
+    let secondPassActivated = false;
+
+    while (nodes.length < targetClusterSize) {
+      if (queue.length === 0) {
+        if (!secondPassActivated && maxSecondPassPerAsn > 1 && deferredAsnPassQueue.length > 0) {
+          secondPassActivated = true;
+          currentMaxPerAsn = maxSecondPassPerAsn;
+          console.log(
+            `  [Phase 1] Unique healthy Safe Enclave ASNs exhausted at ${nodes.length}/${targetClusterSize}; ` +
+            `filling remaining ${targetClusterSize - nodes.length} slot(s) across distinct /16 subnets & operator domains ` +
+            `(maxPerAsn=${currentMaxPerAsn}, quorum-guard compliant)...`
+          );
+          queue.push(...deferredAsnPassQueue);
+          deferredAsnPassQueue = [];
+        } else {
+          break;
+        }
+      }
+
       const host = queue.shift();
       if (fleetBlacklist.isBlocked(host).blocked) continue;
-      if (usedIp.has(host.ip) || usedS16.has(host.slash16) || usedDom.has(host.rootDomain) || usedAsn.has(host.asn)) continue;
+      if (usedIp.has(host.ip) || usedS16.has(host.slash16) || usedDom.has(host.rootDomain)) continue;
+      if (!canSelectHostForDiversity(host, { usedIp, usedS16, usedDom, asnCounts, maxPerAsn: currentMaxPerAsn })) {
+        if (!secondPassActivated && maxSecondPassPerAsn > 1) {
+          deferredAsnPassQueue.push(host);
+        }
+        continue;
+      }
 
       const singleMomentEvr = Number(host.leaseEvr || 0);
       const committedExtendEvr = (targetMoments - 1) * nodes.reduce((sum, n) => sum + Number(n.leaseAmountEvr || 0), 0);
@@ -1734,15 +1836,23 @@ async function spinupEvernode({
       cumulativeEvrSpent += singleMomentEvr;
       const hostAddr = inst.domain || host.domain || inst.ip;
       const gpTcpPort = Number(inst.gp_tcp_port || inst.gp_tcp_port1 || 0);
-      const portsOk =
-        gpTcpPort > 0 &&
-        (await checkTcpPort(host.ip || hostAddr, inst.user_port)) &&
-        (await checkTcpPort(host.ip || hostAddr, inst.peer_port));
+      let portsOk = false;
+      if (gpTcpPort > 0) {
+        for (let pAttempt = 1; pAttempt <= 3; pAttempt++) {
+          const uOk = await checkTcpPort(host.ip || hostAddr, inst.user_port);
+          const pOk = uOk ? await checkTcpPort(host.ip || hostAddr, inst.peer_port) : false;
+          if (uOk && pOk) {
+            portsOk = true;
+            break;
+          }
+          if (pAttempt < 3) await sleep(2500);
+        }
+      }
       const tlsTrusted = portsOk ? await verifyPublicTlsCert(host.ip || hostAddr, inst.user_port, hostAddr) : false;
       const verification = handlePostLeaseVerificationResult(host, { portsOk, gpTcpPort, tlsTrusted }, fleetBlacklist);
       if (!verification.accepted) {
         const bl = verification.blacklistResult;
-        const skippedSiblings = queue.filter((q) =>
+        const skippedSiblings = [...queue, ...deferredAsnPassQueue].filter((q) =>
           (bl.rootDomain && q.rootDomain === bl.rootDomain) ||
           (bl.asn && String(q.asn || '').trim().toUpperCase() === bl.asn)
         ).length;
@@ -1821,7 +1931,42 @@ async function spinupEvernode({
     }
 
     if (nodes.length < targetClusterSize) {
+      if (nodes.length > 0) {
+        console.warn(`  [Phase 1] Insufficient Safe Enclave hosts (${nodes.length}/${targetClusterSize}); terminating ${nodes.length} partial lease(s) to reclaim XAH reserve...`);
+        for (const n of nodes) {
+          if (!n.uriTokenId) continue;
+          await tenant.terminateLease(n.uriTokenId).catch(() => {});
+        }
+        await sleep(3000);
+        await burnUnlistedUriTokensOnTenant(tenant, wallets.tenant.address, new Set());
+      }
+      try { fs.rmSync(ACTIVE_CLUSTER_FILE, { force: true }); } catch { /* ignore */ }
       throw new Error(`Only acquired ${nodes.length}/${targetClusterSize} ASN-diverse Safe Enclave hosts with CA-trusted TLS + gp_tcp_port`);
+    }
+
+    const trustCheck = assessQuorumTrust(
+      nodes.map((n) => ({
+        pubKeyHex: n.nodePublicKey,
+        ip: n.ip,
+        asn: n.asn,
+        domain: n.domain,
+        daemonSynced: true,
+      })),
+      {
+        quorumThreshold: targetQuorum,
+        maxPerSubnet: 1,
+        maxPerDomain: 1,
+        maxPerAsn: maxSecondPassPerAsn,
+      }
+    );
+    if (!trustCheck.trusted) {
+      for (const n of nodes) {
+        if (n.uriTokenId) await tenant.terminateLease(n.uriTokenId).catch(() => {});
+      }
+      await sleep(3000);
+      await burnUnlistedUriTokensOnTenant(tenant, wallets.tenant.address, new Set());
+      try { fs.rmSync(ACTIVE_CLUSTER_FILE, { force: true }); } catch { /* ignore */ }
+      throw new Error(`Cluster cohort failed quorum-guard diversity check: ${JSON.stringify(trustCheck.violations)}`);
     }
 
     if (targetMoments > 1) {
@@ -2185,6 +2330,7 @@ if (require.main === module) {
 
 module.exports = {
   QUORUM_PROFILES,
+  DEFAULT_KNOWN_BROKEN_DOMAINS,
   resolveQuorumProfile,
   computeQuorumSecurityPosture,
   extractRegistrableDomain,
@@ -2193,6 +2339,7 @@ module.exports = {
   probeTlsTrustState,
   probeCandidatePreLeaseTls,
   handlePostLeaseVerificationResult,
+  canSelectHostForDiversity,
   spinupEvernode,
   retireOperatorXahauVault,
   runAutonomousJitSolver,

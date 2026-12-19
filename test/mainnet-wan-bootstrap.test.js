@@ -39,18 +39,22 @@ const {
   resolveCanonicalIntentResults,
   SuperDexLiveBridge,
 } = require('../src/bridge/rpc-adapters');
+const { assessQuorumTrust } = require('../src/bridge/quorum-guard');
 const { runHotPocketRound } = require('../src/hp-runtime');
 const {
   generateHpOwnerKeypair,
   signHpOwnerPayload,
 } = require('../deploy/mainnet/run-mainnet');
 const {
+  DEFAULT_KNOWN_BROKEN_DOMAINS,
+  computeQuorumSecurityPosture,
   extractRegistrableDomain,
   createFleetDiscoveryBlacklist,
   inferCandidateSashimonoUserPorts,
   probeTlsTrustState,
   probeCandidatePreLeaseTls,
   handlePostLeaseVerificationResult,
+  canSelectHostForDiversity,
 } = require('../deploy/mainnet/spinup-evernode');
 const { generateTraderIdentity, signSuperDexAction } = require('../sdk/superdex-client');
 
@@ -566,8 +570,9 @@ describe('Mainnet WAN Bootstrap, Zero-Dep Codecs & Esplora Binary Adapter', () =
     assert.equal(extractRegistrableDomain('2001:db8::1'), '');
     assert.equal(extractRegistrableDomain(''), '');
 
-    assert.deepEqual(inferCandidateSashimonoUserPorts('evernode5.nodethecode.com'), [30521, 30522]);
-    assert.deepEqual(inferCandidateSashimonoUserPorts('node18.evernode.online'), [31821, 31822]);
+    assert.deepEqual(inferCandidateSashimonoUserPorts('evernode5.nodethecode.com'), [30521, 30522, 30523]);
+    assert.deepEqual(inferCandidateSashimonoUserPorts('node18.evernode.online'), [31821, 31822, 31823]);
+    assert.deepEqual(inferCandidateSashimonoUserPorts('x133.evernodehub.dev'), [43321, 43322, 43323]);
     assert.deepEqual(inferCandidateSashimonoUserPorts('standalone.example.org'), [26201]);
   });
 
@@ -737,5 +742,99 @@ describe('Mainnet WAN Bootstrap, Zero-Dep Codecs & Esplora Binary Adapter', () =
     assert.equal(fleetBlacklist.isBlocked({ domain: 'evernode99.nodethecode.com', asn: 'AS99999' }).scope, 'domain');
     assert.equal(fleetBlacklist.isBlocked({ domain: 'brandnew.example.org', asn: 'AS11525' }).scope, 'asn');
     assert.equal(fleetBlacklist.isBlocked({ domain: 'evernode5.zerp.network', asn: 'AS13037' }).blocked, false);
+  });
+
+  it('treats pre-handshake TCP disconnects as unreachable and completes 10/10 quorum-guard-compliant two-pass diversity across 8 ASNs / 10 /16 subnets', async () => {
+    const { EventEmitter } = require('events');
+
+    // 1. Pre-handshake TCP disconnect containing the word "TLS" must be 'unreachable', NOT 'untrusted'
+    const disconnectProbe = await probeTlsTrustState('127.0.0.1', 43322, 'x133.evernodehub.dev', {
+      tlsConnectFn: () => {
+        const ee = new EventEmitter();
+        ee.destroy = () => {};
+        setImmediate(() => {
+          ee.emit('error', new Error('Client network socket disconnected before secure TLS connection was established'));
+        });
+        return ee;
+      },
+    });
+    assert.equal(disconnectProbe.status, 'unreachable');
+
+    // 2. Default known-broken domains exclude confirmed broken fleets before leasing
+    const seededBl = createFleetDiscoveryBlacklist({ initialDomains: DEFAULT_KNOWN_BROKEN_DOMAINS });
+    assert.equal(seededBl.isBlocked({ domain: 'uae7.evernode.vip', asn: 'AS62005' }).blocked, true);
+    assert.equal(seededBl.isBlocked({ domain: 'evernode2.nodethecode.com', asn: 'AS11525' }).blocked, true);
+    assert.equal(seededBl.isBlocked({ domain: 'x75.bitbuster.dev', asn: 'AS5617' }).blocked, true);
+    assert.equal(seededBl.isBlocked({ domain: 'x133.evernodehub.dev', asn: 'AS5617' }).blocked, false);
+
+    // 3. Two-pass diversity selector (Pass 1 maxPerAsn=1 -> Pass 2 maxPerAsn=2 across distinct /16 & rootDomain)
+    const liveLikeQueue = [
+      { ip: '162.230.154.10', slash16: '162.230', domain: 'node12.evernode.info', rootDomain: 'evernode.info', asn: 'AS7018' },
+      { ip: '104.51.122.17', slash16: '104.51', domain: 'evernode3.sbnodes.org', rootDomain: 'sbnodes.org', asn: 'AS7018' }, // distinct /16 & domain on AS7018
+      { ip: '162.230.154.99', slash16: '162.230', domain: 'node9.evernode.net', rootDomain: 'evernode.net', asn: 'AS7018' }, // duplicate /16 (MUST reject!)
+      { ip: '74.99.183.180', slash16: '74.99', domain: 'snitznode12.snitzcreek.vip', rootDomain: 'snitzcreek.vip', asn: 'AS701' },
+      { ip: '47.206.91.159', slash16: '47.206', domain: 'evernode12.infoevernode.xyz', rootDomain: 'infoevernode.xyz', asn: 'AS5650' },
+      { ip: '82.127.116.50', slash16: '82.127', domain: 'evernode21.jinoevernode.com', rootDomain: 'jinoevernode.com', asn: 'AS3215' },
+      { ip: '92.154.80.4', slash16: '92.154', domain: 'evernode23.jinoevr.com', rootDomain: 'jinoevr.com', asn: 'AS3215' }, // distinct /16 & domain on AS3215
+      { ip: '168.119.35.215', slash16: '168.119', domain: 'node2.evernodebyvirtum.xyz', rootDomain: 'evernodebyvirtum.xyz', asn: 'AS24940' },
+      { ip: '64.223.131.72', slash16: '64.223', domain: 'node21.evernode.online', rootDomain: 'evernode.online', asn: 'AS13977' },
+      { ip: '84.203.124.211', slash16: '84.203', domain: 'flow1.theflow123.xyz', rootDomain: 'theflow123.xyz', asn: 'AS31122' },
+      { ip: '79.189.90.220', slash16: '79.189', domain: 'x133.evernodehub.dev', rootDomain: 'evernodehub.dev', asn: 'AS5617' },
+    ];
+
+    const usedIp = new Set();
+    const usedS16 = new Set();
+    const usedDom = new Set();
+    const asnCounts = new Map();
+    const selected = [];
+    const deferred = [];
+    const queue = [...liveLikeQueue];
+    let currentMaxPerAsn = 1;
+    let secondPass = false;
+
+    while (selected.length < 10) {
+      if (queue.length === 0) {
+        if (!secondPass && deferred.length > 0) {
+          secondPass = true;
+          currentMaxPerAsn = 2;
+          queue.push(...deferred.splice(0));
+        } else {
+          break;
+        }
+      }
+      const host = queue.shift();
+      if (usedIp.has(host.ip) || usedS16.has(host.slash16) || usedDom.has(host.rootDomain)) continue;
+      if (!canSelectHostForDiversity(host, { usedIp, usedS16, usedDom, asnCounts, maxPerAsn: currentMaxPerAsn })) {
+        if (!secondPass) deferred.push(host);
+        continue;
+      }
+      usedIp.add(host.ip);
+      usedS16.add(host.slash16);
+      usedDom.add(host.rootDomain);
+      asnCounts.set(host.asn, (asnCounts.get(host.asn) || 0) + 1);
+      selected.push(host);
+    }
+
+    assert.equal(selected.length, 10, 'Two-pass selector MUST acquire 10/10 hosts across 8 unique ASNs and 10 distinct /16 subnets');
+    assert.equal(new Set(selected.map((s) => s.slash16)).size, 10);
+    assert.equal(new Set(selected.map((s) => s.rootDomain)).size, 10);
+    assert.equal(new Set(selected.map((s) => s.asn)).size, 8);
+    assert.equal(selected.some((s) => s.domain === 'node9.evernode.net'), false, 'Duplicate /16 subnet must never be selected');
+
+    // Pass 1 hosts come first (first 8 are all unique ASNs), Pass 2 fills slots 9 & 10
+    assert.equal(new Set(selected.slice(0, 8).map((s) => s.asn)).size, 8);
+
+    // Must pass quorum-guard assessQuorumTrust AND computeQuorumSecurityPosture
+    const guard = assessQuorumTrust(
+      selected.map((s, idx) => ({ pubKeyHex: `ed${String(idx).padStart(64, '0')}`, ip: s.ip, asn: s.asn, domain: s.domain, daemonSynced: true })),
+      { quorumThreshold: 7, maxPerSubnet: 1, maxPerDomain: 1, maxPerAsn: 2 }
+    );
+    assert.equal(guard.trusted, true, `Expected trusted quorum, got violations: ${JSON.stringify(guard.violations)}`);
+
+    const posture = computeQuorumSecurityPosture({ quorumSize: 10, quorumThreshold: 7, nodes: selected });
+    assert.equal(posture.productionGrade, true);
+    assert.equal(posture.asnDiverse, true);
+    assert.equal(posture.uniqueAsns, 8);
+    assert.equal(posture.uniqueSubnets, 10);
   });
 });

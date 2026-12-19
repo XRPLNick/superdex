@@ -182,7 +182,7 @@ async function probeHostSafeEnclave(domain, {
 async function fetchVerifiedEvrPanelDirectory({
   directoryUrl = 'https://evernode.app/api/hosts',
   httpReq = httpRequest,
-  maxPages = 10,
+  maxPages = 25,
   timeoutMs = 8000,
 } = {}) {
   const map = new Map();
