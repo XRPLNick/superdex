@@ -340,6 +340,7 @@ const DEFAULT_KNOWN_BROKEN_DOMAINS = Object.freeze([
   'aholtonode.com',
   'nodeharbor.dev',
   'bitbuster.dev',
+  'evernodehub.dev',
 ]);
 
 const MULTI_PART_PUBLIC_SUFFIXES = new Set([
@@ -539,6 +540,7 @@ async function probeCandidatePreLeaseTls(
     sashimonoPortTimeoutMs = 1400,
     ca = undefined,
     probeTlsFn = probeTlsTrustState,
+    checkTcpFn = checkTcpPort,
   } = {}
 ) {
   const directTarget = host?.ip || host?.domain;
@@ -571,13 +573,17 @@ async function probeCandidatePreLeaseTls(
     res443 = domainRes;
   }
 
+  const usedInferredEvrPanelPorts = !Array.isArray(host?.candidateUserPorts) && Number(host?.activeInstances || 0) > 0;
   const candidatePorts = Array.isArray(host?.candidateUserPorts)
     ? host.candidateUserPorts
-    : (Number(host?.activeInstances || 0) > 0 ? inferCandidateSashimonoUserPorts(host?.domain) : []);
+    : (usedInferredEvrPanelPorts ? inferCandidateSashimonoUserPorts(host?.domain) : []);
 
   if (candidatePorts.length > 0) {
     const portResults = await Promise.all(
-      candidatePorts.map((port) => probeTlsFn(directTarget, port, sni, { timeoutMs: sashimonoPortTimeoutMs, ca }))
+      candidatePorts.map(async (port) => ({
+        port: Number(port),
+        ...(await probeTlsFn(directTarget, port, sni, { timeoutMs: sashimonoPortTimeoutMs, ca })),
+      }))
     );
     const untrustedPort = portResults.find((r) => r.status === 'untrusted');
     if (untrustedPort) {
@@ -589,7 +595,27 @@ async function probeCandidatePreLeaseTls(
         reason: untrustedPort.code || 'sashimono_tls_untrusted',
       };
     }
-    if (portResults.some((r) => r.status === 'trusted')) {
+    const trustedPorts = portResults.filter((r) => r.status === 'trusted');
+    if (trustedPorts.length > 0) {
+      if (usedInferredEvrPanelPorts) {
+        const evrPanelTrusted = trustedPorts.filter(
+          (r) => r.port >= 30121 && (r.port % 100) >= 21 && (r.port % 100) <= 25
+        );
+        if (evrPanelTrusted.length > 0) {
+          const peerChecks = await Promise.all(
+            evrPanelTrusted.map((r) => checkTcpFn(directTarget, r.port - 10, sashimonoPortTimeoutMs))
+          );
+          if (!peerChecks.some(Boolean)) {
+            return {
+              ok: false,
+              stage: 'sashimono_peer_port',
+              sashimonoVerified: false,
+              inconclusive: false,
+              reason: 'sashimono_peer_port_unreachable',
+            };
+          }
+        }
+      }
       return {
         ok: true,
         stage: 'sashimono_user_port',
@@ -618,15 +644,25 @@ function handlePostLeaseVerificationResult(host, { portsOk, gpTcpPort, tlsTruste
   return { accepted: false, blacklistResult };
 }
 
-function canSelectHostForDiversity(host, { usedIp, usedS16, usedDom, asnCounts, maxPerAsn = 1 } = {}) {
+function canSelectHostForDiversity(
+  host,
+  { usedIp, usedS16, slash16Counts, usedDom, asnCounts, maxPerAsn = 1, maxPerSlash16 = 1 } = {}
+) {
   if (!host) return false;
   if (usedIp && host.ip && usedIp.has(host.ip)) return false;
-  if (usedS16 && host.slash16 && usedS16.has(host.slash16)) return false;
   const dom = host.rootDomain || extractRegistrableDomain(host.domain || '');
   if (usedDom && dom && usedDom.has(dom)) return false;
+  const s16Cap = Math.max(1, Number(maxPerSlash16 || 1));
+  if (host.slash16) {
+    if (slash16Counts) {
+      if ((slash16Counts.get(host.slash16) || 0) >= s16Cap) return false;
+    } else if (usedS16 && s16Cap <= 1 && usedS16.has(host.slash16)) {
+      return false;
+    }
+  }
   const asn = String(host.asn || '').trim().toUpperCase();
-  const cap = Math.max(1, Number(maxPerAsn || 1));
-  if (asnCounts && asn && (asnCounts.get(asn) || 0) >= cap) return false;
+  const asnCap = Math.max(1, Number(maxPerAsn || 1));
+  if (asnCounts && asn && (asnCounts.get(asn) || 0) >= asnCap) return false;
   return true;
 }
 
@@ -1328,13 +1364,19 @@ function computeQuorumSecurityPosture({ quorumSize = 10, quorumThreshold = 7, no
   const uniqueAsns = new Set(list.map((nd) => nd && nd.asn).filter(Boolean)).size;
   const uniqueSubnets = new Set(list.map((nd) => nd && nd.slash16).filter(Boolean)).size;
   const asnCountMap = new Map();
+  const subnetCountMap = new Map();
   for (const nd of list) {
     const asn = nd && nd.asn ? String(nd.asn).trim().toUpperCase() : '';
     if (asn) asnCountMap.set(asn, (asnCountMap.get(asn) || 0) + 1);
+    const s16 = nd && nd.slash16 ? String(nd.slash16).trim() : '';
+    if (s16) subnetCountMap.set(s16, (subnetCountMap.get(s16) || 0) + 1);
   }
   const maxAsnConcentration = asnCountMap.size > 0 ? Math.max(...asnCountMap.values()) : 0;
+  const maxSubnetConcentration = subnetCountMap.size > 0 ? Math.max(...subnetCountMap.values()) : 0;
   const maxAllowedPerAsn = n >= 8 ? 2 : 1;
-  const subnetCheckOk = uniqueSubnets === 0 || uniqueSubnets >= Math.min(list.length, n);
+  const subnetCheckOk =
+    uniqueSubnets === 0 ||
+    (maxSubnetConcentration <= maxAllowedPerAsn && uniqueSubnets >= Math.min(list.length, Math.ceil(n / maxAllowedPerAsn)));
   const asnDiverse = list.length === 0
     ? true
     : (
@@ -1739,20 +1781,24 @@ async function spinupEvernode({
     await tenant.prepareAccount();
 
     const usedIp = new Set();
-    const usedS16 = new Set();
+    const slash16Counts = new Map();
     const usedDom = new Set();
     const asnCounts = new Map();
     const inboundVerified = new Set();
     const addUsed = (n) => {
       usedIp.add(n.ip);
-      usedS16.add(n.slash16);
+      if (n.slash16) slash16Counts.set(n.slash16, (slash16Counts.get(n.slash16) || 0) + 1);
       usedDom.add(n.rootDomain);
       const asn = String(n.asn || '').trim().toUpperCase();
       if (asn) asnCounts.set(asn, (asnCounts.get(asn) || 0) + 1);
     };
     const removeUsed = (n) => {
       usedIp.delete(n.ip);
-      usedS16.delete(n.slash16);
+      if (n.slash16) {
+        const nextS16 = (slash16Counts.get(n.slash16) || 0) - 1;
+        if (nextS16 <= 0) slash16Counts.delete(n.slash16);
+        else slash16Counts.set(n.slash16, nextS16);
+      }
       usedDom.delete(n.rootDomain);
       const asn = String(n.asn || '').trim().toUpperCase();
       if (asn) {
@@ -1762,34 +1808,50 @@ async function spinupEvernode({
       }
     };
 
-    const maxSecondPassPerAsn = targetClusterSize >= 8 ? Math.min(2, Math.max(1, targetQuorum - 1)) : 1;
-    let currentMaxPerAsn = 1;
-    let deferredAsnPassQueue = [];
-    let secondPassActivated = false;
+    const maxDiversityCap = targetClusterSize >= 8 ? Math.min(2, Math.max(1, targetQuorum - 1)) : 1;
+    const diversityPasses = maxDiversityCap > 1
+      ? [
+          { pass: 1, maxPerAsn: 1, maxPerSlash16: 1 },
+          { pass: 2, maxPerAsn: maxDiversityCap, maxPerSlash16: 1 },
+          { pass: 3, maxPerAsn: maxDiversityCap, maxPerSlash16: maxDiversityCap },
+        ]
+      : [{ pass: 1, maxPerAsn: 1, maxPerSlash16: 1 }];
+    let passIdx = 0;
+    let deferredPassQueue = [];
 
     while (nodes.length < targetClusterSize) {
       if (queue.length === 0) {
-        if (!secondPassActivated && maxSecondPassPerAsn > 1 && deferredAsnPassQueue.length > 0) {
-          secondPassActivated = true;
-          currentMaxPerAsn = maxSecondPassPerAsn;
+        if (passIdx + 1 < diversityPasses.length && deferredPassQueue.length > 0) {
+          passIdx += 1;
+          const nextPass = diversityPasses[passIdx];
           console.log(
-            `  [Phase 1] Unique healthy Safe Enclave ASNs exhausted at ${nodes.length}/${targetClusterSize}; ` +
-            `filling remaining ${targetClusterSize - nodes.length} slot(s) across distinct /16 subnets & operator domains ` +
-            `(maxPerAsn=${currentMaxPerAsn}, quorum-guard compliant)...`
+            `  [Phase 1] Pass ${nextPass.pass - 1} exhausted at ${nodes.length}/${targetClusterSize}; ` +
+            `filling remaining ${targetClusterSize - nodes.length} slot(s) across distinct IPs & operator domains ` +
+            `(maxPerAsn=${nextPass.maxPerAsn}, maxPerSubnet=${nextPass.maxPerSlash16}, quorum-guard compliant)...`
           );
-          queue.push(...deferredAsnPassQueue);
-          deferredAsnPassQueue = [];
+          queue.push(...deferredPassQueue);
+          deferredPassQueue = [];
         } else {
           break;
         }
       }
 
+      const activePass = diversityPasses[passIdx];
       const host = queue.shift();
       if (fleetBlacklist.isBlocked(host).blocked) continue;
-      if (usedIp.has(host.ip) || usedS16.has(host.slash16) || usedDom.has(host.rootDomain)) continue;
-      if (!canSelectHostForDiversity(host, { usedIp, usedS16, usedDom, asnCounts, maxPerAsn: currentMaxPerAsn })) {
-        if (!secondPassActivated && maxSecondPassPerAsn > 1) {
-          deferredAsnPassQueue.push(host);
+      if (usedIp.has(host.ip) || usedDom.has(host.rootDomain)) continue;
+      if (
+        !canSelectHostForDiversity(host, {
+          usedIp,
+          slash16Counts,
+          usedDom,
+          asnCounts,
+          maxPerAsn: activePass.maxPerAsn,
+          maxPerSlash16: activePass.maxPerSlash16,
+        })
+      ) {
+        if (passIdx + 1 < diversityPasses.length) {
+          deferredPassQueue.push(host);
         }
         continue;
       }
@@ -1852,7 +1914,7 @@ async function spinupEvernode({
       const verification = handlePostLeaseVerificationResult(host, { portsOk, gpTcpPort, tlsTrusted }, fleetBlacklist);
       if (!verification.accepted) {
         const bl = verification.blacklistResult;
-        const skippedSiblings = [...queue, ...deferredAsnPassQueue].filter((q) =>
+        const skippedSiblings = [...queue, ...deferredPassQueue].filter((q) =>
           (bl.rootDomain && q.rootDomain === bl.rootDomain) ||
           (bl.asn && String(q.asn || '').trim().toUpperCase() === bl.asn)
         ).length;
@@ -1954,9 +2016,9 @@ async function spinupEvernode({
       })),
       {
         quorumThreshold: targetQuorum,
-        maxPerSubnet: 1,
+        maxPerSubnet: maxDiversityCap,
         maxPerDomain: 1,
-        maxPerAsn: maxSecondPassPerAsn,
+        maxPerAsn: maxDiversityCap,
       }
     );
     if (!trustCheck.trusted) {

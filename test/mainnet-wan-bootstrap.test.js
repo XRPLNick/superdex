@@ -760,81 +760,112 @@ describe('Mainnet WAN Bootstrap, Zero-Dep Codecs & Esplora Binary Adapter', () =
     });
     assert.equal(disconnectProbe.status, 'unreachable');
 
-    // 2. Default known-broken domains exclude confirmed broken fleets before leasing
+    // 2. Pre-lease inferred evrPanel peer_port check catches NAT-firewalled peer_port (e.g. evernodehub.dev 43321 open, 43311 closed)
+    const peerPortBlocked = await probeCandidatePreLeaseTls(
+      { domain: 'x133.evernodehub.dev', ip: '79.189.90.220', activeInstances: 1 },
+      {
+        probeTlsFn: async (_host, port) => (port === 443 || port === 43321 ? { status: 'trusted' } : { status: 'unreachable' }),
+        checkTcpFn: async (_host, port) => port !== 43311,
+      }
+    );
+    assert.equal(peerPortBlocked.ok, false);
+    assert.equal(peerPortBlocked.stage, 'sashimono_peer_port');
+
+    const peerPortOpen = await probeCandidatePreLeaseTls(
+      { domain: 'evernode3.sbnodes.org', ip: '104.51.122.17', activeInstances: 1 },
+      {
+        probeTlsFn: async (_host, port) => (port === 443 || port === 30321 ? { status: 'trusted' } : { status: 'unreachable' }),
+        checkTcpFn: async (_host, port) => port === 30311,
+      }
+    );
+    assert.equal(peerPortOpen.ok, true);
+    assert.equal(peerPortOpen.stage, 'sashimono_user_port');
+    assert.equal(peerPortOpen.sashimonoVerified, true);
+
+    // 3. Default known-broken domains exclude confirmed broken fleets before leasing
     const seededBl = createFleetDiscoveryBlacklist({ initialDomains: DEFAULT_KNOWN_BROKEN_DOMAINS });
     assert.equal(seededBl.isBlocked({ domain: 'uae7.evernode.vip', asn: 'AS62005' }).blocked, true);
     assert.equal(seededBl.isBlocked({ domain: 'evernode2.nodethecode.com', asn: 'AS11525' }).blocked, true);
     assert.equal(seededBl.isBlocked({ domain: 'x75.bitbuster.dev', asn: 'AS5617' }).blocked, true);
-    assert.equal(seededBl.isBlocked({ domain: 'x133.evernodehub.dev', asn: 'AS5617' }).blocked, false);
+    assert.equal(seededBl.isBlocked({ domain: 'x171.evernodehub.dev', asn: 'AS5617' }).blocked, true);
+    assert.equal(seededBl.isBlocked({ domain: 'snitznode10.snitzcreek.my', asn: 'AS701' }).blocked, false);
 
-    // 3. Two-pass diversity selector (Pass 1 maxPerAsn=1 -> Pass 2 maxPerAsn=2 across distinct /16 & rootDomain)
+    // 4. 3-pass progressive diversity selector matching live Evernode Mainnet pool (7 ASNs, 9 /16 subnets, 10 distinct IPs & domains)
     const liveLikeQueue = [
-      { ip: '162.230.154.10', slash16: '162.230', domain: 'node12.evernode.info', rootDomain: 'evernode.info', asn: 'AS7018' },
-      { ip: '104.51.122.17', slash16: '104.51', domain: 'evernode3.sbnodes.org', rootDomain: 'sbnodes.org', asn: 'AS7018' }, // distinct /16 & domain on AS7018
-      { ip: '162.230.154.99', slash16: '162.230', domain: 'node9.evernode.net', rootDomain: 'evernode.net', asn: 'AS7018' }, // duplicate /16 (MUST reject!)
-      { ip: '74.99.183.180', slash16: '74.99', domain: 'snitznode12.snitzcreek.vip', rootDomain: 'snitzcreek.vip', asn: 'AS701' },
-      { ip: '47.206.91.159', slash16: '47.206', domain: 'evernode12.infoevernode.xyz', rootDomain: 'infoevernode.xyz', asn: 'AS5650' },
-      { ip: '82.127.116.50', slash16: '82.127', domain: 'evernode21.jinoevernode.com', rootDomain: 'jinoevernode.com', asn: 'AS3215' },
-      { ip: '92.154.80.4', slash16: '92.154', domain: 'evernode23.jinoevr.com', rootDomain: 'jinoevr.com', asn: 'AS3215' }, // distinct /16 & domain on AS3215
-      { ip: '168.119.35.215', slash16: '168.119', domain: 'node2.evernodebyvirtum.xyz', rootDomain: 'evernodebyvirtum.xyz', asn: 'AS24940' },
-      { ip: '64.223.131.72', slash16: '64.223', domain: 'node21.evernode.online', rootDomain: 'evernode.online', asn: 'AS13977' },
-      { ip: '84.203.124.211', slash16: '84.203', domain: 'flow1.theflow123.xyz', rootDomain: 'theflow123.xyz', asn: 'AS31122' },
-      { ip: '79.189.90.220', slash16: '79.189', domain: 'x133.evernodehub.dev', rootDomain: 'evernodehub.dev', asn: 'AS5617' },
+      { ip: '162.230.154.155', slash16: '162.230', domain: 'node12.evernode.info', rootDomain: 'evernode.info', asn: 'AS7018' },
+      { ip: '104.51.122.17', slash16: '104.51', domain: 'evernode2.sbnodes.org', rootDomain: 'sbnodes.org', asn: 'AS7018' }, // Pass 2: distinct /16 on AS7018
+      { ip: '162.230.154.157', slash16: '162.230', domain: 'node9.evernode.net', rootDomain: 'evernode.net', asn: 'AS7018' }, // 3rd on AS7018 (MUST NOT be picked)
+      { ip: '74.99.183.180', slash16: '74.99', domain: 'snitznode8.snitzcreek.vip', rootDomain: 'snitzcreek.vip', asn: 'AS701' },
+      { ip: '74.99.183.179', slash16: '74.99', domain: 'snitznode10.snitzcreek.my', rootDomain: 'snitzcreek.my', asn: 'AS701' }, // Pass 3: distinct IP & domain on AS701 (2/2)
+      { ip: '47.206.91.159', slash16: '47.206', domain: 'evernode7.infoevernode.xyz', rootDomain: 'infoevernode.xyz', asn: 'AS5650' },
+      { ip: '82.127.116.50', slash16: '82.127', domain: 'evernode16.jinoevernode.com', rootDomain: 'jinoevernode.com', asn: 'AS3215' },
+      { ip: '92.154.80.4', slash16: '92.154', domain: 'evernode9.jinoevr.com', rootDomain: 'jinoevr.com', asn: 'AS3215' }, // Pass 2: distinct /16 on AS3215
+      { ip: '168.119.35.215', slash16: '168.119', domain: 'node4.evernodebyvirtum.xyz', rootDomain: 'evernodebyvirtum.xyz', asn: 'AS24940' },
+      { ip: '64.223.131.72', slash16: '64.223', domain: 'node28.evernode.online', rootDomain: 'evernode.online', asn: 'AS13977' },
+      { ip: '84.203.124.211', slash16: '84.203', domain: 'flow16.theflow123.xyz', rootDomain: 'theflow123.xyz', asn: 'AS31122' },
     ];
 
     const usedIp = new Set();
-    const usedS16 = new Set();
+    const slash16Counts = new Map();
     const usedDom = new Set();
     const asnCounts = new Map();
     const selected = [];
-    const deferred = [];
+    let deferred = [];
     const queue = [...liveLikeQueue];
-    let currentMaxPerAsn = 1;
-    let secondPass = false;
+    const passes = [
+      { maxPerAsn: 1, maxPerSlash16: 1 },
+      { maxPerAsn: 2, maxPerSlash16: 1 },
+      { maxPerAsn: 2, maxPerSlash16: 2 },
+    ];
+    let passIdx = 0;
 
     while (selected.length < 10) {
       if (queue.length === 0) {
-        if (!secondPass && deferred.length > 0) {
-          secondPass = true;
-          currentMaxPerAsn = 2;
-          queue.push(...deferred.splice(0));
+        if (passIdx + 1 < passes.length && deferred.length > 0) {
+          passIdx += 1;
+          queue.push(...deferred);
+          deferred = [];
         } else {
           break;
         }
       }
+      const p = passes[passIdx];
       const host = queue.shift();
-      if (usedIp.has(host.ip) || usedS16.has(host.slash16) || usedDom.has(host.rootDomain)) continue;
-      if (!canSelectHostForDiversity(host, { usedIp, usedS16, usedDom, asnCounts, maxPerAsn: currentMaxPerAsn })) {
-        if (!secondPass) deferred.push(host);
+      if (usedIp.has(host.ip) || usedDom.has(host.rootDomain)) continue;
+      if (!canSelectHostForDiversity(host, { usedIp, slash16Counts, usedDom, asnCounts, maxPerAsn: p.maxPerAsn, maxPerSlash16: p.maxPerSlash16 })) {
+        if (passIdx + 1 < passes.length) deferred.push(host);
         continue;
       }
       usedIp.add(host.ip);
-      usedS16.add(host.slash16);
+      slash16Counts.set(host.slash16, (slash16Counts.get(host.slash16) || 0) + 1);
       usedDom.add(host.rootDomain);
       asnCounts.set(host.asn, (asnCounts.get(host.asn) || 0) + 1);
       selected.push(host);
     }
 
-    assert.equal(selected.length, 10, 'Two-pass selector MUST acquire 10/10 hosts across 8 unique ASNs and 10 distinct /16 subnets');
-    assert.equal(new Set(selected.map((s) => s.slash16)).size, 10);
+    assert.equal(selected.length, 10, '3-pass selector MUST acquire 10/10 hosts across 7 ASNs, 9 /16 subnets, and 10 distinct IPs & domains');
+    assert.equal(new Set(selected.map((s) => s.ip)).size, 10);
     assert.equal(new Set(selected.map((s) => s.rootDomain)).size, 10);
-    assert.equal(new Set(selected.map((s) => s.asn)).size, 8);
-    assert.equal(selected.some((s) => s.domain === 'node9.evernode.net'), false, 'Duplicate /16 subnet must never be selected');
+    assert.equal(new Set(selected.map((s) => s.slash16)).size, 9);
+    assert.equal(new Set(selected.map((s) => s.asn)).size, 7);
+    assert.equal(selected.some((s) => s.domain === 'node9.evernode.net'), false, '3rd host on AS7018 must never be selected');
 
-    // Pass 1 hosts come first (first 8 are all unique ASNs), Pass 2 fills slots 9 & 10
-    assert.equal(new Set(selected.slice(0, 8).map((s) => s.asn)).size, 8);
+    // Pass 1 takes all 7 unique ASNs first, Pass 2 takes distinct /16 (sbnodes.org + jinoevr.com), Pass 3 takes snitzcreek.my
+    assert.equal(new Set(selected.slice(0, 7).map((s) => s.asn)).size, 7);
+    assert.equal(new Set(selected.slice(0, 9).map((s) => s.slash16)).size, 9);
+    assert.equal(selected[9].rootDomain, 'snitzcreek.my');
 
     // Must pass quorum-guard assessQuorumTrust AND computeQuorumSecurityPosture
     const guard = assessQuorumTrust(
       selected.map((s, idx) => ({ pubKeyHex: `ed${String(idx).padStart(64, '0')}`, ip: s.ip, asn: s.asn, domain: s.domain, daemonSynced: true })),
-      { quorumThreshold: 7, maxPerSubnet: 1, maxPerDomain: 1, maxPerAsn: 2 }
+      { quorumThreshold: 7, maxPerSubnet: 2, maxPerDomain: 1, maxPerAsn: 2 }
     );
     assert.equal(guard.trusted, true, `Expected trusted quorum, got violations: ${JSON.stringify(guard.violations)}`);
 
     const posture = computeQuorumSecurityPosture({ quorumSize: 10, quorumThreshold: 7, nodes: selected });
     assert.equal(posture.productionGrade, true);
     assert.equal(posture.asnDiverse, true);
-    assert.equal(posture.uniqueAsns, 8);
-    assert.equal(posture.uniqueSubnets, 10);
+    assert.equal(posture.uniqueAsns, 7);
+    assert.equal(posture.uniqueSubnets, 9);
   });
 });
