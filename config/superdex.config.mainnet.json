@@ -19,6 +19,8 @@
     "XRP": null,
     "XLM": null
   },
+  "zeroOperatorCustody": true,
+  "masterlessFrostVaults": true,
   "recoveryPubXHex": null,
   "assets": {
     "BTC": { "chain": "BTC", "decimals": 8, "maxVaultTvl": "5000000000", "minFreeOutflowAtomic": "5000000" },

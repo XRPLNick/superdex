@@ -734,6 +734,42 @@ function verifyXrplSingleSig(txFields) {
   }
 }
 
+function prepareXrplEd25519SingleSign(txFields, ed25519PubKey32) {
+  const pub32 = Buffer.isBuffer(ed25519PubKey32)
+    ? ed25519PubKey32
+    : Buffer.from(String(ed25519PubKey32 || ''), 'hex');
+  if (pub32.length !== 32) {
+    throw new Error('prepareXrplEd25519SingleSign requires 32-byte Ed25519 public key');
+  }
+  const signingPubKeyHex = ed25519PrefixedPubKey(pub32).toString('hex').toUpperCase();
+  const forSign = { ...txFields, SigningPubKey: signingPubKeyHex };
+  const payload = computeXrplSingleSignPayload(forSign);
+  return { forSign, signingPubKeyHex, payload };
+}
+
+function assembleXrplEd25519SingleSignedTx(txFields, ed25519PubKey32, signature64) {
+  const { forSign, signingPubKeyHex } = prepareXrplEd25519SingleSign(txFields, ed25519PubKey32);
+  const sigBuf = Buffer.isBuffer(signature64)
+    ? signature64
+    : Buffer.from(String(signature64 || ''), 'hex');
+  if (sigBuf.length !== 64) {
+    throw new Error('assembleXrplEd25519SingleSignedTx requires 64-byte Ed25519 signature');
+  }
+  const fullTx = { ...forSign, TxnSignature: sigBuf.toString('hex').toUpperCase() };
+  if (!verifyXrplSingleSig(fullTx)) {
+    throw new Error('Invalid assembled XRPL/Xahau Ed25519 FROST signature');
+  }
+  const txBlob = serializeXrplObject(fullTx, { signingOnly: false });
+  const txHash = sha512Half(Buffer.from('TXN\0', 'ascii'), txBlob).toString('hex').toUpperCase();
+  return {
+    tx: fullTx,
+    signingPubKeyHex,
+    txBlob,
+    txBlobHex: txBlob.toString('hex').toUpperCase(),
+    txHash,
+  };
+}
+
 function computeXrplMultiSignPayload(txFields, signerAccountOrId20) {
   const signerId = Buffer.isBuffer(signerAccountOrId20)
     ? signerAccountOrId20
@@ -1352,6 +1388,8 @@ module.exports = {
   signXrplSingleSigAny,
   signXrplSingleSig,
   verifyXrplSingleSig,
+  prepareXrplEd25519SingleSign,
+  assembleXrplEd25519SingleSignedTx,
   computeXrplMultiSignDigest,
   signXrplMultiSign,
   assembleXrplMultiSignedTx,

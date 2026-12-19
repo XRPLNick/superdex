@@ -39,11 +39,17 @@ const {
   TF_IMMEDIATE_OR_CANCEL,
   encodeXrplEd25519Seed,
   deriveXrplKeypairFromSecret,
+  deriveClassicAddressFromEd25519Pub,
   encodeStellarPublicKey,
+  buildXrplPayment,
   buildXrplOfferCreate,
   buildXrplTrustSet,
   buildXahauRemit,
   signXrplSingleSigAny,
+  buildStellarChangeTrustTx,
+  signStellarTx,
+  attachStellarSignatures,
+  computeStellarTxHash,
 } = require('../../src/chains/tx-codecs');
 const { deriveSingleKeyTaprootWallet } = require('../../src/chains/bitcoin-taproot');
 const { generateMoneroStandardWallet } = require('../../src/chains/monero');
@@ -52,12 +58,12 @@ const {
   sealKekForValidatorNode,
   inspectPublicEvrPanelTelemetry,
 } = require('../../src/crypto/enclave');
-const { httpRequest } = require('../../src/bridge/rpc-adapters');
+const { httpRequest, StellarHorizonAdapter } = require('../../src/bridge/rpc-adapters');
 const { assessQuorumTrust } = require('../../src/bridge/quorum-guard');
 const { fetchVerifiedEvrPanelDirectory } = require('../testnet/discover-hosts');
 const { buildSashimonoBundle, uploadSashimonoBundle } = require('../testnet/sashimono-bundle');
 const { sha256Hex } = require('../sashimono-web-daemon');
-const { retireMasterKey } = require('../local/retire-master');
+const { retireMasterKey, retireStellarMasterKey } = require('../local/retire-master');
 const { generateTraderIdentity, signSuperDexAction } = require('../../sdk/superdex-client');
 const {
   XrplNativeDexVenue,
@@ -91,7 +97,14 @@ const MAINNET_CONFIG_PATH = path.join(ROOT, 'config', 'superdex.config.mainnet.j
 const XAHAU_RPC_URL = 'https://xahau.network';
 const XAHAU_WSS_URL = 'wss://xahau.network';
 const EVR_ISSUER = 'rEvernodee8dJLaFsujS6q1EiXvZYmHXr8';
+const XRPL_RPC_URL = 'https://xrplcluster.com';
+const RLUSD_ISSUER = 'rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De';
+const RLUSD_HEX = '524C555344000000000000000000000000000000';
+const STELLAR_HORIZON_URL = 'https://horizon.stellar.org';
+const STELLAR_PASSPHRASE = 'Public Global Stellar Network ; September 2015';
+const USDC_XLM_ISSUER = 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN';
 const LSF_DISABLE_MASTER = 0x00100000;
+const ALL_VAULT_CHAINS = Object.freeze(['BTC', 'LTC', 'XMR', 'ADA', 'SOL', 'ALGO', 'NEAR', 'XAH', 'XRP', 'XLM']);
 const XMR_RPC_URLS = [
   'http://node.sethforprivacy.com:18089',
   'http://nodes.hashvault.pro:18081',
@@ -230,6 +243,91 @@ async function queryXrplAccount(rpcUrl, address, lineFilter = null) {
     }
   }
   return out;
+}
+
+async function queryStellarAccount(horizonUrl, address) {
+  try {
+    const cleanUrl = String(horizonUrl || '').replace(/\/+$/, '');
+    const res = await httpRequest(`${cleanUrl}/accounts/${address}`, { method: 'GET', timeoutMs: 10000 });
+    if (res.statusCode !== 200) {
+      return {
+        exists: false,
+        balance: 0,
+        stroops: 0n,
+        sequence: 0n,
+        signers: [],
+        thresholds: null,
+        hasUsdcLine: false,
+        masterWeight: 1,
+      };
+    }
+    const acct = JSON.parse(res.text || '{}');
+    const balances = Array.isArray(acct.balances) ? acct.balances : [];
+    const native = balances.find((b) => b.asset_type === 'native');
+    const balNum = native ? Number(native.balance || 0) : 0;
+    const stroops = native ? BigInt(Math.round(balNum * 1e7)) : 0n;
+    const hasUsdcLine = balances.some(
+      (b) => b.asset_code === 'USDC' && b.asset_issuer === USDC_XLM_ISSUER
+    );
+    const signers = Array.isArray(acct.signers) ? acct.signers : [];
+    const masterSigner = signers.find((s) => s.key === address);
+    const masterWeight = masterSigner ? Number(masterSigner.weight) : 1;
+    return {
+      exists: true,
+      balance: balNum,
+      stroops,
+      sequence: BigInt(acct.sequence || '0'),
+      signers,
+      thresholds: acct.thresholds || null,
+      hasUsdcLine,
+      masterWeight,
+    };
+  } catch {
+    return {
+      exists: false,
+      balance: 0,
+      stroops: 0n,
+      sequence: 0n,
+      signers: [],
+      thresholds: null,
+      hasUsdcLine: false,
+      masterWeight: 1,
+    };
+  }
+}
+
+function rotateRetiredVaultBootstrapIfNeeded(
+  wallets,
+  chain,
+  isRetiredOnLedger = false,
+  { walletsFilePath = WALLETS_FILE } = {}
+) {
+  if (!wallets || typeof wallets !== 'object') {
+    throw new Error('rotateRetiredVaultBootstrapIfNeeded requires wallets object');
+  }
+  wallets.vaultBootstrap = wallets.vaultBootstrap || {};
+  const entry = wallets.vaultBootstrap[chain];
+  const hasSecret = chain === 'XLM' ? Boolean(entry?.privKeyHex) : Boolean(entry?.seed);
+  const needsRotate = !entry || entry.masterKeyRetired === true || !hasSecret || isRetiredOnLedger === true;
+  if (!needsRotate) {
+    return { rotated: false, previousAddress: entry.address, wallet: entry };
+  }
+  const previousAddress = entry?.address || null;
+  if (previousAddress) {
+    wallets.archivedVaults = Array.isArray(wallets.archivedVaults) ? wallets.archivedVaults : [];
+    wallets.archivedVaults.push({
+      chain,
+      address: previousAddress,
+      masterKeyRetired: true,
+      archivedAt: new Date().toISOString(),
+    });
+  }
+  const fresh = chain === 'XLM' ? generateStellarWallet() : generateXrplWallet();
+  wallets.vaultBootstrap[chain] = fresh;
+  if (walletsFilePath) {
+    writeJsonAtomic(walletsFilePath, wallets, 0o600);
+  }
+  return { rotated: true, previousAddress, wallet: fresh };
 }
 
 async function submitAndWaitXrplTx(rpcUrl, chainLabel, signed) {
@@ -1296,14 +1394,6 @@ async function retireOperatorXahauVault({
   retireMasterKeyFn = retireMasterKey,
   logger = console.log,
 } = {}) {
-  if ((Number(xahVaultFlags) & LSF_DISABLE_MASTER) !== 0) {
-    return {
-      chain: 'XAH',
-      vaultAccount: xahVaultAddr,
-      alreadyDisabled: true,
-      lsfDisableMaster: true,
-    };
-  }
   if (!Array.isArray(nodes) || nodes.length < 2) {
     throw new Error('retireOperatorXahauVault requires at least 2 active cluster nodes');
   }
@@ -1327,6 +1417,221 @@ async function retireOperatorXahauVault({
     throw new Error(`Xahau vault master-key retirement failed verification on ${xahVaultAddr}`);
   }
   return proof;
+}
+
+async function retireAndVerifyAllApplicableVaults({
+  nodes,
+  finalStatuses,
+  configuredVaultAccounts = {},
+  recoveryPubXHex = null,
+  wallets = null,
+  walletsFilePath = null,
+  xahRpcUrl = XAHAU_RPC_URL,
+  xrpRpcUrl = XRPL_RPC_URL,
+  xlmHorizonUrl = STELLAR_HORIZON_URL,
+  xlmPassphrase = STELLAR_PASSPHRASE,
+  targetClusterSize = 2,
+  outDir = OUT_DIR,
+  pollIntervalMs = 1200,
+  queryNodeStatusFn = undefined,
+  retireMasterKeyFn = retireMasterKey,
+  retireStellarMasterKeyFn = retireStellarMasterKey,
+  logger = console.log,
+} = {}) {
+  // 1. Forbid any single-key Taproot CSV recovery leaf on BTC / LTC
+  if (recoveryPubXHex != null && String(recoveryPubXHex).trim() !== '') {
+    throw new Error(
+      'Zero-operator-custody violation: single-key Taproot recoveryPubXHex is forbidden on mainnet vaults'
+    );
+  }
+
+  // 2. Verify full cluster agreement on all 10 vault addresses and complete L1 signer sets
+  if (!Array.isArray(nodes) || nodes.length < 2) {
+    throw new Error('retireAndVerifyAllApplicableVaults requires at least 2 active cluster nodes');
+  }
+  if (!Array.isArray(finalStatuses) || finalStatuses.length !== nodes.length) {
+    throw new Error('retireAndVerifyAllApplicableVaults requires finalStatuses from every validator node');
+  }
+  const minSigners = Math.max(2, Number(targetClusterSize || nodes.length));
+  const refStatus = finalStatuses[0];
+  const refVaults = refStatus?.vaultAddresses || {};
+  for (const chain of ALL_VAULT_CHAINS) {
+    if (!refVaults[chain] || typeof refVaults[chain] !== 'string') {
+      throw new Error(`Missing cluster vault address for ${chain} after DKG lock`);
+    }
+  }
+  const xrplSignersCount = refStatus?.signerList?.xrplSigners?.length || 0;
+  const stellarSignersCount = refStatus?.signerList?.stellarSigners?.length || 0;
+  if (xrplSignersCount < minSigners || stellarSignersCount < minSigners) {
+    throw new Error(
+      `Cannot retire vault master keys: insufficient cluster signers ` +
+      `(xrpl=${xrplSignersCount}, stellar=${stellarSignersCount}, required>=${minSigners})`
+    );
+  }
+  for (let i = 1; i < finalStatuses.length; i++) {
+    const peerVaults = finalStatuses[i]?.vaultAddresses || {};
+    for (const chain of ALL_VAULT_CHAINS) {
+      if (peerVaults[chain] !== refVaults[chain]) {
+        throw new Error(
+          `Cluster vault address mismatch on ${chain} between validator #1 (${refVaults[chain]}) and validator #${i + 1} (${peerVaults[chain]})`
+        );
+      }
+    }
+  }
+
+  // 3. Fail-closed master-key retirement on every configured MultiSign bootstrap vault (XAH, XRP, XLM)
+  const retiredProofs = {};
+  const scrubbedChains = [];
+
+  const scrubBootstrapSecret = (chain, proof) => {
+    const entry = wallets?.vaultBootstrap?.[chain];
+    if (!entry) return;
+    if (chain === 'XLM') {
+      delete entry.privKeyHex;
+      entry.privKeyHex = null;
+    } else {
+      delete entry.seed;
+      entry.seed = null;
+    }
+    entry.masterKeyRetired = true;
+    entry.retiredAt = proof?.retiredAt || new Date().toISOString();
+    scrubbedChains.push(chain);
+  };
+
+  if (configuredVaultAccounts?.XAH) {
+    if (refVaults.XAH !== configuredVaultAccounts.XAH) {
+      throw new Error(`XAH vault mismatch: cluster=${refVaults.XAH}, configured=${configuredVaultAccounts.XAH}`);
+    }
+    const proof = await retireOperatorXahauVault({
+      nodes,
+      xahVaultAddr: configuredVaultAccounts.XAH,
+      vaultSeed: wallets?.vaultBootstrap?.XAH?.seed,
+      rpcUrl: xahRpcUrl,
+      networkId: 21337,
+      feeDrops: '2000',
+      outDir,
+      pollIntervalMs,
+      queryNodeStatusFn,
+      retireMasterKeyFn,
+      logger,
+    });
+    retiredProofs.XAH = proof;
+    scrubBootstrapSecret('XAH', proof);
+  }
+
+  if (configuredVaultAccounts?.XRP) {
+    if (refVaults.XRP !== configuredVaultAccounts.XRP) {
+      throw new Error(`XRP vault mismatch: cluster=${refVaults.XRP}, configured=${configuredVaultAccounts.XRP}`);
+    }
+    const xrpSeed = wallets?.vaultBootstrap?.XRP?.seed;
+    if (!xrpSeed) {
+      throw new Error(`Cannot retire XRP vault master key on ${configuredVaultAccounts.XRP}: missing bootstrap seed`);
+    }
+    const proof = await retireMasterKeyFn({
+      clusterNodes: nodes,
+      chain: 'XRP',
+      rpcUrl: xrpRpcUrl,
+      masterSecret: xrpSeed,
+      expectedVaultAccount: configuredVaultAccounts.XRP,
+      feeDrops: '2000',
+      outFile: outDir ? path.join(outDir, 'retire-master.xrp.proof.json') : null,
+      pollIntervalMs,
+      ...(queryNodeStatusFn ? { queryNodeStatusFn } : {}),
+      logger,
+    });
+    if (!proof || proof.lsfDisableMaster !== true) {
+      throw new Error(`XRPL vault master-key retirement failed verification on ${configuredVaultAccounts.XRP}`);
+    }
+    retiredProofs.XRP = proof;
+    scrubBootstrapSecret('XRP', proof);
+  }
+
+  if (configuredVaultAccounts?.XLM) {
+    if (refVaults.XLM !== configuredVaultAccounts.XLM) {
+      throw new Error(`XLM vault mismatch: cluster=${refVaults.XLM}, configured=${configuredVaultAccounts.XLM}`);
+    }
+    const xlmPrivHex = wallets?.vaultBootstrap?.XLM?.privKeyHex;
+    if (!xlmPrivHex) {
+      throw new Error(`Cannot retire XLM vault master key on ${configuredVaultAccounts.XLM}: missing bootstrap privKeyHex`);
+    }
+    const proof = await retireStellarMasterKeyFn({
+      clusterNodes: nodes,
+      horizonUrl: xlmHorizonUrl,
+      masterPrivKeyHex: xlmPrivHex,
+      expectedVaultAccount: configuredVaultAccounts.XLM,
+      networkPassphrase: xlmPassphrase,
+      outFile: outDir ? path.join(outDir, 'retire-master.xlm.proof.json') : null,
+      pollIntervalMs,
+      ...(queryNodeStatusFn ? { queryNodeStatusFn } : {}),
+      logger,
+    });
+    if (!proof || proof.masterWeightAfter !== 0) {
+      throw new Error(`Stellar vault master-key retirement failed verification on ${configuredVaultAccounts.XLM}`);
+    }
+    retiredProofs.XLM = proof;
+    scrubBootstrapSecret('XLM', proof);
+  }
+
+  if (scrubbedChains.length > 0 && wallets && walletsFilePath) {
+    writeJsonAtomic(walletsFilePath, wallets, 0o600);
+  }
+
+  // 4. Cross-chain zero-operator-custody audit across ALL 10 vault chains
+  const operatorControlledAddresses = new Set();
+  if (wallets?.tenant?.seed && wallets?.tenant?.address) {
+    operatorControlledAddresses.add(wallets.tenant.address);
+  }
+  if (wallets?.trader?.XRP?.seed && wallets?.trader?.XRP?.address) {
+    operatorControlledAddresses.add(wallets.trader.XRP.address);
+  }
+  if (wallets?.trader?.XLM?.privKeyHex && wallets?.trader?.XLM?.address) {
+    operatorControlledAddresses.add(wallets.trader.XLM.address);
+  }
+  if (wallets?.trader?.BTC?.privKeyHex && wallets?.trader?.BTC?.address) {
+    operatorControlledAddresses.add(wallets.trader.BTC.address);
+  }
+  if (wallets?.trader?.XMR?.spendPrivHex && wallets?.trader?.XMR?.address) {
+    operatorControlledAddresses.add(wallets.trader.XMR.address);
+  }
+  for (const chain of ['XAH', 'XRP', 'XLM']) {
+    const entry = wallets?.vaultBootstrap?.[chain];
+    if (entry?.address && !retiredProofs[chain]) {
+      operatorControlledAddresses.add(entry.address);
+    }
+  }
+
+  const custodyModelByChain = {};
+  for (const chain of ALL_VAULT_CHAINS) {
+    const addr = refVaults[chain];
+    if (operatorControlledAddresses.has(addr)) {
+      throw new Error(
+        `Zero-operator-custody violation on ${chain} vault (${addr}): matches unretired single-key operator wallet`
+      );
+    }
+    if (retiredProofs[chain]) {
+      custodyModelByChain[chain] = 'multisig_master_retired';
+    } else if (configuredVaultAccounts?.[chain]) {
+      throw new Error(`Configured MultiSign vault ${chain} (${addr}) lacks verified master-key retirement proof`);
+    } else {
+      custodyModelByChain[chain] = 'frost_dkg_masterless';
+    }
+  }
+  custodyModelByChain.ZEC = 'direct_l1_solver_no_vault';
+  custodyModelByChain.DASH = 'direct_l1_solver_no_vault';
+
+  const retiredList = Object.keys(retiredProofs);
+  const masterlessList = ALL_VAULT_CHAINS.filter((c) => custodyModelByChain[c] === 'frost_dkg_masterless');
+  logger(
+    `  [Vault Lock] All 10/10 chain vaults verified zero-operator-custody ` +
+    `(retired=[${retiredList.join(', ') || 'none'}], masterlessFrost=[${masterlessList.join(', ')}], scrubbed=[${scrubbedChains.join(', ') || 'none'}])`
+  );
+
+  return {
+    ok: true,
+    retiredProofs,
+    scrubbedChains,
+    custodyModelByChain,
+  };
 }
 
 const QUORUM_PROFILES = {
@@ -1537,15 +1842,26 @@ async function spinupEvernode({
     xahTenant = await queryXrplAccount(XAHAU_RPC_URL, wallets.tenant.address, { peer: EVR_ISSUER, currency: 'EVR' });
   }
 
-  const xahVaultAddr = wallets.vaultBootstrap.XAH.address;
+  let xahVaultAddr = wallets.vaultBootstrap.XAH.address;
   let xahVaultInfo = await queryXrplAccount(XAHAU_RPC_URL, xahVaultAddr, { peer: EVR_ISSUER, currency: 'EVR' });
+  const xahRot = rotateRetiredVaultBootstrapIfNeeded(
+    wallets,
+    'XAH',
+    xahVaultInfo.exists && (xahVaultInfo.flags & LSF_DISABLE_MASTER) !== 0,
+    { walletsFilePath: WALLETS_FILE }
+  );
+  if (xahRot.rotated) {
+    console.log(`[Phase 0] Rotated previously retired Xahau vault (${xahRot.previousAddress}) -> fresh vault ${xahRot.wallet.address}`);
+    xahVaultAddr = xahRot.wallet.address;
+    xahVaultInfo = await queryXrplAccount(XAHAU_RPC_URL, xahVaultAddr, { peer: EVR_ISSUER, currency: 'EVR' });
+  }
   if (!xahVaultInfo.exists || !xahVaultInfo.hasLine) {
-    if (xahTenant.balance < minRequiredXah + 1.30) {
+    if (xahTenant.balance < minRequiredXah + 1.55) {
       throw new Error(
-        `First-time Xahau vault bootstrap (${xahVaultAddr}) requires >= ${(minRequiredXah + 1.30).toFixed(2)} XAH on ${wallets.tenant.address} (have ${xahTenant.balance.toFixed(4)} XAH)`
+        `First-time Xahau vault bootstrap (${xahVaultAddr}) requires >= ${(minRequiredXah + 1.55).toFixed(2)} XAH on ${wallets.tenant.address} (have ${xahTenant.balance.toFixed(4)} XAH)`
       );
     }
-    console.log(`[Phase 0] Activating Xahau entry vault ${xahVaultAddr} via atomic XLS-55d Remit...`);
+    console.log(`[Phase 0] Activating Xahau entry vault ${xahVaultAddr} via atomic XLS-55d Remit (1.50 XAH reserve for SignerList + EVR)...`);
     // Ensure tiny EVR exists first to seed the vault trustline atomically
     if (xahTenant.lineBalance < 0.005) {
       const buyTiny = buildXrplOfferCreate({
@@ -1563,7 +1879,7 @@ async function spinupEvernode({
     const actVaultTx = buildXahauRemit({
       account: wallets.tenant.address,
       destination: xahVaultAddr,
-      amounts: ['50000', { currency: 'EVR', issuer: EVR_ISSUER, value: '0.001' }],
+      amounts: ['300000', { currency: 'EVR', issuer: EVR_ISSUER, value: '0.001' }],
       feeDrops: '200',
       sequence: xahTenant.sequence,
       networkId: 21337,
@@ -1572,6 +1888,102 @@ async function spinupEvernode({
     xahTenant = await queryXrplAccount(XAHAU_RPC_URL, wallets.tenant.address, { peer: EVR_ISSUER, currency: 'EVR' });
     xahVaultInfo = await queryXrplAccount(XAHAU_RPC_URL, xahVaultAddr, { peer: EVR_ISSUER, currency: 'EVR' });
   }
+  if (xahVaultInfo.exists && xahVaultInfo.balance < 1.48) {
+    const topUpDrops = String(Math.max(50_000, Math.ceil((1.50 - xahVaultInfo.balance) * 1e6)));
+    const topUpXah = Number(topUpDrops) / 1e6;
+    if (xahTenant.balance - topUpXah < minRequiredXah) {
+      throw new Error(
+        `Xahau vault ${xahVaultAddr} holds ${xahVaultInfo.balance.toFixed(4)} XAH (< 1.50 XAH needed for SignerListSet + asfDisableMaster), ` +
+        `and operator wallet ${wallets.tenant.address} (${xahTenant.balance.toFixed(4)} XAH) needs >= ${(minRequiredXah + topUpXah).toFixed(4)} XAH`
+      );
+    }
+    console.log(`[Phase 0] Topping up Xahau vault ${xahVaultAddr} (+${topUpXah.toFixed(4)} XAH -> 1.50 XAH for MultiSign reserve)...`);
+    const topUpTx = buildXrplPayment({
+      account: wallets.tenant.address,
+      destination: xahVaultAddr,
+      amount: topUpDrops,
+      feeDrops: '50',
+      sequence: xahTenant.sequence,
+      networkId: 21337,
+      memoText: 'SDEX:VAULT_RESERVE',
+    });
+    await submitAndWaitXrplTx(XAHAU_RPC_URL, 'XAH', signXrplSingleSigAny(topUpTx, wallets.tenant.seed));
+    xahTenant = await queryXrplAccount(XAHAU_RPC_URL, wallets.tenant.address, { peer: EVR_ISSUER, currency: 'EVR' });
+    xahVaultInfo = await queryXrplAccount(XAHAU_RPC_URL, xahVaultAddr, { peer: EVR_ISSUER, currency: 'EVR' });
+  }
+
+  // Probe optional funded MultiSign bootstrap vaults for XRP & XLM; when unfunded ($0 default),
+  // omit them from configuredVaultAccounts so the cluster derives born-masterless ed25519_FROST vaults!
+  let xrpVaultInfo = await queryXrplAccount(
+    XRPL_RPC_URL,
+    wallets.vaultBootstrap.XRP.address,
+    { peer: RLUSD_ISSUER, currency: RLUSD_HEX }
+  ).catch(() => ({ exists: false, balance: 0, flags: 0, sequence: 0, hasLine: false }));
+  const xrpRot = rotateRetiredVaultBootstrapIfNeeded(
+    wallets,
+    'XRP',
+    xrpVaultInfo.exists && (xrpVaultInfo.flags & LSF_DISABLE_MASTER) !== 0,
+    { walletsFilePath: WALLETS_FILE }
+  );
+  if (xrpRot.rotated) {
+    console.log(`[Phase 0] Rotated previously retired XRPL vault (${xrpRot.previousAddress}) -> fresh bootstrap ${xrpRot.wallet.address}`);
+    xrpVaultInfo = { exists: false, balance: 0, flags: 0, sequence: 0, hasLine: false };
+  }
+  let xrpBootstrapActive = Boolean(xrpVaultInfo.exists && xrpVaultInfo.balance >= 1.50);
+  if (xrpBootstrapActive && !xrpVaultInfo.hasLine) {
+    console.log(`[Phase 0] Setting RLUSD trustline on funded XRPL vault ${wallets.vaultBootstrap.XRP.address} before master-key retirement...`);
+    const rlusdTx = buildXrplTrustSet({
+      account: wallets.vaultBootstrap.XRP.address,
+      currency: RLUSD_HEX,
+      issuer: RLUSD_ISSUER,
+      limitValue: '1000000000',
+      feeDrops: '50',
+      sequence: xrpVaultInfo.sequence,
+    });
+    await submitAndWaitXrplTx(XRPL_RPC_URL, 'XRP', signXrplSingleSigAny(rlusdTx, wallets.vaultBootstrap.XRP.seed));
+  }
+
+  let xlmVaultInfo = await queryStellarAccount(STELLAR_HORIZON_URL, wallets.vaultBootstrap.XLM.address);
+  const xlmRot = rotateRetiredVaultBootstrapIfNeeded(
+    wallets,
+    'XLM',
+    xlmVaultInfo.exists && xlmVaultInfo.masterWeight === 0,
+    { walletsFilePath: WALLETS_FILE }
+  );
+  if (xlmRot.rotated) {
+    console.log(`[Phase 0] Rotated previously retired Stellar vault (${xlmRot.previousAddress}) -> fresh bootstrap ${xlmRot.wallet.address}`);
+    xlmVaultInfo = { exists: false, balance: 0, stroops: 0n, sequence: 0n, signers: [], thresholds: null, hasUsdcLine: false, masterWeight: 1 };
+  }
+  const minXlmReserveForMultisig = (3 + targetClusterSize) * 0.5 + 0.15;
+  let xlmBootstrapActive = Boolean(xlmVaultInfo.exists && xlmVaultInfo.balance >= minXlmReserveForMultisig);
+  if (xlmBootstrapActive && !xlmVaultInfo.hasUsdcLine) {
+    console.log(`[Phase 0] Setting USDC trustline on funded Stellar vault ${wallets.vaultBootstrap.XLM.address} before master-key retirement...`);
+    const ctXdr = buildStellarChangeTrustTx({
+      source: wallets.vaultBootstrap.XLM.address,
+      asset: { code: 'USDC', issuer: USDC_XLM_ISSUER },
+      feeStroops: 200,
+      sequence: xlmVaultInfo.sequence + 1n,
+    });
+    const privBuf = Buffer.from(wallets.vaultBootstrap.XLM.privKeyHex, 'hex');
+    const ctSig = signStellarTx(ctXdr, privBuf, STELLAR_PASSPHRASE);
+    const ctEnv = attachStellarSignatures(ctXdr, [ctSig]);
+    const ctHash = computeStellarTxHash(ctXdr, STELLAR_PASSPHRASE).toString('hex');
+    const xlmAdapter = new StellarHorizonAdapter({
+      horizonUrl: STELLAR_HORIZON_URL,
+      vaultAccount: wallets.vaultBootstrap.XLM.address,
+      networkPassphrase: STELLAR_PASSPHRASE,
+      timeoutMs: 20000,
+    });
+    const ctSub = await xlmAdapter.submitEnvelope(ctEnv, ctHash);
+    if (!ctSub.ok) {
+      throw new Error(`Stellar USDC ChangeTrust failed on ${wallets.vaultBootstrap.XLM.address}: ${ctSub.error}`);
+    }
+  }
+  const configuredVaultAccounts = {
+    XAH: xahVaultAddr,
+    ...(xrpBootstrapActive ? { XRP: wallets.vaultBootstrap.XRP.address } : {}),
+    ...(xlmBootstrapActive ? { XLM: wallets.vaultBootstrap.XLM.address } : {}),
+  };
 
   // Auto-buy EVR on Xahau Mainnet Native DEX if needed while preserving XLS-55d Remit XAH headroom
   const targetEvr = Math.max(Number(minEvrTarget || 0.055), Number((targetClusterSize * targetMoments * 0.0055).toFixed(4)));
@@ -2130,11 +2542,7 @@ async function spinupEvernode({
     clusterId,
     quorumThreshold: targetQuorum,
     endpoints: nodes.map((n) => n.wsUrl),
-    vaultAddresses: {
-      XAH: xahVaultAddr,
-      XRP: wallets.vaultBootstrap.XRP?.address || null,
-      XLM: wallets.vaultBootstrap.XLM?.address || null,
-    },
+    vaultAddresses: { ...configuredVaultAccounts },
     nodes: nodes.map((n) => ({
       index: n.index,
       domain: n.domain,
@@ -2163,12 +2571,10 @@ async function spinupEvernode({
       rfqProtocolFeeBps: Number(feeBps || 25),
       xmrFeePerBytePiconero: feeParams.feePerBytePiconero.toString(),
       xmrFeeQuantizationMask: feeParams.quantizationMask.toString(),
-      vaultAccounts: {
-        XAH: xahVaultAddr,
-        XRP: wallets.vaultBootstrap.XRP?.address || null,
-        XLM: wallets.vaultBootstrap.XLM?.address || null,
-      },
-      recoveryPubXHex: wallets.trader.BTC?.internalPubXHex || null,
+      zeroOperatorCustody: true,
+      masterlessFrostVaults: true,
+      vaultAccounts: configuredVaultAccounts,
+      recoveryPubXHex: null,
       rpc: {
         ...mainnetCfg.rpc,
         pollEveryRounds: 2,
@@ -2318,26 +2724,23 @@ async function spinupEvernode({
     throw new Error(`Safe Enclave + DKG lock failed: ${JSON.stringify(finalStatuses.map((s) => s?.safeEnclave))}`);
   }
 
-  // Fail-closed Xahau vault lockdown: brand-new operator vault MUST retire master key to threshold MultiSign
-  if ((xahVaultInfo.flags & LSF_DISABLE_MASTER) === 0) {
-    if ((finalStatuses[0]?.signerList?.xrplSigners?.length || 0) < Math.max(2, targetClusterSize)) {
-      throw new Error(
-        `Cannot retire Xahau vault master key on ${xahVaultAddr}: insufficient cluster signers ` +
-        `(${finalStatuses[0]?.signerList?.xrplSigners?.length || 0} < ${Math.max(2, targetClusterSize)})`
-      );
-    }
-    console.log(`  [Vault Lock] Applying ${targetQuorum}-of-${targetClusterSize} SignerListSet + asfDisableMaster on ${xahVaultAddr}...`);
-    await retireOperatorXahauVault({
-      nodes,
-      xahVaultAddr,
-      vaultSeed: wallets.vaultBootstrap.XAH.seed,
-      xahVaultFlags: xahVaultInfo.flags,
-      rpcUrl: XAHAU_RPC_URL,
-      networkId: 21337,
-      feeDrops: '2000',
-      outDir: OUT_DIR,
-    });
-  }
+  // Fail-closed multi-chain vault lockdown: retire master keys on all configured MultiSign vaults
+  // (XAH, plus XRP/XLM if funded), scrub retired bootstrap secrets, and audit all 10 vault chains
+  console.log(`  [Vault Lock] Enforcing ${targetQuorum}-of-${targetClusterSize} zero-operator-custody across all applicable vaults...`);
+  const vaultCustody = await retireAndVerifyAllApplicableVaults({
+    nodes,
+    finalStatuses,
+    configuredVaultAccounts,
+    recoveryPubXHex: null,
+    wallets,
+    walletsFilePath: WALLETS_FILE,
+    xahRpcUrl: XAHAU_RPC_URL,
+    xrpRpcUrl: XRPL_RPC_URL,
+    xlmHorizonUrl: STELLAR_HORIZON_URL,
+    xlmPassphrase: STELLAR_PASSPHRASE,
+    targetClusterSize,
+    outDir: OUT_DIR,
+  });
 
   // Verify post-DKG round advancement + Xahau RPC polling
   const dkgRound = Math.max(...finalStatuses.map((s) => Number(s?.lastRound || 0)));
@@ -2387,6 +2790,7 @@ async function spinupEvernode({
     clusterLocked: true,
     xmrVaultPrimary: finalStatuses[0].vaultAddresses.XMR,
     vaultAddresses: finalStatuses[0].vaultAddresses,
+    vaultCustody,
     safeEnclaveSummary: finalStatuses.map((s) => s.safeEnclave),
     webHosting: {
       hostedOnEvernode: true,
@@ -2405,6 +2809,7 @@ async function spinupEvernode({
   }
   console.log(`  Operator Token (0600 file)     : ${OPERATOR_TOKEN_FILE}`);
   console.log(`  Quorum Security Posture        : ${resolvedQuorum.label}`);
+  console.log(`  Vault Custody Verification     : 10/10 zero-operator-custody (retired=[${Object.keys(vaultCustody.retiredProofs).join(', ')}], masterlessFrost=all remaining)`);
   console.log(`  Zero-Prefund Vaults            : ALL 12 chains / 18 assets ($0 vault pre-funding)`);
   console.log(`  Safe Enclave Keys Sealed       : ${finalStatuses.reduce((a, s) => a + Number(s.safeEnclave?.filesSealed || 0), 0)}/${finalStatuses.reduce((a, s) => a + Number(s.safeEnclave?.filesTotal || 0), 0)} AES-256-GCM`);
   console.log(`  [WEB_TERMINAL_READY] ${nodes[0].webUrl}/`);
@@ -2459,6 +2864,8 @@ module.exports = {
   canSelectHostForDiversity,
   spinupEvernode,
   retireOperatorXahauVault,
+  retireAndVerifyAllApplicableVaults,
+  rotateRetiredVaultBootstrapIfNeeded,
   runAutonomousJitSolver,
   teardownActiveCluster,
   ensureAllChainWallets,

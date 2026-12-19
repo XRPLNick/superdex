@@ -1323,12 +1323,12 @@ async function main() {
         maxHourlyOutflowBps: 8000,
         xmrFeePerBytePiconero: feeParams.feePerBytePiconero.toString(),
         xmrFeeQuantizationMask: feeParams.quantizationMask.toString(),
+        zeroOperatorCustody: true,
+        masterlessFrostVaults: true,
         vaultAccounts: {
           XAH: xahVaultAddress,
-          XRP: wallets.vaultBootstrap.XRP.address,
-          XLM: wallets.vaultBootstrap.XLM.address,
         },
-        recoveryPubXHex: wallets.trader.BTC.internalPubXHex,
+        recoveryPubXHex: null,
         assets: {
           ...exampleCfg.assets,
           EVR: { ...exampleCfg.assets.EVR, maxVaultTvl: '1000000000000', minFreeOutflowAtomic: '50000000' },

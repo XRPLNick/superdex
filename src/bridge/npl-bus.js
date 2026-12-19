@@ -464,6 +464,9 @@ function buildPublicXmrSubaddressPool({ spendPubKey, viewPrivHex, network = 'mai
  * in `keyDir` (strictly outside HotPocket's consensus `stateDir`).
  */
 async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, timeoutMs = 5000 }) {
+  if (config?.zeroOperatorCustody === true && config?.recoveryPubXHex) {
+    throw new Error('zero_operator_custody_forbids_single_key_recovery_leaf');
+  }
   const enclaveOpts = config?.safeEnclave && typeof config.safeEnclave === 'object' ? { ...config.safeEnclave } : {};
   const l1Signer = ensureLocalL1Signer(keyDir, enclaveOpts);
   const membersHash = membersDigest(broker.members, config);
@@ -560,6 +563,15 @@ async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, timeoutMs =
     const solVaultAddress = meta.vaultAddresses?.SOL || config.vaultAccounts?.SOL || solanaAddressFromEd25519Pub(edPkg.groupPubKey);
     const algoVaultAddress = meta.vaultAddresses?.ALGO || config.vaultAccounts?.ALGO || encodeAlgorandAddress(edPkg.groupPubKey);
     const nearVaultAddress = meta.vaultAddresses?.NEAR || config.vaultAccounts?.NEAR || nearImplicitAccountFromEd25519Pub(edPkg.groupPubKey);
+    const masterlessXrplAddr = deriveClassicAddressFromEd25519Pub(edPkg.groupPubKey);
+    const xahVaultAccount = meta.vaultAddresses?.XAH || config.vaultAccounts?.XAH || masterlessXrplAddr;
+    const xrpVaultAccount =
+      meta.vaultAddresses?.XRP ||
+      config.vaultAccounts?.XRP ||
+      (config.masterlessFrostVaults === true
+        ? masterlessXrplAddr
+        : deriveClassicAddressFromEd25519Pub(crypto.createHash('sha256').update(edPkg.groupPubKey).digest()));
+    const xlmVaultAddress = meta.vaultAddresses?.XLM || config.vaultAccounts?.XLM || encodeStellarPublicKey(edPkg.groupPubKey);
     const vaultAddresses = {
       ...meta.vaultAddresses,
       LTC: ltcVaultAddress,
@@ -567,6 +579,9 @@ async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, timeoutMs =
       SOL: solVaultAddress,
       ALGO: algoVaultAddress,
       NEAR: nearVaultAddress,
+      XAH: xahVaultAccount,
+      XRP: xrpVaultAccount,
+      XLM: xlmVaultAddress,
       ADA: adaVaultAddress,
     };
     return {
@@ -653,7 +668,9 @@ async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, timeoutMs =
   const xahVaultAccount = config.vaultAccounts?.XAH || deriveClassicAddressFromEd25519Pub(edPkg.groupPubKey);
   const xrpVaultAccount =
     config.vaultAccounts?.XRP ||
-    deriveClassicAddressFromEd25519Pub(crypto.createHash('sha256').update(edPkg.groupPubKey).digest());
+    (config.masterlessFrostVaults === true
+      ? deriveClassicAddressFromEd25519Pub(edPkg.groupPubKey)
+      : deriveClassicAddressFromEd25519Pub(crypto.createHash('sha256').update(edPkg.groupPubKey).digest()));
   const xlmVaultAddress = config.vaultAccounts?.XLM || encodeStellarPublicKey(edPkg.groupPubKey);
   const adaDerived = cardanoEnterpriseAddressFromEd25519Pub(edPkg.groupPubKey, adaNetwork);
   const adaVaultAddress = config.vaultAccounts?.ADA || adaDerived.address;

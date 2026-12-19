@@ -164,14 +164,19 @@ async function retireMasterKey({
   });
   let seq = Number(infoBefore.account_data.Sequence);
   const flagsBefore = Number(infoBefore.account_data.Flags || 0);
+  const existingLists = infoBefore.signer_lists || infoBefore.account_data.signer_lists || [];
 
   if ((flagsBefore & LSF_DISABLE_MASTER) !== 0) {
+    if (!matchesDesiredSignerList(existingLists)) {
+      throw new Error(
+        `${chain} vault ${vaultAccount} already has lsfDisableMaster=true under a stale SignerList that does not match live cluster quorum`
+      );
+    }
     return { chain, vaultAccount, alreadyDisabled: true, lsfDisableMaster: true, quorum, signers };
   }
 
   // 2. Install or update SignerListSet on ledger if not matching current cluster quorum & signers
   let signerListTxHash = null;
-  const existingLists = infoBefore.signer_lists || infoBefore.account_data.signer_lists || [];
   if (!matchesDesiredSignerList(existingLists)) {
     const slTx = buildXrplSignerListSet({
       account: vaultAccount,
@@ -298,9 +303,33 @@ async function retireStellarMasterKey({
     return JSON.parse(r.text);
   };
 
+  const matchesDesiredStellarSigners = (acct) => {
+    const th = acct?.thresholds || {};
+    if (
+      Number(th.low_threshold) !== quorum ||
+      Number(th.med_threshold) !== quorum ||
+      Number(th.high_threshold) !== quorum
+    ) {
+      return false;
+    }
+    const acctSigners = Array.isArray(acct?.signers) ? acct.signers : [];
+    const master = acctSigners.find((s) => s.key === vaultAccount);
+    if (!master || Number(master.weight) !== 0) return false;
+    const activeSigners = acctSigners.filter((s) => Number(s.weight) > 0);
+    if (activeSigners.length !== signers.length) return false;
+    if (activeSigners.some((s) => Number(s.weight) !== 1)) return false;
+    const activeKeys = activeSigners.map((s) => s.key).sort();
+    return JSON.stringify(activeKeys) === JSON.stringify(signers);
+  };
+
   const before = await fetchAcct();
   const masterBefore = (before.signers || []).find((s) => s.key === vaultAccount);
   if (masterBefore && Number(masterBefore.weight) === 0) {
+    if (!matchesDesiredStellarSigners(before)) {
+      throw new Error(
+        `Stellar vault ${vaultAccount} already has master_weight=0 under a stale signer set that does not match live cluster quorum`
+      );
+    }
     return { chain: 'XLM', vaultAccount, alreadyDisabled: true, masterWeightAfter: 0, quorum, signers };
   }
 
@@ -326,24 +355,16 @@ async function retireStellarMasterKey({
   const sub = await adapter.submitEnvelope(envelope, expectedHash);
   if (!sub.ok) throw new Error(`Stellar lock vault failed: ${sub.error}`);
 
-  // 3. Verify on Horizon that master_key weight === 0 and thresholds === quorum
+  // 3. Verify on Horizon that master_key weight === 0, thresholds === quorum, and exact cluster signers installed
   const after = await waitForValidatedCondition(
     async () => {
       const acct = await fetchAcct();
-      const master = (acct.signers || []).find((s) => s.key === vaultAccount);
-      const th = acct.thresholds || {};
-      if (
-        master &&
-        Number(master.weight) === 0 &&
-        Number(th.low_threshold) === quorum &&
-        Number(th.med_threshold) === quorum &&
-        Number(th.high_threshold) === quorum
-      ) {
+      if (matchesDesiredStellarSigners(acct)) {
         return acct;
       }
       return null;
     },
-    { timeoutMs: 30000, intervalMs: 1500, label: 'Stellar masterWeight=0 lockdown' }
+    { timeoutMs: 30000, intervalMs: pollIntervalMs, label: 'Stellar masterWeight=0 lockdown' }
   );
 
   const proof = {

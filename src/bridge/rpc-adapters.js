@@ -61,10 +61,16 @@ const {
   parseRawZcashTransparentTx,
 } = require('../chains/zcash-dash');
 const {
+  deriveClassicAddressFromEd25519Pub,
+  encodeStellarPublicKey,
   buildXrplPayment,
   buildXahauRemit,
   buildXrplPayChannelClaim,
   buildStellarPaymentTx,
+  prepareXrplEd25519SingleSign,
+  assembleXrplEd25519SingleSignedTx,
+  computeStellarTxHash,
+  attachStellarSignatures,
   extractDeliveredAmount,
 } = require('../chains/tx-codecs');
 const {
@@ -2947,6 +2953,15 @@ class SuperDexLiveBridge {
         const isXah = intent.chain === 'XAH';
         const adapter = isXah ? this.adapters.xah : this.adapters.xrp;
         const vaultAccount = isXah ? this.keys.vaultAddresses.XAH : this.keys.vaultAddresses.XRP;
+        const masterlessXrplAddr = this.keys.edPkg?.groupPubKey
+          ? deriveClassicAddressFromEd25519Pub(this.keys.edPkg.groupPubKey)
+          : null;
+        const useFrostSingleSig = Boolean(
+          config?.masterlessFrostVaults === true &&
+          !config?.vaultAccounts?.[intent.chain] &&
+          masterlessXrplAddr &&
+          vaultAccount === masterlessXrplAddr
+        );
 
         let localSeq = 1;
         if (adapter) {
@@ -2968,7 +2983,9 @@ class SuperDexLiveBridge {
           : (isXah ? 21337 : undefined);
         const feeDrops = intent.feeDrops
           ? String(intent.feeDrops)
-          : String(Math.max(12, (1 + threshold) * Number(chainCfg.baseFeeDrops ?? 50)));
+          : useFrostSingleSig
+            ? String(Math.max(12, Number(chainCfg.baseFeeDrops ?? 50)))
+            : String(Math.max(12, (1 + threshold) * Number(chainCfg.baseFeeDrops ?? 50)));
 
         let txFields;
         if (intent.type.endsWith('paychannel_claim')) {
@@ -3030,33 +3047,71 @@ class SuperDexLiveBridge {
           });
         }
 
-        const msig = await collectMultiSignOverNpl({
-          broker,
-          chain: intent.chain,
-          txFields,
-          l1Signer: this.keys.l1Signer,
-          peerL1Signers: this.keys.peerL1Signers,
-          threshold,
-          tag: `${ctx.lclSeqNo}-${intent.id}`,
-          timeoutMs: this.timeoutMs,
-        });
-        if (!msig.ok) {
-          localResults.push({ intentId: intent.id, type: intent.type, status: 'rejected_pre_broadcast', error: msig.error });
-          continue;
+        let signedBlobHex = null;
+        let signedTxHash = null;
+        if (useFrostSingleSig) {
+          const quarantinedIds = Object.keys(state.quarantinedUntilRound || {});
+          const prep = prepareXrplEd25519SingleSign(txFields, this.keys.edPkg.groupPubKey);
+          const frostRes = await signFrostOverNpl({
+            ctx,
+            broker,
+            curve: 'ed25519',
+            keyPkg: this.keys.edPkg,
+            message: prep.payload,
+            lclSeqNo: ctx.lclSeqNo,
+            quarantinedIds,
+            tag: `${ctx.lclSeqNo}-${intent.id}`,
+            timeoutMs: this.timeoutMs,
+            faultMode: this.frostFaultMode,
+          });
+          if (frostRes.blamedSigners.length > 0) this._saveLocalPendingBlame(frostRes.blamedSigners);
+          if (!frostRes.ok) {
+            localResults.push({ intentId: intent.id, type: intent.type, status: 'rejected_pre_broadcast', error: frostRes.error });
+            continue;
+          }
+          const assembled = assembleXrplEd25519SingleSignedTx(txFields, this.keys.edPkg.groupPubKey, frostRes.signature);
+          signedBlobHex = assembled.txBlobHex;
+          signedTxHash = assembled.txHash;
+        } else {
+          const msig = await collectMultiSignOverNpl({
+            broker,
+            chain: intent.chain,
+            txFields,
+            l1Signer: this.keys.l1Signer,
+            peerL1Signers: this.keys.peerL1Signers,
+            threshold,
+            tag: `${ctx.lclSeqNo}-${intent.id}`,
+            timeoutMs: this.timeoutMs,
+          });
+          if (!msig.ok) {
+            localResults.push({ intentId: intent.id, type: intent.type, status: 'rejected_pre_broadcast', error: msig.error });
+            continue;
+          }
+          signedBlobHex = msig.txBlobHex;
+          signedTxHash = msig.txHash;
         }
         let status = 'submitted';
         let errMsg = null;
         if (adapter) {
-          const sub = await adapter.submitMultiSigned(msig.txBlobHex, msig.txHash);
+          const sub = await adapter.submitMultiSigned(signedBlobHex, signedTxHash);
           if (!sub.ok) {
             status = 'rejected_pre_broadcast';
             errMsg = sub.error;
           }
         }
-        localResults.push({ intentId: intent.id, type: intent.type, status, txid: msig.txHash, error: errMsg });
+        localResults.push({ intentId: intent.id, type: intent.type, status, txid: signedTxHash, error: errMsg });
       } else if (intent.type === 'stellar_payment') {
         const adapter = this.adapters.xlm;
         const passphrase = this.rpcConfig.xlm?.networkPassphrase || 'Public Global Stellar Network ; September 2015';
+        const masterlessXlmAddr = this.keys.edPkg?.groupPubKey
+          ? encodeStellarPublicKey(this.keys.edPkg.groupPubKey)
+          : null;
+        const useFrostSingleSig = Boolean(
+          config?.masterlessFrostVaults === true &&
+          !config?.vaultAccounts?.XLM &&
+          masterlessXlmAddr &&
+          this.keys.vaultAddresses.XLM === masterlessXlmAddr
+        );
         let localSeq = '1';
         if (adapter) {
           try {
@@ -3082,36 +3137,67 @@ class SuperDexLiveBridge {
                 issuer: intent.issuer,
               }
             : null,
-          feeStroops: Math.max(100, (1 + threshold) * 200),
+          feeStroops: useFrostSingleSig ? 200 : Math.max(100, (1 + threshold) * 200),
           sequence: seq,
           memoText: 'SDEX1',
         });
 
-        const msig = await collectMultiSignOverNpl({
-          broker,
-          chain: 'XLM',
-          txXdrBytes: txXdr,
-          l1Signer: this.keys.l1Signer,
-          peerL1Signers: this.keys.peerL1Signers,
-          threshold,
-          tag: `${ctx.lclSeqNo}-${intent.id}`,
-          networkPassphrase: passphrase,
-          timeoutMs: this.timeoutMs,
-        });
-        if (!msig.ok) {
-          localResults.push({ intentId: intent.id, type: intent.type, status: 'rejected_pre_broadcast', error: msig.error });
-          continue;
+        let envelope = null;
+        let txHash = null;
+        if (useFrostSingleSig) {
+          const quarantinedIds = Object.keys(state.quarantinedUntilRound || {});
+          const txHashBuf = computeStellarTxHash(txXdr, passphrase);
+          const frostRes = await signFrostOverNpl({
+            ctx,
+            broker,
+            curve: 'ed25519',
+            keyPkg: this.keys.edPkg,
+            message: txHashBuf,
+            lclSeqNo: ctx.lclSeqNo,
+            quarantinedIds,
+            tag: `${ctx.lclSeqNo}-${intent.id}`,
+            timeoutMs: this.timeoutMs,
+            faultMode: this.frostFaultMode,
+          });
+          if (frostRes.blamedSigners.length > 0) this._saveLocalPendingBlame(frostRes.blamedSigners);
+          if (!frostRes.ok) {
+            localResults.push({ intentId: intent.id, type: intent.type, status: 'rejected_pre_broadcast', error: frostRes.error });
+            continue;
+          }
+          const pub32 = Buffer.from(this.keys.edPkg.groupPubKey);
+          envelope = attachStellarSignatures(txXdr, [
+            { hint: Buffer.from(pub32.subarray(28, 32)), signature: frostRes.signature },
+          ]);
+          txHash = txHashBuf.toString('hex');
+        } else {
+          const msig = await collectMultiSignOverNpl({
+            broker,
+            chain: 'XLM',
+            txXdrBytes: txXdr,
+            l1Signer: this.keys.l1Signer,
+            peerL1Signers: this.keys.peerL1Signers,
+            threshold,
+            tag: `${ctx.lclSeqNo}-${intent.id}`,
+            networkPassphrase: passphrase,
+            timeoutMs: this.timeoutMs,
+          });
+          if (!msig.ok) {
+            localResults.push({ intentId: intent.id, type: intent.type, status: 'rejected_pre_broadcast', error: msig.error });
+            continue;
+          }
+          envelope = msig.envelope;
+          txHash = msig.txHash;
         }
         let status = 'submitted';
         let errMsg = null;
         if (adapter) {
-          const sub = await adapter.submitEnvelope(msig.envelope, msig.txHash);
+          const sub = await adapter.submitEnvelope(envelope, txHash);
           if (!sub.ok) {
             status = 'rejected_pre_broadcast';
             errMsg = sub.error;
           }
         }
-        localResults.push({ intentId: intent.id, type: intent.type, status, txid: msig.txHash, error: errMsg });
+        localResults.push({ intentId: intent.id, type: intent.type, status, txid: txHash, error: errMsg });
       } else if (intent.type === 'ada_frost_payout' || intent.type === 'ada_frost_sweep') {
         const quarantinedIds = Object.keys(state.quarantinedUntilRound || {});
         const built = buildCardanoTxBodyCbor({

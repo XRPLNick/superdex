@@ -1593,12 +1593,12 @@ async function main() {
         requireUserSignatures: true,
         payChannelSweepThresholdAtomic: '50000',
         maxHourlyOutflowBps: 8000,
+        zeroOperatorCustody: true,
+        masterlessFrostVaults: true,
         vaultAccounts: {
           XAH: wallets.vaultBootstrap.XAH.address,
-          XRP: wallets.vaultBootstrap.XRP.address,
-          XLM: wallets.vaultBootstrap.XLM.address,
         },
-        recoveryPubXHex: wallets.trader.BTC.internalPubXHex,
+        recoveryPubXHex: null,
         assets: exampleCfg.assets,
         pairs: exampleCfg.pairs,
         confirmations: {
