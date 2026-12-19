@@ -355,13 +355,14 @@ describe('Live 7-Node HotPocket Runtime, Local Daemon HTTP RPC & Sealed dist/ Bu
       const aliceBtcAddr = taprootAddressFromOutputPubX(Buffer.from(schnorr.getPublicKey(crypto.randomBytes(32))), 'mainnet');
       const aliceXrpAddr = deriveClassicAddressFromEd25519Pub(Buffer.from(ed25519.getPublicKey(crypto.randomBytes(32))));
       const mmPub = `ed${Buffer.from(ed25519.getPublicKey(crypto.randomBytes(32))).toString('hex')}`;
+      const mmTrader = `sdex_${mmPub.slice(2, 18)}`;
 
       const mmBtcTx = serializeSegWitTx({
         version: 2,
         inputs: [{ txid: crypto.randomBytes(32).toString('hex'), vout: 0, witness: [crypto.randomBytes(64)] }],
         outputs: [
           { valueSats: 1_200_000_000n, scriptPubKey: btcVaultSpk }, // 12 BTC
-          { valueSats: 0n, scriptPubKey: buildOpReturnScript('SDEX1:CREDIT:marketmaker') },
+          { valueSats: 0n, scriptPubKey: buildOpReturnScript(`SDEX1:CREDIT:${mmTrader}`) },
         ],
       });
       mineMockBtcBlock([mmBtcTx.rawHex]);
@@ -376,7 +377,7 @@ describe('Live 7-Node HotPocket Runtime, Local Daemon HTTP RPC & Sealed dist/ Bu
           Amount: '500000000000', // 500,000 XRP
           ledger_index: 4990,
           hash: crypto.randomBytes(32).toString('hex').toUpperCase(),
-          Memos: [{ Memo: { MemoData: Buffer.from('SDEX1:CREDIT:marketmaker').toString('hex') } }],
+          Memos: [{ Memo: { MemoData: Buffer.from(`SDEX1:CREDIT:${mmTrader}`).toString('hex') } }],
         },
         meta: { TransactionResult: 'tesSUCCESS', delivered_amount: '500000000000' },
       });
@@ -389,7 +390,7 @@ describe('Live 7-Node HotPocket Runtime, Local Daemon HTTP RPC & Sealed dist/ Bu
           publicKey: mmPub,
           payload: {
             action: 'add_liquidity',
-            trader: 'marketmaker',
+            trader: mmTrader,
             pair: 'BTC/XRP',
             baseAmount: '1000000000',     // 10 BTC
             quoteAmount: '400000000000',  // 400,000 XRP
@@ -399,7 +400,7 @@ describe('Live 7-Node HotPocket Runtime, Local Daemon HTTP RPC & Sealed dist/ Bu
           publicKey: mmPub,
           payload: {
             action: 'place_order',
-            trader: 'marketmaker',
+            trader: mmTrader,
             pair: 'BTC/XRP',
             side: 'buy',
             priceScaled: priceFromHumanDecimal('39500', 8, 6).toString(),

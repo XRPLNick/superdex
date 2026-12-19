@@ -81,15 +81,15 @@ async function queryHpNodeStatus(wsUrl, timeoutMs = 8000) {
   }
 }
 
-async function probeQuorumStatuses(clusterNodes, chain, signerField) {
-  if (!Array.isArray(clusterNodes) || clusterNodes.length < 3) {
-    throw new Error('retire-master requires at least 3 cluster nodes');
+async function probeQuorumStatuses(clusterNodes, chain, signerField, { queryNodeStatusFn = queryHpNodeStatus } = {}) {
+  if (!Array.isArray(clusterNodes) || clusterNodes.length < 2) {
+    throw new Error('retire-master requires clusterNodes array (length >= 2)');
   }
 
   const statuses = [];
   for (const node of clusterNodes) {
-    const st = await queryHpNodeStatus(node.wsUrl).catch(() => null);
-    if (st && st.ok && st.vaultAddresses?.[chain] && st.signerList?.[signerField]?.length >= 3) {
+    const st = await queryNodeStatusFn(node.wsUrl).catch(() => null);
+    if (st && st.ok && st.vaultAddresses?.[chain] && st.signerList?.[signerField]?.length >= 2) {
       statuses.push({ node, st });
     }
   }
@@ -107,22 +107,29 @@ async function retireMasterKey({
   masterSecret = null,
   expectedVaultAccount = null,
   networkId = undefined,
-  feeDrops = '200',
+  feeDrops = null,
   outFile = null,
+  pollIntervalMs = 1200,
+  queryNodeStatusFn = queryHpNodeStatus,
   logger = console.log,
-}) {
+} = {}) {
+  if (!Array.isArray(clusterNodes) || clusterNodes.length < 2) {
+    throw new Error('retireMasterKey requires clusterNodes array (length >= 2)');
+  }
   const secret = masterSecret || masterPrivKeyHex;
   if (!secret) throw new Error('masterPrivKeyHex or masterSecret is required');
+  if (!rpcUrl) throw new Error('rpcUrl is required');
+  const resolvedFeeDrops = feeDrops || (String(chain).toUpperCase() === 'XAH' ? '2000' : '200');
 
   // 1. Live cluster quorum probe over wss://
-  const statuses = await probeQuorumStatuses(clusterNodes, chain, 'xrplSigners');
+  const statuses = await probeQuorumStatuses(clusterNodes, chain, 'xrplSigners', { queryNodeStatusFn });
 
   const ref = statuses[0].st;
   const vaultAccount = expectedVaultAccount || ref.vaultAddresses[chain];
   const quorum = Number(ref.signerList.quorum);
   const signers = [...ref.signerList.xrplSigners].sort();
 
-  if (quorum < 2 || signers.length < 3) {
+  if (quorum < 2 || signers.length < 2 || quorum > signers.length) {
     throw new Error(`Refusing to retire master key: unsafe signerList (quorum=${quorum}, signers=${signers.length})`);
   }
 
@@ -138,6 +145,17 @@ async function retireMasterKey({
 
   logger(`[retire-master:${chain}] ${matching.length}/${clusterNodes.length} live hpcore nodes verified (${vaultAccount}, quorum ${quorum}-of-${signers.length})`);
 
+  const matchesDesiredSignerList = (lists) => {
+    if (!Array.isArray(lists) || lists.length === 0) return false;
+    const sl = lists[0];
+    if (Number(sl?.SignerQuorum) !== quorum) return false;
+    const entries = (sl?.SignerEntries || [])
+      .map((e) => e?.SignerEntry?.Account || e?.Account || '')
+      .filter(Boolean)
+      .sort();
+    return entries.length === signers.length && JSON.stringify(entries) === JSON.stringify(signers);
+  };
+
   const rpc = new XrplRpcAdapter({ chain, rpcUrl, vaultAccount, timeoutMs: 12000 });
   const infoBefore = await rpc.rpc('account_info', {
     account: vaultAccount,
@@ -151,15 +169,15 @@ async function retireMasterKey({
     return { chain, vaultAccount, alreadyDisabled: true, lsfDisableMaster: true, quorum, signers };
   }
 
-  // 2. Install SignerListSet on ledger if not yet configured
+  // 2. Install or update SignerListSet on ledger if not matching current cluster quorum & signers
   let signerListTxHash = null;
   const existingLists = infoBefore.signer_lists || infoBefore.account_data.signer_lists || [];
-  if (existingLists.length === 0) {
+  if (!matchesDesiredSignerList(existingLists)) {
     const slTx = buildXrplSignerListSet({
       account: vaultAccount,
       signerQuorum: quorum,
       signers: signers.map((account) => ({ account, weight: 1 })),
-      feeDrops,
+      feeDrops: resolvedFeeDrops,
       sequence: seq,
       networkId,
     });
@@ -170,7 +188,7 @@ async function retireMasterKey({
     logger(`[retire-master:${chain}] SignerListSet submitted (${quorum}-of-${signers.length}): ${signerListTxHash.slice(0, 16)}...`);
   }
 
-  // Verify SignerList is visible on a VALIDATED ledger BEFORE disabling master key!
+  // Verify exact SignerList is visible on a VALIDATED ledger BEFORE disabling master key!
   const checkSl = await waitForValidatedCondition(
     async () => {
       const info = await rpc.rpc('account_info', {
@@ -179,16 +197,16 @@ async function retireMasterKey({
         ledger_index: 'validated',
       });
       const slList = info.signer_lists || info.account_data.signer_lists || [];
-      if (slList.length > 0 && Number(slList[0].SignerQuorum) >= 2) return info;
+      if (matchesDesiredSignerList(slList)) return info;
       return null;
     },
-    { timeoutMs: 35000, intervalMs: 1200, label: `${chain} SignerListSet` }
+    { timeoutMs: 35000, intervalMs: pollIntervalMs, label: `${chain} SignerListSet` }
   );
 
   // 3. Final master-key transaction: irreversible AccountSet asfDisableMaster (SetFlag: 4)
   const disableTx = buildXrplDisableMasterAccountSet({
     account: vaultAccount,
-    feeDrops,
+    feeDrops: resolvedFeeDrops,
     sequence: Number(checkSl.account_data.Sequence),
     networkId,
   });
@@ -208,7 +226,7 @@ async function retireMasterKey({
       if ((flags & LSF_DISABLE_MASTER) !== 0) return info;
       return null;
     },
-    { timeoutMs: 35000, intervalMs: 1200, label: `${chain} lsfDisableMaster` }
+    { timeoutMs: 35000, intervalMs: pollIntervalMs, label: `${chain} lsfDisableMaster` }
   );
   const flagsAfter = Number(infoAfter.account_data.Flags || 0);
 
@@ -240,18 +258,24 @@ async function retireStellarMasterKey({
   expectedVaultAccount = null,
   networkPassphrase = 'Test SDF Network ; September 2015',
   outFile = null,
+  pollIntervalMs = 1500,
+  queryNodeStatusFn = queryHpNodeStatus,
   logger = console.log,
-}) {
+} = {}) {
+  if (!Array.isArray(clusterNodes) || clusterNodes.length < 2) {
+    throw new Error('retireStellarMasterKey requires clusterNodes array (length >= 2)');
+  }
   if (!masterPrivKeyHex) throw new Error('masterPrivKeyHex is required for Stellar vault lockdown');
+  if (!horizonUrl) throw new Error('horizonUrl is required for Stellar vault lockdown');
 
   // 1. Live cluster quorum probe over wss://
-  const statuses = await probeQuorumStatuses(clusterNodes, 'XLM', 'stellarSigners');
+  const statuses = await probeQuorumStatuses(clusterNodes, 'XLM', 'stellarSigners', { queryNodeStatusFn });
   const ref = statuses[0].st;
   const vaultAccount = expectedVaultAccount || ref.vaultAddresses.XLM;
   const quorum = Number(ref.signerList.quorum);
   const signers = [...ref.signerList.stellarSigners].sort();
 
-  if (quorum < 2 || signers.length < 3) {
+  if (quorum < 2 || signers.length < 2 || quorum > signers.length) {
     throw new Error(`Refusing to lock Stellar vault: unsafe signerList (quorum=${quorum}, signers=${signers.length})`);
   }
 

@@ -4,23 +4,42 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('crypto');
 const fs = require('fs');
+const http = require('http');
+const os = require('os');
 const path = require('path');
 const { ed25519 } = require('@noble/curves/ed25519.js');
 
-const { createInitialState, processRound, canonicalStringify } = require('../src/core/superdex');
+const {
+  createInitialState,
+  processRound,
+  canonicalStringify,
+  doesPubKeyOwnTrader,
+} = require('../src/core/superdex');
 const { getBalance, creditBalance } = require('../src/core/orderbook');
 const { addLiquidity } = require('../src/core/amm');
 const { adjustVaultTotal } = require('../src/core/vaults');
-const { extractDeliveredAmount, TF_PARTIAL_PAYMENT } = require('../src/chains/tx-codecs');
+const {
+  extractDeliveredAmount,
+  TF_PARTIAL_PAYMENT,
+  encodeXrplEd25519Seed,
+  deriveXrplKeypairFromSecret,
+  deriveClassicAddressFromEd25519Pub,
+} = require('../src/chains/tx-codecs');
 const { serializeSegWitTx, parseRawBitcoinTx, buildTaprootVaultScriptPubKey } = require('../src/chains/bitcoin-taproot');
 const { assessQuorumTrust, extractSubnetPrefix } = require('../src/bridge/quorum-guard');
 const { computeSrcCodeHash, verifySealedCodeHash } = require('../src/bridge/mesh-bridge');
+const { generateTraderIdentity, signSuperDexAction } = require('../sdk/superdex-client');
+const { retireMasterKey } = require('../deploy/local/retire-master');
+const { retireOperatorXahauVault } = require('../deploy/mainnet/spinup-evernode');
 
 const BASE_CONFIG = JSON.parse(
   fs.readFileSync(path.join(__dirname, '..', 'config', 'superdex.config.example.json'), 'utf8')
 );
+const MAINNET_CONFIG = JSON.parse(
+  fs.readFileSync(path.join(__dirname, '..', 'config', 'superdex.config.mainnet.json'), 'utf8')
+);
 
-describe('Red-Team Cybersecurity Audit Regression Suite (All 7 Audit Vectors)', () => {
+describe('Red-Team Cybersecurity Audit Regression Suite (All 10 Audit Vectors)', () => {
   it('Vector #1 (Oracle Poisoning Eliminated): swap pricing ignores external inputs and depends solely on committed liquidity', () => {
     const state = createInitialState(BASE_CONFIG);
     creditBalance(state, 'lp', 'BTC', 1_000_000_000n);
@@ -81,10 +100,10 @@ describe('Red-Team Cybersecurity Audit Regression Suite (All 7 Audit Vectors)', 
   it('Vector #4 (Bounded Replay Maps & Signed Nonce Replay Rejection): blocks replayed user nonces without unbounded RAM growth', () => {
     const cfg = { ...BASE_CONFIG, maxProcessedNonces: 3, requireUserSignatures: true };
     let state = createInitialState(cfg);
-    creditBalance(state, 'alice', 'XRP', 100_000_000n);
-
     const priv = crypto.randomBytes(32);
     const pubHex = Buffer.from(ed25519.getPublicKey(priv)).toString('hex');
+    const aliceTrader = `sdex_${pubHex.slice(0, 16)}`;
+    creditBalance(state, aliceTrader, 'XRP', 100_000_000n);
 
     function signAction(obj) {
       const unsigned = { ...obj, publicKeyHex: pubHex };
@@ -92,7 +111,7 @@ describe('Red-Team Cybersecurity Audit Regression Suite (All 7 Audit Vectors)', 
       return { ...unsigned, signatureHex: sig };
     }
 
-    const action1 = signAction({ action: 'cancel_order', trader: 'alice', pair: 'BTC/XRP', orderId: 'ord-999', nonce: 1 });
+    const action1 = signAction({ action: 'cancel_order', trader: aliceTrader, pair: 'BTC/XRP', orderId: 'ord-999', nonce: 1 });
     state = processRound(state, cfg, { lclSeqNo: 1, timestampMs: 1000, userInputs: [action1] }).state;
 
     // Replaying exact same signed nonce=1 MUST be rejected
@@ -103,7 +122,7 @@ describe('Red-Team Cybersecurity Audit Regression Suite (All 7 Audit Vectors)', 
     // Submit 5 sequential nonces and verify processedNonces stays strictly bounded at maxProcessedNonces=3
     state = replayRes.state;
     for (let n = 2; n <= 6; n++) {
-      const act = signAction({ action: 'cancel_order', trader: 'alice', pair: 'BTC/XRP', orderId: 'ord-999', nonce: n });
+      const act = signAction({ action: 'cancel_order', trader: aliceTrader, pair: 'BTC/XRP', orderId: 'ord-999', nonce: n });
       state = processRound(state, cfg, { lclSeqNo: n + 1, timestampMs: n * 1000, userInputs: [act] }).state;
     }
     assert.equal(state.processedNonces.length, 3, 'Replay map must stay strictly bounded');
@@ -265,5 +284,304 @@ describe('Red-Team Cybersecurity Audit Regression Suite (All 7 Audit Vectors)', 
     assert.ok(hpCfg.mesh.max_connections > 0);
     assert.ok(hpCfg.mesh.max_known_connections > 0 && hpCfg.mesh.max_known_connections < hpCfg.mesh.max_connections);
     assert.ok(hpCfg.mesh.max_bad_msgsigs_per_min > 0);
+  });
+
+  it('Vector #8 (Cross-Trader Withdrawal & Impersonation Blocked): enforces publicKeyHex/HotPocket-to-trader cryptographic binding and mainnet requireUserSignatures', () => {
+    assert.equal(MAINNET_CONFIG.requireUserSignatures, true, 'Mainnet config must enforce requireUserSignatures=true');
+
+    const victim = generateTraderIdentity();
+    const attacker = generateTraderIdentity();
+    assert.equal(doesPubKeyOwnTrader(victim.publicKeyHex, victim.traderId), true);
+    assert.equal(doesPubKeyOwnTrader(attacker.publicKeyHex, victim.traderId), false);
+
+    let state = createInitialState(MAINNET_CONFIG);
+    creditBalance(state, victim.traderId, 'EVR', 1_000_000_000n);
+    adjustVaultTotal(state, 'EVR', 1_000_000_000n);
+
+    // 8a. Attacker signs a valid Ed25519 withdrawal using attacker's keypair while claiming victim's traderId
+    const crossTraderSignedWithdraw = signSuperDexAction(
+      {
+        action: 'withdraw',
+        trader: victim.traderId,
+        nonce: 1,
+        asset: 'EVR',
+        destChain: 'XAH',
+        destAddr: 'rAttackerDest111111111111111111111',
+        amount: '500000000',
+      },
+      attacker.secretKeyHex
+    );
+    const rCross = processRound(state, MAINNET_CONFIG, {
+      lclSeqNo: 1,
+      timestampMs: 1_765_000_001_000,
+      userInputs: [crossTraderSignedWithdraw],
+    });
+    assert.equal(rCross.outputs[0].type, 'action_rejected');
+    assert.equal(rCross.outputs[0].error, 'trader_pubkey_mismatch');
+    assert.equal(rCross.intents.length, 0, 'Cross-trader withdrawal must emit zero payout intents');
+    assert.equal(getBalance(rCross.state, victim.traderId, 'EVR'), 1_000_000_000n);
+
+    // 8b. Unsigned withdrawal against MAINNET_CONFIG MUST be rejected
+    const rUnsigned = processRound(rCross.state, MAINNET_CONFIG, {
+      lclSeqNo: 2,
+      timestampMs: 1_765_000_002_000,
+      userInputs: [{
+        action: 'withdraw',
+        trader: victim.traderId,
+        nonce: 1,
+        asset: 'EVR',
+        destChain: 'XAH',
+        destAddr: 'rAttackerDest111111111111111111111',
+        amount: '500000000',
+      }],
+    });
+    assert.equal(rUnsigned.outputs[0].type, 'action_rejected');
+    assert.equal(rUnsigned.outputs[0].error, 'missing_user_signature');
+    assert.equal(rUnsigned.intents.length, 0);
+
+    // 8c. Even with requireUserSignatures=false, a HotPocket transport-authenticated session CANNOT impersonate another trader
+    const rHpSpoof = processRound(rUnsigned.state, { ...BASE_CONFIG, requireUserSignatures: false }, {
+      lclSeqNo: 3,
+      timestampMs: 1_765_000_003_000,
+      userInputs: [{
+        action: 'withdraw',
+        trader: victim.traderId,
+        asset: 'EVR',
+        destChain: 'XAH',
+        destAddr: 'rAttackerDest111111111111111111111',
+        amount: '500000000',
+        _hpAuthenticated: true,
+        _hpUserPubKey: `ed${attacker.publicKeyHex}`,
+      }],
+    });
+    assert.equal(rHpSpoof.outputs[0].type, 'action_rejected');
+    assert.equal(rHpSpoof.outputs[0].error, 'trader_pubkey_mismatch');
+    assert.equal(rHpSpoof.intents.length, 0);
+    assert.equal(getBalance(rHpSpoof.state, victim.traderId, 'EVR'), 1_000_000_000n);
+
+    // 8d. Victim's own validly signed withdrawal succeeds cleanly
+    const victimWithdraw = signSuperDexAction(
+      {
+        action: 'withdraw',
+        trader: victim.traderId,
+        nonce: 1,
+        asset: 'EVR',
+        destChain: 'XAH',
+        destAddr: 'rVictimDest11111111111111111111111',
+        amount: '50000000',
+      },
+      victim.secretKeyHex
+    );
+    const rOwn = processRound(rHpSpoof.state, MAINNET_CONFIG, {
+      lclSeqNo: 4,
+      timestampMs: 1_765_000_004_000,
+      userInputs: [victimWithdraw],
+    });
+    assert.equal(rOwn.outputs.some((o) => o.type === 'withdrawal_emitted'), true);
+    assert.equal(rOwn.intents.length, 1);
+    assert.equal(rOwn.intents[0].destAddr, 'rVictimDest11111111111111111111111');
+    assert.equal(getBalance(rOwn.state, victim.traderId, 'EVR'), 950_000_000n);
+  });
+
+  it('Vector #9 (Nonce Griefing Blocked): verifies cryptographic auth BEFORE mutating userNonces or processedNonces', () => {
+    const victim = generateTraderIdentity();
+    const attacker = generateTraderIdentity();
+
+    let state = createInitialState(MAINNET_CONFIG);
+    creditBalance(state, victim.traderId, 'EVR', 200_000_000n);
+    adjustVaultTotal(state, 'EVR', 200_000_000n);
+
+    // Attacker sends 3 MAX_SAFE_INTEGER nonce griefing attempts (bad sig, missing sig, wrong-key valid sig)
+    const griefInvalidSig = {
+      action: 'withdraw',
+      trader: victim.traderId,
+      nonce: Number.MAX_SAFE_INTEGER,
+      asset: 'EVR',
+      destChain: 'XAH',
+      destAddr: 'rAttackerDest111111111111111111111',
+      amount: '1000000',
+      publicKeyHex: victim.publicKeyHex,
+      signatureHex: '00'.repeat(64),
+    };
+    const griefUnsigned = {
+      action: 'cancel_order',
+      trader: victim.traderId,
+      nonce: Number.MAX_SAFE_INTEGER,
+      pair: 'EVR/XAH',
+      orderId: 'ord-1',
+    };
+    const griefWrongKey = signSuperDexAction(
+      {
+        action: 'cancel_order',
+        trader: victim.traderId,
+        nonce: Number.MAX_SAFE_INTEGER,
+        pair: 'EVR/XAH',
+        orderId: 'ord-1',
+      },
+      attacker.secretKeyHex
+    );
+
+    const rGrief = processRound(state, MAINNET_CONFIG, {
+      lclSeqNo: 1,
+      timestampMs: 1_765_000_010_000,
+      userInputs: [griefInvalidSig, griefUnsigned, griefWrongKey],
+    });
+    assert.deepEqual(
+      rGrief.outputs.map((o) => o.error),
+      ['invalid_user_signature', 'missing_user_signature', 'trader_pubkey_mismatch']
+    );
+    assert.equal(rGrief.state.userNonces[victim.traderId], undefined, 'Failed auth MUST NOT mutate state.userNonces');
+    assert.equal(rGrief.state.processedNonces.length, 0, 'Failed auth MUST NOT pollute state.processedNonces');
+
+    // Victim's genuine signed action with nonce=1 MUST still succeed cleanly
+    const legitAction = signSuperDexAction(
+      {
+        action: 'withdraw',
+        trader: victim.traderId,
+        nonce: 1,
+        asset: 'EVR',
+        destChain: 'XAH',
+        destAddr: 'rVictimDest11111111111111111111111',
+        amount: '10000000',
+      },
+      victim.secretKeyHex
+    );
+    const rLegit = processRound(rGrief.state, MAINNET_CONFIG, {
+      lclSeqNo: 2,
+      timestampMs: 1_765_000_012_000,
+      userInputs: [legitAction],
+    });
+    assert.equal(rLegit.outputs.some((o) => o.type === 'withdrawal_emitted'), true);
+    assert.equal(rLegit.state.userNonces[victim.traderId], 1);
+    assert.equal(rLegit.state.processedNonces.length, 1);
+  });
+
+  it('Vector #10 (Mainnet Vault Master-Key Retirement): retireOperatorXahauVault passes valid retireMasterKey args, locks 7-of-10 SignerList + lsfDisableMaster, and fails closed', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sdex-retire-xah-'));
+    const vaultSeed = encodeXrplEd25519Seed(crypto.randomBytes(16));
+    const vaultKp = deriveXrplKeypairFromSecret(vaultSeed);
+    const signerAddrs = Array.from({ length: 10 }, () =>
+      deriveClassicAddressFromEd25519Pub(Buffer.from(ed25519.getPublicKey(crypto.randomBytes(32))))
+    ).sort();
+    const nodes = signerAddrs.map((_, idx) => ({ index: idx + 1, wsUrl: `wss://validator-${idx + 1}.test:26201` }));
+
+    let seq = 100;
+    let flags = 0;
+    let signerLists = [];
+    const submittedBlobs = [];
+
+    const rpcServer = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        const parsed = JSON.parse(body || '{}');
+        const method = parsed.method;
+        if (method === 'account_info') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            result: {
+              status: 'success',
+              account_data: {
+                Account: vaultKp.account,
+                Sequence: seq,
+                Flags: flags,
+              },
+              signer_lists: signerLists,
+            },
+          }));
+          return;
+        }
+        if (method === 'submit') {
+          const blob = parsed.params?.[0]?.tx_blob;
+          submittedBlobs.push(blob);
+          if (submittedBlobs.length === 1) {
+            // First tx: SignerListSet (7-of-10)
+            signerLists = [{
+              SignerQuorum: 7,
+              SignerEntries: signerAddrs.map((a) => ({ SignerEntry: { Account: a, SignerWeight: 1 } })),
+            }];
+            seq += 1;
+          } else {
+            // Second tx: AccountSet asfDisableMaster -> sets lsfDisableMaster (0x00100000)
+            flags |= 0x00100000;
+            seq += 1;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            result: {
+              status: 'success',
+              engine_result: 'tesSUCCESS',
+              tx_json: { hash: crypto.createHash('sha256').update(blob).digest('hex').toUpperCase() },
+            },
+          }));
+          return;
+        }
+        res.writeHead(404);
+        res.end('{}');
+      });
+    });
+
+    await new Promise((resolve) => rpcServer.listen(0, '127.0.0.1', resolve));
+    const rpcUrl = `http://127.0.0.1:${rpcServer.address().port}`;
+
+    try {
+      // 10a. Calling retireMasterKey with old broken keys (missing clusterNodes/masterSecret) MUST throw immediately
+      await assert.rejects(
+        () => retireMasterKey({
+          chain: 'XAH',
+          rpcUrl,
+          networkId: 21337,
+          vaultAddress: vaultKp.account,
+          vaultSeed,
+          signers: signerAddrs,
+          quorum: 7,
+        }),
+        /clusterNodes/
+      );
+
+      // 10b. retireOperatorXahauVault wires exact retireMasterKey args, submits SignerListSet + asfDisableMaster, and writes proof JSON
+      const mockQueryNodeStatus = async () => ({
+        ok: true,
+        vaultAddresses: { XAH: vaultKp.account },
+        signerList: { quorum: 7, xrplSigners: signerAddrs },
+      });
+
+      const proof = await retireOperatorXahauVault({
+        nodes,
+        xahVaultAddr: vaultKp.account,
+        vaultSeed,
+        xahVaultFlags: 0,
+        rpcUrl,
+        networkId: 21337,
+        outDir: tmpDir,
+        pollIntervalMs: 10,
+        queryNodeStatusFn: mockQueryNodeStatus,
+        logger: () => {},
+      });
+      assert.equal(submittedBlobs.length, 2, 'Expected SignerListSet followed by asfDisableMaster');
+      assert.equal(proof.lsfDisableMaster, true);
+      assert.equal(proof.quorum, 7);
+      assert.equal(proof.signers.length, 10);
+      assert.equal(proof.liveNodesVerified, 10);
+      assert.ok(fs.existsSync(path.join(tmpDir, 'retire-master.xah.proof.json')));
+
+      // 10c. Fail-closed: if retireMasterKeyFn fails or does not verify lsfDisableMaster, retireOperatorXahauVault MUST reject
+      await assert.rejects(
+        () => retireOperatorXahauVault({
+          nodes,
+          xahVaultAddr: vaultKp.account,
+          vaultSeed,
+          xahVaultFlags: 0,
+          rpcUrl,
+          outDir: tmpDir,
+          retireMasterKeyFn: async () => ({ lsfDisableMaster: false }),
+          logger: () => {},
+        }),
+        /failed verification/
+      );
+    } finally {
+      await new Promise((resolve) => rpcServer.close(resolve));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

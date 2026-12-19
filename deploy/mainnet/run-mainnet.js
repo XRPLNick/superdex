@@ -65,6 +65,7 @@ const {
 const { discoverEvernodeHosts } = require('../testnet/discover-hosts');
 const { buildSashimonoBundle, uploadSashimonoBundle } = require('../testnet/sashimono-bundle');
 const { queryHpNodeStatus, retireMasterKey, retireStellarMasterKey } = require('../local/retire-master');
+const { generateTraderIdentity, signSuperDexAction } = require('../../sdk/superdex-client');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const OUT_DIR = path.join(__dirname, 'out');
@@ -1757,9 +1758,10 @@ async function runStageCanary(opts) {
 
   const makerHpKeys = await HotPocket.generateKeys();
   const takerHpKeys = await HotPocket.generateKeys();
-  const suffix = crypto.randomBytes(4).toString('hex');
-  const makerId = `mk_${suffix}`;
-  const takerId = `tk_${suffix}`;
+  const makerIdentity = generateTraderIdentity();
+  const takerIdentity = generateTraderIdentity();
+  const makerId = makerIdentity.traderId;
+  const takerId = takerIdentity.traderId;
   const makerMemo = `SDEX1:CREDIT:${makerId}`;
   const takerMemo = `SDEX1:CREDIT:${takerId}`;
 
@@ -1836,8 +1838,18 @@ async function runStageCanary(opts) {
 
   let makerNonce = 0;
   let takerNonce = 0;
-  const sendMaker = (actionObj) => submitConsensusJson(primaryWs, { ...actionObj, trader: makerId, nonce: ++makerNonce }, makerHpKeys);
-  const sendTaker = (actionObj) => submitConsensusJson(primaryWs, { ...actionObj, trader: takerId, nonce: ++takerNonce }, takerHpKeys);
+  const sendMaker = (actionObj) =>
+    submitConsensusJson(
+      primaryWs,
+      signSuperDexAction({ ...actionObj, trader: makerId, nonce: ++makerNonce }, makerIdentity.secretKeyHex),
+      makerHpKeys
+    );
+  const sendTaker = (actionObj) =>
+    submitConsensusJson(
+      primaryWs,
+      signSuperDexAction({ ...actionObj, trader: takerId, nonce: ++takerNonce }, takerIdentity.secretKeyHex),
+      takerHpKeys
+    );
 
   console.log('[mainnet:canary] Step 1/3: Seeding EVR/XAH slip-based AMM pool (0.25 EVR + 0.25 XAH)...');
   const addLiq = await sendMaker({ action: 'add_liquidity', pair: 'EVR/XAH', baseAmount: '250000', quoteAmount: '250000' });

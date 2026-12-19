@@ -6,6 +6,7 @@
   "ltcNetwork": "testnet",
   "xmrNetwork": "stagenet",
   "adaNetwork": "preprod",
+  "requireUserSignatures": true,
   "vaultAccounts": {
     "XAH": null,
     "XRP": null,

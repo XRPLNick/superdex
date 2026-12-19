@@ -918,6 +918,53 @@ async function runAutonomousJitSolver({
   return cluster;
 }
 
+async function retireOperatorXahauVault({
+  nodes,
+  xahVaultAddr,
+  vaultSeed,
+  xahVaultFlags = 0,
+  rpcUrl = XAHAU_RPC_URL,
+  networkId = 21337,
+  feeDrops = '2000',
+  outDir = OUT_DIR,
+  pollIntervalMs = 1200,
+  queryNodeStatusFn = undefined,
+  retireMasterKeyFn = retireMasterKey,
+  logger = console.log,
+} = {}) {
+  if ((Number(xahVaultFlags) & LSF_DISABLE_MASTER) !== 0) {
+    return {
+      chain: 'XAH',
+      vaultAccount: xahVaultAddr,
+      alreadyDisabled: true,
+      lsfDisableMaster: true,
+    };
+  }
+  if (!Array.isArray(nodes) || nodes.length < 2) {
+    throw new Error('retireOperatorXahauVault requires at least 2 active cluster nodes');
+  }
+  if (!xahVaultAddr) throw new Error('retireOperatorXahauVault requires xahVaultAddr');
+  if (!vaultSeed) throw new Error('retireOperatorXahauVault requires vaultSeed');
+
+  const proof = await retireMasterKeyFn({
+    clusterNodes: nodes,
+    chain: 'XAH',
+    rpcUrl,
+    masterSecret: vaultSeed,
+    expectedVaultAccount: xahVaultAddr,
+    networkId,
+    feeDrops,
+    outFile: outDir ? path.join(outDir, 'retire-master.xah.proof.json') : null,
+    pollIntervalMs,
+    ...(queryNodeStatusFn ? { queryNodeStatusFn } : {}),
+    logger,
+  });
+  if (!proof || proof.lsfDisableMaster !== true) {
+    throw new Error(`Xahau vault master-key retirement failed verification on ${xahVaultAddr}`);
+  }
+  return proof;
+}
+
 const QUORUM_PROFILES = {
   canary: {
     profile: 'canary',
@@ -1652,22 +1699,25 @@ async function spinupEvernode({
     throw new Error(`Safe Enclave + DKG lock failed: ${JSON.stringify(finalStatuses.map((s) => s?.safeEnclave))}`);
   }
 
-  // If brand-new operator Xahau vault still has master key enabled, retire it to threshold MultiSign
-  if ((xahVaultInfo.flags & LSF_DISABLE_MASTER) === 0 && finalStatuses[0]?.signerList?.xrplSigners?.length >= targetClusterSize) {
-    try {
-      console.log(`  [Vault Lock] Applying ${targetQuorum}-of-${targetClusterSize} SignerListSet + asfDisableMaster on ${xahVaultAddr}...`);
-      await retireMasterKey({
-        chain: 'XAH',
-        rpcUrl: XAHAU_RPC_URL,
-        networkId: 21337,
-        vaultAddress: xahVaultAddr,
-        vaultSeed: wallets.vaultBootstrap.XAH.seed,
-        signers: finalStatuses[0].signerList.xrplSigners,
-        quorum: targetQuorum,
-      });
-    } catch (err) {
-      console.warn(`  [WARN] Xahau vault master retirement skipped (${err?.message || err}); continuing.`);
+  // Fail-closed Xahau vault lockdown: brand-new operator vault MUST retire master key to threshold MultiSign
+  if ((xahVaultInfo.flags & LSF_DISABLE_MASTER) === 0) {
+    if ((finalStatuses[0]?.signerList?.xrplSigners?.length || 0) < Math.max(2, targetClusterSize)) {
+      throw new Error(
+        `Cannot retire Xahau vault master key on ${xahVaultAddr}: insufficient cluster signers ` +
+        `(${finalStatuses[0]?.signerList?.xrplSigners?.length || 0} < ${Math.max(2, targetClusterSize)})`
+      );
     }
+    console.log(`  [Vault Lock] Applying ${targetQuorum}-of-${targetClusterSize} SignerListSet + asfDisableMaster on ${xahVaultAddr}...`);
+    await retireOperatorXahauVault({
+      nodes,
+      xahVaultAddr,
+      vaultSeed: wallets.vaultBootstrap.XAH.seed,
+      xahVaultFlags: xahVaultInfo.flags,
+      rpcUrl: XAHAU_RPC_URL,
+      networkId: 21337,
+      feeDrops: '2000',
+      outDir: OUT_DIR,
+    });
   }
 
   // Verify post-DKG round advancement + Xahau RPC polling
@@ -1781,6 +1831,7 @@ module.exports = {
   resolveQuorumProfile,
   computeQuorumSecurityPosture,
   spinupEvernode,
+  retireOperatorXahauVault,
   runAutonomousJitSolver,
   teardownActiveCluster,
   ensureAllChainWallets,

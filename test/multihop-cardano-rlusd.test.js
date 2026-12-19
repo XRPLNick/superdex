@@ -608,8 +608,8 @@ describe('Multi-Hop Pathfinding, Native Cardano Conway FROST Vault & RLUSD Suppo
         assert.equal(r1[i].state.vaultAdaAddressHex, r1[0].state.vaultAdaAddressHex);
       }
 
-      // Create trader & MM wallets
-      const mmPub = 'mm-liquidity-provider';
+      // Create trader & MM wallets (authentic HotPocket Ed25519 user public key)
+      const mmPub = `ed${Buffer.from(ed25519.getPublicKey(crypto.randomBytes(32))).toString('hex')}`;
       const aliceEdPub = Buffer.from(ed25519.getPublicKey(crypto.randomBytes(32)));
       const bobEdPub = Buffer.from(ed25519.getPublicKey(crypto.randomBytes(32)));
       const aliceXrp = deriveClassicAddressFromEd25519Pub(aliceEdPub);

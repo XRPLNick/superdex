@@ -41,6 +41,7 @@ const {
   generateHpOwnerKeypair,
   signHpOwnerPayload,
 } = require('../deploy/mainnet/run-mainnet');
+const { generateTraderIdentity, signSuperDexAction } = require('../sdk/superdex-client');
 
 const MAINNET_CONFIG = JSON.parse(
   fs.readFileSync(path.join(__dirname, '..', 'config', 'superdex.config.mainnet.json'), 'utf8')
@@ -441,33 +442,35 @@ describe('Mainnet WAN Bootstrap, Zero-Dep Codecs & Esplora Binary Adapter', () =
 
     // Fake-issuer EVR deposit MUST be rejected while official EVR issuer credits cleanly
     let state = createInitialState(MAINNET_CONFIG);
+    const mk = generateTraderIdentity();
+    const tk = generateTraderIdentity();
     const rDep = processRound(state, MAINNET_CONFIG, {
       lclSeqNo: 1,
       timestampMs: 1765000001000,
       observations: [
-        { type: 'l1_deposit', chain: 'XAH', asset: 'EVR', issuer: 'rFakeAttackerIssuer1111111111111', txid: 'fake-evr', vout: 0, amountAtomic: '1000000', confirmations: 1, memo: 'SDEX1:CREDIT:mk1' },
-        { type: 'l1_deposit', chain: 'XAH', asset: 'EVR', issuer: 'rEvernodee8dJLaFsujS6q1EiXvZYmHXr8', txid: 'real-evr', vout: 0, amountAtomic: '1000000', confirmations: 1, memo: 'SDEX1:CREDIT:mk1' },
-        { type: 'l1_deposit', chain: 'XAH', asset: 'XAH', issuer: null, txid: 'real-xah-mk', vout: 0, amountAtomic: '800000', confirmations: 1, memo: 'SDEX1:CREDIT:mk1' },
-        { type: 'l1_deposit', chain: 'XAH', asset: 'XAH', issuer: null, txid: 'real-xah-tk', vout: 0, amountAtomic: '800000', confirmations: 1, memo: 'SDEX1:CREDIT:tk1' },
+        { type: 'l1_deposit', chain: 'XAH', asset: 'EVR', issuer: 'rFakeAttackerIssuer1111111111111', txid: 'fake-evr', vout: 0, amountAtomic: '1000000', confirmations: 1, memo: `SDEX1:CREDIT:${mk.traderId}` },
+        { type: 'l1_deposit', chain: 'XAH', asset: 'EVR', issuer: 'rEvernodee8dJLaFsujS6q1EiXvZYmHXr8', txid: 'real-evr', vout: 0, amountAtomic: '1000000', confirmations: 1, memo: `SDEX1:CREDIT:${mk.traderId}` },
+        { type: 'l1_deposit', chain: 'XAH', asset: 'XAH', issuer: null, txid: 'real-xah-mk', vout: 0, amountAtomic: '800000', confirmations: 1, memo: `SDEX1:CREDIT:${mk.traderId}` },
+        { type: 'l1_deposit', chain: 'XAH', asset: 'XAH', issuer: null, txid: 'real-xah-tk', vout: 0, amountAtomic: '800000', confirmations: 1, memo: `SDEX1:CREDIT:${tk.traderId}` },
       ],
       userInputs: [],
     });
     state = rDep.state;
     assert.ok(rDep.outputs.some((o) => o.type === 'deposit_rejected' && o.txid === 'fake-evr' && o.reason === 'iou_issuer_mismatch'));
-    assert.equal(state.balances.mk1.EVR, '1000000');
-    assert.equal(state.balances.mk1.XAH, '800000');
-    assert.equal(state.balances.tk1.XAH, '800000');
+    assert.equal(state.balances[mk.traderId].EVR, '1000000');
+    assert.equal(state.balances[mk.traderId].XAH, '800000');
+    assert.equal(state.balances[tk.traderId].XAH, '800000');
 
-    // EVR/XAH AMM + POST_ONLY CLOB + interleaved swap + EVR withdrawal intent
+    // EVR/XAH AMM + POST_ONLY CLOB + interleaved swap + EVR withdrawal intent (all Ed25519-signed under mainnet requireUserSignatures: true)
     const rTrade = processRound(state, MAINNET_CONFIG, {
       lclSeqNo: 2,
       timestampMs: 1765000005000,
       observations: [],
       userInputs: [
-        { trader: 'mk1', nonce: 1, action: 'add_liquidity', pair: 'EVR/XAH', baseAmount: '500000', quoteAmount: '500000' },
-        { trader: 'mk1', nonce: 2, action: 'place_order', pair: 'EVR/XAH', side: 'sell', baseAmount: '200000', priceScaled: priceFromHumanDecimal('1', 6, 6).toString(), timeInForce: 'POST_ONLY' },
-        { trader: 'tk1', nonce: 1, action: 'swap', inputAsset: 'XAH', outputAsset: 'EVR', amountIn: '400000', minOut: '1' },
-        { trader: 'tk1', nonce: 2, action: 'withdraw', asset: 'EVR', amount: '300000', destAddr: 'r43QTXAFEkZM5vo72yTm6iA2i1ENMg26DH' },
+        signSuperDexAction({ trader: mk.traderId, nonce: 1, action: 'add_liquidity', pair: 'EVR/XAH', baseAmount: '500000', quoteAmount: '500000' }, mk.secretKeyHex),
+        signSuperDexAction({ trader: mk.traderId, nonce: 2, action: 'place_order', pair: 'EVR/XAH', side: 'sell', baseAmount: '200000', priceScaled: priceFromHumanDecimal('1', 6, 6).toString(), timeInForce: 'POST_ONLY' }, mk.secretKeyHex),
+        signSuperDexAction({ trader: tk.traderId, nonce: 1, action: 'swap', inputAsset: 'XAH', outputAsset: 'EVR', amountIn: '400000', minOut: '1' }, tk.secretKeyHex),
+        signSuperDexAction({ trader: tk.traderId, nonce: 2, action: 'withdraw', asset: 'EVR', amount: '300000', destAddr: 'r43QTXAFEkZM5vo72yTm6iA2i1ENMg26DH' }, tk.secretKeyHex),
       ],
     });
     const sw = rTrade.outputs.find((o) => o.type === 'swap_executed');

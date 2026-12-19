@@ -580,23 +580,32 @@ function sweepRfqIntents(state, config, intents, outputs, round) {
   pruneCompletedRfqIntents(state, config);
 }
 
+function extractRawEd25519PubHex(pubStr) {
+  const raw = String(pubStr || '').trim().toLowerCase();
+  if (/^[0-9a-f]{64}$/.test(raw)) return raw;
+  if (/^ed[0-9a-f]{64}$/.test(raw)) return raw.slice(2);
+  return null;
+}
+
+function doesPubKeyOwnTrader(pubHex, trader) {
+  const rawPub = extractRawEd25519PubHex(pubHex);
+  if (!rawPub) return false;
+  const t = String(trader || '').trim().toLowerCase();
+  if (!t) return false;
+  return (
+    t === `sdex_${rawPub.slice(0, 16)}` ||
+    t === rawPub ||
+    t === `ed${rawPub}`
+  );
+}
+
 function verifySignedUserAction(state, config, input) {
-  // Replay protection via per-user monotonic nonce + bounded processedNonces window
-  if (input.nonce !== undefined && input.nonce !== null) {
-    const nonceNum = Number(input.nonce);
-    if (!Number.isSafeInteger(nonceNum) || nonceNum <= 0) {
-      return { ok: false, error: 'invalid_nonce' };
-    }
-    const prev = state.userNonces[input.trader] || 0;
-    if (nonceNum <= prev) {
-      return { ok: false, error: 'replayed_or_stale_nonce' };
-    }
-    const replayKey = `${input.trader}:${nonceNum}`;
-    const maxNonces = config.maxProcessedNonces ?? 10000;
-    if (!recordBoundedReplay(state.processedNonces, replayKey, maxNonces)) {
-      return { ok: false, error: 'duplicate_nonce' };
-    }
-    state.userNonces[input.trader] = nonceNum;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return { ok: false, error: 'invalid_user_input' };
+  }
+  const traderId = typeof input.trader === 'string' ? input.trader.trim() : '';
+  if (!traderId) {
+    return { ok: false, error: 'missing_trader' };
   }
 
   const isHpAuthEverlink =
@@ -605,22 +614,69 @@ function verifySignedUserAction(state, config, input) {
     input._hpUserPubKey.length > 0 &&
     (input.action === 'everlink_claim' || input.action === 'ilp_prepare');
 
-  if (!isHpAuthEverlink && (input.signatureHex || config.requireUserSignatures)) {
+  const needsPayloadSig =
+    !isHpAuthEverlink &&
+    Boolean(input.signatureHex || input.publicKeyHex || config.requireUserSignatures);
+
+  // Phase A: Read-only cryptographic authentication & trader ownership binding BEFORE any state mutation
+  if (needsPayloadSig) {
     if (!input.signatureHex || !input.publicKeyHex) {
       return { ok: false, error: 'missing_user_signature' };
+    }
+    const pubHex = extractRawEd25519PubHex(input.publicKeyHex);
+    if (!pubHex) {
+      return { ok: false, error: 'invalid_user_public_key' };
+    }
+    if (!doesPubKeyOwnTrader(pubHex, traderId)) {
+      return { ok: false, error: 'trader_pubkey_mismatch' };
+    }
+    const sigHex = String(input.signatureHex || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{128}$/.test(sigHex)) {
+      return { ok: false, error: 'invalid_user_signature' };
     }
     try {
       const { signatureHex, _hpAuthenticated, _hpUserPubKey, _everlinkWire, ...unsigned } = input;
       const msg = Buffer.from(canonicalStringify(unsigned), 'utf8');
-      const sig = Buffer.from(signatureHex, 'hex');
-      const pub = Buffer.from(input.publicKeyHex, 'hex');
+      const sig = Buffer.from(sigHex, 'hex');
+      const pub = Buffer.from(pubHex, 'hex');
       if (!ed25519.verify(sig, msg, pub)) {
         return { ok: false, error: 'invalid_user_signature' };
       }
     } catch {
       return { ok: false, error: 'invalid_user_signature' };
     }
+    if (input.nonce === undefined || input.nonce === null) {
+      return { ok: false, error: 'missing_nonce' };
+    }
+  } else if (input._hpAuthenticated === true) {
+    // HotPocket transport-authenticated session: caller may only act on its own key-derived trader identity
+    const hpPubHex = extractRawEd25519PubHex(input._hpUserPubKey);
+    if (!hpPubHex) {
+      return { ok: false, error: 'invalid_user_public_key' };
+    }
+    if (!doesPubKeyOwnTrader(hpPubHex, traderId)) {
+      return { ok: false, error: 'trader_pubkey_mismatch' };
+    }
   }
+
+  // Phase B: Replay protection via per-user monotonic nonce + bounded processedNonces window (mutates ONLY after auth succeeds)
+  if (input.nonce !== undefined && input.nonce !== null) {
+    const nonceNum = Number(input.nonce);
+    if (!Number.isSafeInteger(nonceNum) || nonceNum <= 0) {
+      return { ok: false, error: 'invalid_nonce' };
+    }
+    const prev = state.userNonces[traderId] || 0;
+    if (nonceNum <= prev) {
+      return { ok: false, error: 'replayed_or_stale_nonce' };
+    }
+    const replayKey = `${traderId}:${nonceNum}`;
+    const maxNonces = config.maxProcessedNonces ?? 10000;
+    if (!recordBoundedReplay(state.processedNonces, replayKey, maxNonces)) {
+      return { ok: false, error: 'duplicate_nonce' };
+    }
+    state.userNonces[traderId] = nonceNum;
+  }
+
   return { ok: true };
 }
 
@@ -3231,6 +3287,8 @@ function processRound(prevState, config, round) {
 
 module.exports = {
   canonicalStringify,
+  extractRawEd25519PubHex,
+  doesPubKeyOwnTrader,
   verifySignedExecutableSolverQuote,
   createInitialState,
   processRound,

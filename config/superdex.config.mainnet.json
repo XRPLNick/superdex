@@ -6,6 +6,7 @@
   "ltcNetwork": "mainnet",
   "xmrNetwork": "mainnet",
   "adaNetwork": "mainnet",
+  "requireUserSignatures": true,
   "enableJitRfq": true,
   "requireExecutableSolverQuote": true,
   "maxExecutableQuoteSlippageBps": 500,
