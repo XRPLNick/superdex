@@ -646,12 +646,43 @@ function handlePostLeaseVerificationResult(host, { portsOk, gpTcpPort, tlsTruste
 
 function canSelectHostForDiversity(
   host,
-  { usedIp, usedS16, slash16Counts, usedDom, asnCounts, maxPerAsn = 1, maxPerSlash16 = 1 } = {}
+  {
+    usedAddresses,
+    usedIp,
+    ipCounts,
+    usedS16,
+    slash16Counts,
+    usedDom,
+    domainCounts,
+    asnCounts,
+    maxPerIp = 1,
+    maxPerDomain = 1,
+    maxPerAsn = 1,
+    maxPerSlash16 = 1,
+    primaryIp = null,
+  } = {}
 ) {
   if (!host) return false;
-  if (usedIp && host.ip && usedIp.has(host.ip)) return false;
+  const addr = String(host.address || host.hostAddress || '').trim();
+  if (usedAddresses && addr && usedAddresses.has(addr)) return false;
+  const ipCap = Math.max(1, Number(maxPerIp || 1));
+  if (host.ip) {
+    if (ipCap > 1 && primaryIp && host.ip === primaryIp) return false;
+    if (ipCounts) {
+      if ((ipCounts.get(host.ip) || 0) >= ipCap) return false;
+    } else if (usedIp && ipCap <= 1 && usedIp.has(host.ip)) {
+      return false;
+    }
+  }
   const dom = host.rootDomain || extractRegistrableDomain(host.domain || '');
-  if (usedDom && dom && usedDom.has(dom)) return false;
+  const domCap = Math.max(1, Number(maxPerDomain || 1));
+  if (dom) {
+    if (domainCounts) {
+      if ((domainCounts.get(dom) || 0) >= domCap) return false;
+    } else if (usedDom && domCap <= 1 && usedDom.has(dom)) {
+      return false;
+    }
+  }
   const s16Cap = Math.max(1, Number(maxPerSlash16 || 1));
   if (host.slash16) {
     if (slash16Counts) {
@@ -1580,7 +1611,7 @@ async function spinupEvernode({
     (h) => h.domain && h.resolvedIp && h.asnNumber && h.availableInstances > 0 && /^(3\.|2\.99)/.test(String(h.evrPanelVersion || ''))
   );
   const badAsns = new Set(['AS5617', 'AS11525', 'AS400427']);
-  const badIps = new Set(['51.155.107.33']);
+  const badIps = new Set();
   const envExcludes = String(process.env.SUPERDEX_EXCLUDE_HOSTS || '')
     .split(',')
     .map((s) => s.trim().toLowerCase())
@@ -1637,22 +1668,26 @@ async function spinupEvernode({
     const checked = await Promise.all(
       batch.map(async (h) => {
         try {
-          const t0 = Date.now();
-          const [res, apiRes] = await Promise.all([
+          const [res, apiProbe] = await Promise.all([
             jsonRpcPost(XAHAU_RPC_URL, 'account_objects', {
               account: h.address,
               type: 'uri_token',
               limit: 50,
               ledger_index: 'validated',
             }, 6000),
-            httpRequest(`https://${h.domain}/api`, {
-              method: 'GET',
-              timeoutMs: 3500,
-              rejectUnauthorized: false,
-            }).catch(() => null),
+            (async () => {
+              const tApi0 = Date.now();
+              const r = await httpRequest(`https://${h.domain}/api`, {
+                method: 'GET',
+                timeoutMs: 5000,
+                rejectUnauthorized: false,
+              }).catch(() => null);
+              return { res: r, latencyMs: Date.now() - tApi0 };
+            })(),
           ]);
-          const apiLatencyMs = Date.now() - t0;
-          const apiOk = Boolean(apiRes && apiRes.statusCode >= 200 && apiRes.statusCode < 300 && apiLatencyMs <= 3200);
+          const apiRes = apiProbe.res;
+          const apiLatencyMs = apiProbe.latencyMs;
+          const apiOk = Boolean(apiRes && apiRes.statusCode >= 200 && apiRes.statusCode < 300 && apiLatencyMs <= 4500);
           let apiJson = null;
           if (apiOk) {
             try {
@@ -1742,7 +1777,9 @@ async function spinupEvernode({
         (b.clusterable ? 1 : 0) - (a.clusterable ? 1 : 0) ||
         b.openOffers - a.openOffers
     );
-  const queue = [...v31Candidates, ...v299Candidates];
+  const queue = v299Candidates.length > 0
+    ? [v299Candidates[0], ...v31Candidates, ...v299Candidates.slice(1)]
+    : [...v31Candidates];
   console.log(`  Found ${v31Candidates.length} evrPanel v3.1 + ${v299Candidates.length} evrPanel 2.99x Safe Enclave candidates (<= ${maxLeasePerHost.toFixed(4)} EVR/moment)`);
 
   const evernode = loadEvernodeClient();
@@ -1780,26 +1817,39 @@ async function spinupEvernode({
     await tenant.connect();
     await tenant.prepareAccount();
 
-    const usedIp = new Set();
+    const usedAddresses = new Set();
+    const ipCounts = new Map();
     const slash16Counts = new Map();
-    const usedDom = new Set();
+    const domainCounts = new Map();
     const asnCounts = new Map();
     const inboundVerified = new Set();
     const addUsed = (n) => {
-      usedIp.add(n.ip);
+      const addr = String(n.hostAddress || n.address || '').trim();
+      if (addr) usedAddresses.add(addr);
+      if (n.ip) ipCounts.set(n.ip, (ipCounts.get(n.ip) || 0) + 1);
       if (n.slash16) slash16Counts.set(n.slash16, (slash16Counts.get(n.slash16) || 0) + 1);
-      usedDom.add(n.rootDomain);
+      if (n.rootDomain) domainCounts.set(n.rootDomain, (domainCounts.get(n.rootDomain) || 0) + 1);
       const asn = String(n.asn || '').trim().toUpperCase();
       if (asn) asnCounts.set(asn, (asnCounts.get(asn) || 0) + 1);
     };
     const removeUsed = (n) => {
-      usedIp.delete(n.ip);
+      const addr = String(n.hostAddress || n.address || '').trim();
+      if (addr) usedAddresses.delete(addr);
+      if (n.ip) {
+        const nextIp = (ipCounts.get(n.ip) || 0) - 1;
+        if (nextIp <= 0) ipCounts.delete(n.ip);
+        else ipCounts.set(n.ip, nextIp);
+      }
       if (n.slash16) {
         const nextS16 = (slash16Counts.get(n.slash16) || 0) - 1;
         if (nextS16 <= 0) slash16Counts.delete(n.slash16);
         else slash16Counts.set(n.slash16, nextS16);
       }
-      usedDom.delete(n.rootDomain);
+      if (n.rootDomain) {
+        const nextDom = (domainCounts.get(n.rootDomain) || 0) - 1;
+        if (nextDom <= 0) domainCounts.delete(n.rootDomain);
+        else domainCounts.set(n.rootDomain, nextDom);
+      }
       const asn = String(n.asn || '').trim().toUpperCase();
       if (asn) {
         const next = (asnCounts.get(asn) || 0) - 1;
@@ -1811,11 +1861,12 @@ async function spinupEvernode({
     const maxDiversityCap = targetClusterSize >= 8 ? Math.min(2, Math.max(1, targetQuorum - 1)) : 1;
     const diversityPasses = maxDiversityCap > 1
       ? [
-          { pass: 1, maxPerAsn: 1, maxPerSlash16: 1 },
-          { pass: 2, maxPerAsn: maxDiversityCap, maxPerSlash16: 1 },
-          { pass: 3, maxPerAsn: maxDiversityCap, maxPerSlash16: maxDiversityCap },
+          { pass: 1, maxPerAsn: 1, maxPerSlash16: 1, maxPerDomain: 1, maxPerIp: 1 },
+          { pass: 2, maxPerAsn: maxDiversityCap, maxPerSlash16: 1, maxPerDomain: 1, maxPerIp: 1 },
+          { pass: 3, maxPerAsn: maxDiversityCap, maxPerSlash16: maxDiversityCap, maxPerDomain: 1, maxPerIp: 1 },
+          { pass: 4, maxPerAsn: maxDiversityCap, maxPerSlash16: maxDiversityCap, maxPerDomain: maxDiversityCap, maxPerIp: maxDiversityCap },
         ]
-      : [{ pass: 1, maxPerAsn: 1, maxPerSlash16: 1 }];
+      : [{ pass: 1, maxPerAsn: 1, maxPerSlash16: 1, maxPerDomain: 1, maxPerIp: 1 }];
     let passIdx = 0;
     let deferredPassQueue = [];
 
@@ -1826,8 +1877,8 @@ async function spinupEvernode({
           const nextPass = diversityPasses[passIdx];
           console.log(
             `  [Phase 1] Pass ${nextPass.pass - 1} exhausted at ${nodes.length}/${targetClusterSize}; ` +
-            `filling remaining ${targetClusterSize - nodes.length} slot(s) across distinct IPs & operator domains ` +
-            `(maxPerAsn=${nextPass.maxPerAsn}, maxPerSubnet=${nextPass.maxPerSlash16}, quorum-guard compliant)...`
+            `filling remaining ${targetClusterSize - nodes.length} slot(s) ` +
+            `(maxPerAsn=${nextPass.maxPerAsn}, maxPerSubnet=${nextPass.maxPerSlash16}, maxPerDomain=${nextPass.maxPerDomain}, quorum-guard compliant)...`
           );
           queue.push(...deferredPassQueue);
           deferredPassQueue = [];
@@ -1839,15 +1890,19 @@ async function spinupEvernode({
       const activePass = diversityPasses[passIdx];
       const host = queue.shift();
       if (fleetBlacklist.isBlocked(host).blocked) continue;
-      if (usedIp.has(host.ip) || usedDom.has(host.rootDomain)) continue;
+      if (usedAddresses.has(host.address)) continue;
       if (
         !canSelectHostForDiversity(host, {
-          usedIp,
+          usedAddresses,
+          ipCounts,
           slash16Counts,
-          usedDom,
+          domainCounts,
           asnCounts,
+          maxPerIp: activePass.maxPerIp,
+          maxPerDomain: activePass.maxPerDomain,
           maxPerAsn: activePass.maxPerAsn,
           maxPerSlash16: activePass.maxPerSlash16,
+          primaryIp: nodes[0]?.ip || null,
         })
       ) {
         if (passIdx + 1 < diversityPasses.length) {
@@ -2017,7 +2072,7 @@ async function spinupEvernode({
       {
         quorumThreshold: targetQuorum,
         maxPerSubnet: maxDiversityCap,
-        maxPerDomain: 1,
+        maxPerDomain: diversityPasses[passIdx]?.maxPerDomain || 1,
         maxPerAsn: maxDiversityCap,
       }
     );

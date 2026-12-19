@@ -867,5 +867,100 @@ describe('Mainnet WAN Bootstrap, Zero-Dep Codecs & Esplora Binary Adapter', () =
     assert.equal(posture.asnDiverse, true);
     assert.equal(posture.uniqueAsns, 7);
     assert.equal(posture.uniqueSubnets, 9);
+
+    // 5. Pass 1-3 with zerp.network (AS13037, v3.1) when evernode.info is offline -> 10 distinct IPs, 10 distinct domains, 8 distinct ASNs!
+    const runFourPassSelector = (pool) => {
+      const usedAddresses = new Set();
+      const ipCounts = new Map();
+      const slash16Counts = new Map();
+      const domainCounts = new Map();
+      const asnCounts = new Map();
+      const chosen = [];
+      let def = [];
+      const q = [...pool];
+      const schedule = [
+        { maxPerAsn: 1, maxPerSlash16: 1, maxPerDomain: 1, maxPerIp: 1 },
+        { maxPerAsn: 2, maxPerSlash16: 1, maxPerDomain: 1, maxPerIp: 1 },
+        { maxPerAsn: 2, maxPerSlash16: 2, maxPerDomain: 1, maxPerIp: 1 },
+        { maxPerAsn: 2, maxPerSlash16: 2, maxPerDomain: 2, maxPerIp: 2 },
+      ];
+      let idx = 0;
+      while (chosen.length < 10) {
+        if (q.length === 0) {
+          if (idx + 1 < schedule.length && def.length > 0) {
+            idx += 1;
+            q.push(...def);
+            def = [];
+          } else {
+            break;
+          }
+        }
+        const p = schedule[idx];
+        const h = q.shift();
+        if (usedAddresses.has(h.address)) continue;
+        if (
+          !canSelectHostForDiversity(h, {
+            usedAddresses,
+            ipCounts,
+            slash16Counts,
+            domainCounts,
+            asnCounts,
+            maxPerIp: p.maxPerIp,
+            maxPerDomain: p.maxPerDomain,
+            maxPerAsn: p.maxPerAsn,
+            maxPerSlash16: p.maxPerSlash16,
+            primaryIp: chosen[0]?.ip || null,
+          })
+        ) {
+          if (idx + 1 < schedule.length) def.push(h);
+          continue;
+        }
+        usedAddresses.add(h.address);
+        ipCounts.set(h.ip, (ipCounts.get(h.ip) || 0) + 1);
+        slash16Counts.set(h.slash16, (slash16Counts.get(h.slash16) || 0) + 1);
+        domainCounts.set(h.rootDomain, (domainCounts.get(h.rootDomain) || 0) + 1);
+        asnCounts.set(h.asn, (asnCounts.get(h.asn) || 0) + 1);
+        chosen.push(h);
+      }
+      return { chosen, finalPass: idx + 1 };
+    };
+
+    const withZerpPool = [
+      { address: 'rSnitzVip4', ip: '74.99.183.180', slash16: '74.99', domain: 'snitznode4.snitzcreek.vip', rootDomain: 'snitzcreek.vip', asn: 'AS701' },
+      { address: 'rZerp4', ip: '51.155.107.33', slash16: '51.155', domain: 'evernode4.zerp.network', rootDomain: 'zerp.network', asn: 'AS13037' },
+      { address: 'rOnline21', ip: '64.223.131.72', slash16: '64.223', domain: 'node21.evernode.online', rootDomain: 'evernode.online', asn: 'AS13977' },
+      { address: 'rSbnodes13', ip: '104.51.122.17', slash16: '104.51', domain: 'evernode13.sbnodes.org', rootDomain: 'sbnodes.org', asn: 'AS7018' },
+      { address: 'rInfoEvr7', ip: '47.206.91.159', slash16: '47.206', domain: 'evernode7.infoevernode.xyz', rootDomain: 'infoevernode.xyz', asn: 'AS5650' },
+      { address: 'rFlow16', ip: '84.203.124.211', slash16: '84.203', domain: 'flow16.theflow123.xyz', rootDomain: 'theflow123.xyz', asn: 'AS31122' },
+      { address: 'rVirtum4', ip: '168.119.35.215', slash16: '168.119', domain: 'node4.evernodebyvirtum.xyz', rootDomain: 'evernodebyvirtum.xyz', asn: 'AS24940' },
+      { address: 'rJino16', ip: '82.127.116.50', slash16: '82.127', domain: 'evernode16.jinoevernode.com', rootDomain: 'jinoevernode.com', asn: 'AS3215' },
+      { address: 'rJinoEvr13', ip: '92.154.80.4', slash16: '92.154', domain: 'evernode13.jinoevr.com', rootDomain: 'jinoevr.com', asn: 'AS3215' },
+      { address: 'rSnitzMy10', ip: '74.99.183.179', slash16: '74.99', domain: 'snitznode10.snitzcreek.my', rootDomain: 'snitzcreek.my', asn: 'AS701' },
+    ];
+    const zerpRes = runFourPassSelector(withZerpPool);
+    assert.equal(zerpRes.chosen.length, 10);
+    assert.equal(zerpRes.finalPass, 3);
+    assert.equal(new Set(zerpRes.chosen.map((s) => s.ip)).size, 10);
+    assert.equal(new Set(zerpRes.chosen.map((s) => s.rootDomain)).size, 10);
+    assert.equal(new Set(zerpRes.chosen.map((s) => s.asn)).size, 8);
+    assert.equal(zerpRes.chosen[1].domain, 'evernode4.zerp.network');
+
+    // 6. Dual-outage resilience: if BOTH evernode.info AND zerp.network are offline (only 9 domains online),
+    // Pass 4 fills slot #10 on a distinct Xahau host without sharing nodes[0]'s IP and passes assessQuorumTrust!
+    const dualOutagePool = [
+      ...withZerpPool.filter((h) => h.rootDomain !== 'zerp.network'),
+      { address: 'rSnitzVip9', ip: '74.99.183.180', slash16: '74.99', domain: 'snitznode9.snitzcreek.vip', rootDomain: 'snitzcreek.vip', asn: 'AS701' }, // shares primaryIp (MUST skip!)
+      { address: 'rOnline18', ip: '64.223.131.72', slash16: '64.223', domain: 'node18.evernode.online', rootDomain: 'evernode.online', asn: 'AS13977' }, // distinct host, non-primary IP -> slot #10!
+    ];
+    const outageRes = runFourPassSelector(dualOutagePool);
+    assert.equal(outageRes.chosen.length, 10);
+    assert.equal(outageRes.finalPass, 4);
+    assert.equal(outageRes.chosen[9].domain, 'node18.evernode.online');
+    assert.equal(outageRes.chosen.some((s) => s.domain === 'snitznode9.snitzcreek.vip'), false, 'Pass 4 must never share WAN IP with primary nodes[0]');
+    const outageGuard = assessQuorumTrust(
+      outageRes.chosen.map((s, i) => ({ pubKeyHex: `ed${String(i).padStart(64, '0')}`, ip: s.ip, asn: s.asn, domain: s.domain, daemonSynced: true })),
+      { quorumThreshold: 7, maxPerSubnet: 2, maxPerDomain: 2, maxPerAsn: 2 }
+    );
+    assert.equal(outageGuard.trusted, true, `Expected trusted Pass-4 cohort, got: ${JSON.stringify(outageGuard.violations)}`);
   });
 });
