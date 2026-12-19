@@ -25,6 +25,8 @@ const {
   deriveTraderIdentity,
   signSuperDexAction,
   verifySuperDexAction,
+  signExecutableSolverQuote,
+  verifyExecutableSolverQuote,
 } = require('./superdex-client');
 const { computeXahActivationBundle } = require('./aggregator-browser');
 const { httpRequest } = require('../src/bridge/rpc-adapters');
@@ -197,6 +199,27 @@ class FederatedSolverMesh {
     this._quorumClients = new Map();
     this._noncesByCluster = new Map();
     this._lastAnnouncedAt = new Map();
+    this.quoteResponder = new SolverQuoteResponder({
+      secretKeyHex: this.secretKeyHex,
+      router: this.router,
+      peerUrls: [
+        ...this.staticClusters.map((c) => c.webUrl).filter(Boolean),
+        ...this.peerUrls,
+      ],
+      httpClient: this.httpClient,
+      minEdgeBps: Number(this.minEdgeBps),
+      maxIntentAtomicByAsset: this.maxIntentAtomicByAsset,
+      logger: this.logger,
+    });
+  }
+
+  startQuoteResponder() {
+    this.quoteResponder.start();
+    return this.quoteResponder;
+  }
+
+  stopQuoteResponder() {
+    this.quoteResponder.stop();
   }
 
   _nextNonce(clusterKey) {
@@ -298,7 +321,14 @@ class FederatedSolverMesh {
         this.logger(`[federation-mesh] Discovery warning for ${peerBase}: ${err?.message || err}`);
       }
     }
-    return [...targets.values()];
+    const discoveredList = [...targets.values()];
+    if (this.quoteResponder) {
+      this.quoteResponder.setPeerUrls([
+        ...discoveredList.map((c) => c.webUrl).filter(Boolean),
+        ...this.peerUrls,
+      ]);
+    }
+    return discoveredList;
   }
 
   async announceToPeers(clusters = null, { force = false } = {}) {
@@ -627,9 +657,243 @@ class FederatedSolverMesh {
   }
 }
 
+class SolverQuoteResponder {
+  constructor({
+    secretKeyHex,
+    router,
+    peerUrls = [],
+    clusterId = null,
+    httpClient = httpRequest,
+    quoteTtlMs = 45_000,
+    minEdgeBps = 15,
+    maxIntentAtomicByAsset = {},
+    waitMs = 3500,
+    maxIssuedQuotes = 256,
+    routeCacheTtlMs = 2000,
+    logger = () => {},
+  } = {}) {
+    if (!secretKeyHex) throw new Error('SolverQuoteResponder requires secretKeyHex');
+    if (!router) throw new Error('SolverQuoteResponder requires router');
+    const derived = deriveTraderIdentity(secretKeyHex);
+    this.solverId = derived.traderId;
+    this.publicKeyHex = derived.publicKeyHex;
+    this.secretKeyHex = secretKeyHex;
+    this.router = router;
+    this.clusterId = clusterId || null;
+    this.httpClient = httpClient;
+    this.quoteTtlMs = Math.max(5_000, Math.min(300_000, Number(quoteTtlMs || 45_000)));
+    this.minEdgeBps = Math.max(0, Math.min(5000, Number(minEdgeBps ?? 15)));
+    this.maxIntentAtomicByAsset = { ...maxIntentAtomicByAsset };
+    this.waitMs = Math.max(250, Math.min(5000, Number(waitMs || 3500)));
+    this.maxIssuedQuotes = Math.max(16, Number(maxIssuedQuotes || 256));
+    this.routeCacheTtlMs = Math.max(0, Number(routeCacheTtlMs ?? 2000));
+    this.logger = logger;
+
+    this.issuedQuotes = new Map();
+    this._routeCache = new Map();
+    this._peerUrls = new Set();
+    this._activeLoops = new Map();
+    this._running = false;
+    this.setPeerUrls(peerUrls);
+  }
+
+  setPeerUrls(urls = []) {
+    const normalized = [...new Set((urls || []).map(normalizePeerUrl).filter(Boolean))];
+    this._peerUrls = new Set(normalized);
+    if (this._running) {
+      for (const base of this._peerUrls) {
+        if (!this._activeLoops.has(base)) {
+          this._spawnPeerLoop(base);
+        }
+      }
+    }
+  }
+
+  async quoteAndSignRequest(reqObj, { clusterId = null } = {}) {
+    if (!reqObj || typeof reqObj !== 'object') return null;
+    const inputAsset = String(reqObj.inputAsset || '').trim().toUpperCase();
+    const outputAsset = String(reqObj.outputAsset || '').trim().toUpperCase();
+    if (!inputAsset || !outputAsset || inputAsset === outputAsset) return null;
+
+    let amountInBig;
+    try {
+      amountInBig = BigInt(reqObj.amountInAtomic ?? reqObj.amountIn ?? '0');
+    } catch {
+      return null;
+    }
+    if (amountInBig <= 0n) return null;
+
+    const maxCap = this.maxIntentAtomicByAsset[inputAsset];
+    if (maxCap !== undefined && amountInBig > BigInt(maxCap)) return null;
+
+    const wantActivateXah = Boolean(reqObj.activateXahAccount && outputAsset === 'EVR');
+    const cacheKey = `${inputAsset}:${outputAsset}:${amountInBig.toString()}:${wantActivateXah ? '1' : '0'}`;
+    const now = Date.now();
+    let bestQuoteData = null;
+
+    const cached = this._routeCache.get(cacheKey);
+    if (cached && this.routeCacheTtlMs > 0 && now - cached.atMs < this.routeCacheTtlMs) {
+      bestQuoteData = cached.data;
+    } else {
+      const quoteRes = await this.router.quoteBestRoute({
+        inputAsset,
+        outputAsset,
+        amountInAtomic: amountInBig,
+      });
+      if (!quoteRes?.ok || !quoteRes.best) return null;
+      let netOut = BigInt(quoteRes.best.netSolverOutAtomic ?? quoteRes.best.amountOutAtomic ?? '0');
+      if (netOut <= 0n) return null;
+      if (this.minEdgeBps > 0) {
+        netOut = (netOut * (BPS_DENOM - BigInt(this.minEdgeBps))) / BPS_DENOM;
+      }
+      if (netOut <= 0n) return null;
+
+      if (wantActivateXah) {
+        let pxXah = 0.032;
+        let pxEvr = 0.14;
+        const xahEvrQ = await this.router.quoteBestRoute({
+          inputAsset: 'XAH',
+          outputAsset: 'EVR',
+          amountInAtomic: 1_000_000n,
+        }).catch(() => null);
+        if (xahEvrQ?.ok && xahEvrQ.best && BigInt(xahEvrQ.best.amountOutAtomic || '0') > 0n) {
+          pxXah = Number(xahEvrQ.best.amountOutAtomic) / 1e6;
+          pxEvr = 1.0;
+        }
+        const bundle = computeXahActivationBundle({
+          activateXahWallet: true,
+          outputAsset: 'EVR',
+          grossOutAtomic: netOut,
+          getUsdPrice: (s) => (s === 'XAH' ? pxXah : pxEvr),
+          reserveXah: 1.2,
+          starterGasXah: 0.5,
+        });
+        if (!bundle || !bundle.coversActivation) return null;
+        netOut = BigInt(bundle.netEvrAfterActivationAtomic);
+        if (netOut <= 0n) return null;
+      }
+
+      bestQuoteData = {
+        guaranteedOutAtomic: netOut.toString(),
+        venue: String(quoteRes.best.venue || 'direct_l1_solver'),
+        route: Array.isArray(quoteRes.best.route) && quoteRes.best.route.length >= 2
+          ? quoteRes.best.route
+          : [inputAsset, outputAsset],
+      };
+      if (this.routeCacheTtlMs > 0) {
+        if (this._routeCache.size >= 128) {
+          const oldestKey = this._routeCache.keys().next().value;
+          if (oldestKey) this._routeCache.delete(oldestKey);
+        }
+        this._routeCache.set(cacheKey, { atMs: now, data: bestQuoteData });
+      }
+    }
+
+    const signed = signExecutableSolverQuote(
+      {
+        clusterId: clusterId || reqObj.clusterId || this.clusterId || null,
+        inputAsset,
+        outputAsset,
+        amountInAtomic: amountInBig.toString(),
+        guaranteedOutAtomic: bestQuoteData.guaranteedOutAtomic,
+        activateXahAccount: wantActivateXah,
+        venue: bestQuoteData.venue,
+        route: bestQuoteData.route,
+        ttlMs: this.quoteTtlMs,
+      },
+      this.secretKeyHex
+    );
+
+    if (this.issuedQuotes.size >= this.maxIssuedQuotes) {
+      const oldestId = this.issuedQuotes.keys().next().value;
+      if (oldestId) this.issuedQuotes.delete(oldestId);
+    }
+    this.issuedQuotes.set(signed.quoteId, signed);
+    return signed;
+  }
+
+  async pollPeerOnce(peerBase) {
+    const base = normalizePeerUrl(peerBase);
+    if (!base) return { ok: false, answered: 0 };
+    const url = `${base}/api/federation/quote-requests?solverId=${encodeURIComponent(this.solverId)}&waitMs=${this.waitMs}`;
+    const res = await this.httpClient(url, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      timeoutMs: this.waitMs + 4000,
+    });
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      return { ok: false, answered: 0, statusCode: res.statusCode };
+    }
+    const data = JSON.parse(res.text || '{}');
+    const requests = Array.isArray(data?.requests) ? data.requests : [];
+    let answered = 0;
+    for (const reqObj of requests) {
+      try {
+        const signed = await this.quoteAndSignRequest(reqObj, { clusterId: reqObj.clusterId || null });
+        if (!signed) continue;
+        const postRes = await this.httpClient(`${base}/api/federation/quote-response`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ requestId: reqObj.requestId, quote: signed }),
+          timeoutMs: 4000,
+        });
+        if (postRes.statusCode >= 200 && postRes.statusCode < 300) {
+          answered += 1;
+        }
+      } catch (err) {
+        this.logger(`[quote-responder] Request ${reqObj?.requestId || '?'} warning: ${err?.message || err}`);
+      }
+    }
+    return { ok: true, answered };
+  }
+
+  _spawnPeerLoop(base) {
+    if (this._activeLoops.has(base)) return;
+    const loopState = { timer: null };
+    this._activeLoops.set(base, loopState);
+
+    const run = async () => {
+      while (this._running && this._peerUrls.has(base)) {
+        try {
+          await this.pollPeerOnce(base);
+        } catch {
+          if (!this._running) break;
+          await new Promise((resolve) => {
+            loopState.timer = setTimeout(resolve, 300);
+            if (typeof loopState.timer.unref === 'function') loopState.timer.unref();
+          });
+          loopState.timer = null;
+        }
+      }
+      this._activeLoops.delete(base);
+    };
+    run();
+  }
+
+  start() {
+    if (this._running) return this;
+    this._running = true;
+    for (const base of this._peerUrls) {
+      this._spawnPeerLoop(base);
+    }
+    return this;
+  }
+
+  stop() {
+    this._running = false;
+    for (const loopState of this._activeLoops.values()) {
+      if (loopState.timer) clearTimeout(loopState.timer);
+    }
+    this._activeLoops.clear();
+  }
+}
+
 module.exports = {
   signFederationAnnouncement,
   verifyFederationAnnouncement,
   normalizePeerUrl,
+  SolverQuoteResponder,
   FederatedSolverMesh,
+  signExecutableSolverQuote,
+  verifyExecutableSolverQuote,
 };

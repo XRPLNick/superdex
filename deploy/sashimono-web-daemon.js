@@ -32,17 +32,76 @@ const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 const FEDERATION_SOLVER_TTL_MS = 10 * 60 * 1000;
 const MAX_FEDERATION_SOLVERS = 64;
 const MAX_FEDERATION_PEERS = 64;
+const MAX_PENDING_QUOTE_REQUESTS = 64;
+const QUOTE_REQ_TTL_MS = 6000;
+const LIVE_PRICES_CACHE_TTL_MS = 10_000;
 const MAX_EVENT_LOGS = 120;
 const MAX_METRICS_HISTORY = 60;
 
 const EVR_ISSUER = 'rEvernodee8dJLaFsujS6q1EiXvZYmHXr8';
+const RLUSD_ISSUER = 'rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De';
+const USDC_XRP_ISSUER = 'rGm7WCVp9gb4jZHWTEtGUr4dd74z2XuWhE';
 const XAHAU_RPC_URLS = ['https://xahau.network', 'https://xahau.org'];
+const XRPL_RPC_URLS = ['https://xrplcluster.com', 'https://s1.ripple.com:51234'];
 const XMR_RPC_URLS = [
   'http://node.sethforprivacy.com:18089',
   'http://nodes.hashvault.pro:18081',
   'http://xmr-node.cakewallet.com:18081',
   'http://node.monerodevs.org:18089',
 ];
+
+const ASSET_DECIMALS = {
+  BTC: 8,
+  LTC: 8,
+  XMR: 12,
+  ZEC: 8,
+  DASH: 8,
+  SOL: 9,
+  ALGO: 6,
+  NEAR: 8,
+  ADA: 6,
+  XRP: 6,
+  XAH: 6,
+  XLM: 7,
+  EVR: 6,
+  RLUSD: 6,
+  USDC_XRP: 6,
+  USDC_SOL: 6,
+  USDC_XLM: 7,
+  USDC_ALGO: 6,
+};
+
+const STABLE_ASSETS = new Set(['RLUSD', 'USDC_XRP', 'USDC_SOL', 'USDC_XLM', 'USDC_ALGO']);
+
+const KRAKEN_USD_PAIRS = {
+  BTC: { pair: 'XXBTZUSD', keys: ['XXBTZUSD', 'XBTUSD'] },
+  LTC: { pair: 'XLTCZUSD', keys: ['XLTCZUSD', 'LTCUSD'] },
+  XMR: { pair: 'XXMRZUSD', keys: ['XXMRZUSD', 'XMRUSD'] },
+  ZEC: { pair: 'XZECZUSD', keys: ['XZECZUSD', 'ZECUSD'] },
+  DASH: { pair: 'DASHUSD', keys: ['DASHUSD'] },
+  SOL: { pair: 'SOLUSD', keys: ['SOLUSD'] },
+  ALGO: { pair: 'ALGOUSD', keys: ['ALGOUSD'] },
+  NEAR: { pair: 'NEARUSD', keys: ['NEARUSD'] },
+  ADA: { pair: 'ADAUSD', keys: ['ADAUSD'] },
+  XRP: { pair: 'XXRPZUSD', keys: ['XXRPZUSD', 'XRPUSD'] },
+  XLM: { pair: 'XXLMZUSD', keys: ['XXLMZUSD', 'XLMUSD'] },
+};
+
+const BITRUE_USDT_SYMBOLS = {
+  EVR: 'EVRUSDT',
+  XAH: 'XAHUSDT',
+  XRP: 'XRPUSDT',
+  XLM: 'XLMUSDT',
+  BTC: 'BTCUSDT',
+  SOL: 'SOLUSDT',
+  ADA: 'ADAUSDT',
+  XMR: 'XMRUSDT',
+  LTC: 'LTCUSDT',
+  ALGO: 'ALGOUSDT',
+  NEAR: 'NEARUSDT',
+  ZEC: 'ZECUSDT',
+  DASH: 'DASHUSDT',
+};
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -529,6 +588,592 @@ function verifyEd25519Announcement(
   }
 }
 
+function verifyEd25519ExecutableQuote(
+  signedPayload,
+  {
+    expectedClusterId = null,
+    expectedInputAsset = null,
+    expectedOutputAsset = null,
+    expectedAmountInAtomic = null,
+    expectedActivateXahAccount = null,
+    minRemainingTtlMs = 0,
+    maxQuoteTtlMs = 300_000,
+    maxFutureSkewMs = 30_000,
+    nowMs = Date.now(),
+  } = {}
+) {
+  try {
+    if (!signedPayload || typeof signedPayload !== 'object' || Array.isArray(signedPayload)) {
+      return { ok: false, error: 'invalid_quote_payload' };
+    }
+    if (signedPayload.action !== 'executable_solver_quote') {
+      return { ok: false, error: 'invalid_quote_action' };
+    }
+    const quoteId = String(signedPayload.quoteId || '').trim();
+    if (!quoteId || quoteId.length > 96) return { ok: false, error: 'invalid_quote_id' };
+
+    const pubHex = String(signedPayload.publicKeyHex || '').trim().toLowerCase();
+    const sigHex = String(signedPayload.signatureHex || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(pubHex)) return { ok: false, error: 'invalid_public_key' };
+    if (!/^[0-9a-f]{128}$/.test(sigHex)) return { ok: false, error: 'invalid_signature_hex' };
+
+    const expectedId = `sdex_${pubHex.slice(0, 16)}`;
+    if (signedPayload.solverId !== expectedId || signedPayload.trader !== expectedId) {
+      return { ok: false, error: 'solver_id_mismatch' };
+    }
+
+    let amountInBig;
+    let guaranteedOutBig;
+    try {
+      amountInBig = BigInt(signedPayload.amountInAtomic);
+      guaranteedOutBig = BigInt(signedPayload.guaranteedOutAtomic);
+    } catch {
+      return { ok: false, error: 'invalid_quote_amounts' };
+    }
+    if (amountInBig <= 0n || guaranteedOutBig <= 0n) {
+      return { ok: false, error: 'non_positive_quote_amounts' };
+    }
+
+    const issuedAtMs = Number(signedPayload.issuedAtMs);
+    const expiresAtMs = Number(signedPayload.expiresAtMs);
+    if (!Number.isFinite(issuedAtMs) || !Number.isFinite(expiresAtMs) || expiresAtMs <= issuedAtMs) {
+      return { ok: false, error: 'invalid_quote_timestamps' };
+    }
+    if (expiresAtMs - issuedAtMs > Number(maxQuoteTtlMs)) {
+      return { ok: false, error: 'quote_ttl_exceeds_max' };
+    }
+    if (issuedAtMs > Number(nowMs) + Number(maxFutureSkewMs)) {
+      return { ok: false, error: 'quote_issued_in_future' };
+    }
+    if (expiresAtMs <= Number(nowMs) + Number(minRemainingTtlMs)) {
+      return { ok: false, error: 'solver_quote_expired' };
+    }
+
+    if (expectedClusterId && signedPayload.clusterId && signedPayload.clusterId !== expectedClusterId) {
+      return { ok: false, error: 'cluster_id_mismatch' };
+    }
+    if (expectedInputAsset && String(signedPayload.inputAsset || '').toUpperCase() !== String(expectedInputAsset).toUpperCase()) {
+      return { ok: false, error: 'input_asset_mismatch' };
+    }
+    if (expectedOutputAsset && String(signedPayload.outputAsset || '').toUpperCase() !== String(expectedOutputAsset).toUpperCase()) {
+      return { ok: false, error: 'output_asset_mismatch' };
+    }
+    if (expectedAmountInAtomic !== null && expectedAmountInAtomic !== undefined) {
+      if (amountInBig !== BigInt(expectedAmountInAtomic)) {
+        return { ok: false, error: 'amount_in_mismatch' };
+      }
+    }
+    if (expectedActivateXahAccount !== null && expectedActivateXahAccount !== undefined) {
+      if (Boolean(signedPayload.activateXahAccount) !== Boolean(expectedActivateXahAccount)) {
+        return { ok: false, error: 'activate_xah_mismatch' };
+      }
+    }
+
+    const { signatureHex: _dropSig, ...unsigned } = signedPayload;
+    const msgBuf = Buffer.from(canonicalStringifyDaemon(unsigned), 'utf8');
+    const pubKeyObj = crypto.createPublicKey({
+      key: Buffer.concat([ED25519_SPKI_PREFIX, Buffer.from(pubHex, 'hex')]),
+      format: 'der',
+      type: 'spki',
+    });
+    const valid = crypto.verify(null, msgBuf, pubKeyObj, Buffer.from(sigHex, 'hex'));
+    if (!valid) return { ok: false, error: 'invalid_ed25519_signature' };
+
+    return {
+      ok: true,
+      quoteId,
+      solverId: expectedId,
+      publicKeyHex: pubHex,
+      guaranteedOutAtomic: guaranteedOutBig.toString(),
+      venue: String(signedPayload.venue || 'direct_l1_solver').slice(0, 64),
+      route: Array.isArray(signedPayload.route)
+        ? signedPayload.route.map((s) => String(s || '').trim().toUpperCase()).filter(Boolean)
+        : [String(signedPayload.inputAsset || '').toUpperCase(), String(signedPayload.outputAsset || '').toUpperCase()],
+      expiresAtMs,
+    };
+  } catch (err) {
+    return { ok: false, error: err?.message || 'verify_quote_failed' };
+  }
+}
+
+function daemonDecOf(asset) {
+  return ASSET_DECIMALS[String(asset || '').toUpperCase()] ?? 6;
+}
+
+function daemonAtomicToFloat(atomicBig, asset) {
+  return Number(atomicBig) / 10 ** daemonDecOf(asset);
+}
+
+function daemonFloatToAtomic(val, asset) {
+  if (!Number.isFinite(val) || val <= 0) return 0n;
+  const dec = daemonDecOf(asset);
+  const scaled = Math.floor(val * 10 ** dec);
+  if (!Number.isFinite(scaled) || scaled <= 0) return 0n;
+  return BigInt(scaled);
+}
+
+function encodeXrplHexCurrency(code) {
+  const s = String(code || '').toUpperCase();
+  if (s.length <= 3) return s;
+  const hex = Buffer.from(s, 'ascii').toString('hex').toUpperCase();
+  return hex.padEnd(40, '0');
+}
+
+function formatXrplBookSpec(asset) {
+  const up = String(asset || '').toUpperCase();
+  if (up === 'XAH' || up === 'XRP') return { currency: up };
+  if (up === 'EVR') return { currency: 'EVR', issuer: EVR_ISSUER };
+  if (up === 'RLUSD') return { currency: encodeXrplHexCurrency('RLUSD'), issuer: RLUSD_ISSUER };
+  if (up === 'USDC_XRP') return { currency: encodeXrplHexCurrency('USDC'), issuer: USDC_XRP_ISSUER };
+  return null;
+}
+
+function parseXrplAmountNumber(amt) {
+  if (typeof amt === 'string') return Number(amt) / 1e6;
+  if (amt && typeof amt === 'object' && amt.value !== undefined) return Number(amt.value);
+  return 0;
+}
+
+async function rpcJsonWithClient(urls, method, paramsObj, httpClient = httpReq, timeoutMs = 4500) {
+  let lastErr = null;
+  const body = JSON.stringify({ method, params: [paramsObj] });
+  for (const url of urls) {
+    try {
+      const res = await httpClient(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+        timeoutMs,
+      });
+      if (res.statusCode < 200 || res.statusCode >= 300) throw new Error(`HTTP ${res.statusCode}`);
+      const parsed = JSON.parse(res.text || '{}');
+      return parsed.result || parsed;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error(`RPC ${method} failed`);
+}
+
+function walkXrplBookOffers(offers, inputAmountFloat) {
+  if (!Array.isArray(offers) || offers.length === 0 || !Number.isFinite(inputAmountFloat) || inputAmountFloat <= 0) {
+    return { outFloat: 0, filledRatio: 0, levelsUsed: 0 };
+  }
+  let remIn = inputAmountFloat;
+  let totalOut = 0;
+  let levelsUsed = 0;
+  for (const o of offers) {
+    if (remIn <= 1e-12) break;
+    const availPays = parseXrplAmountNumber(o.taker_pays_funded ?? o.TakerPays);
+    const availGets = parseXrplAmountNumber(o.taker_gets_funded ?? o.TakerGets);
+    if (!(availPays > 0) || !(availGets > 0)) continue;
+    const takeIn = Math.min(remIn, availPays);
+    totalOut += (takeIn / availPays) * availGets;
+    remIn -= takeIn;
+    levelsUsed += 1;
+  }
+  return {
+    outFloat: totalOut,
+    filledRatio: inputAmountFloat > 0 ? Math.max(0, Math.min(1, (inputAmountFloat - remIn) / inputAmountFloat)) : 0,
+    levelsUsed,
+  };
+}
+
+function walkCexDepthLevels(levels, inputFloat, side) {
+  if (!Array.isArray(levels) || levels.length === 0 || !Number.isFinite(inputFloat) || inputFloat <= 0) {
+    return { outFloat: 0, filledRatio: 0, levelsUsed: 0 };
+  }
+  let remIn = inputFloat;
+  let totalOut = 0;
+  let levelsUsed = 0;
+  for (const lvl of levels) {
+    if (remIn <= 1e-12) break;
+    const px = Number(lvl[0]);
+    const qtyBase = Number(lvl[1]);
+    if (!(px > 0) || !(qtyBase > 0)) continue;
+    if (side === 'sell_base') {
+      const takeBase = Math.min(remIn, qtyBase);
+      totalOut += takeBase * px;
+      remIn -= takeBase;
+      levelsUsed += 1;
+    } else {
+      const levelQuote = px * qtyBase;
+      const takeQuote = Math.min(remIn, levelQuote);
+      totalOut += takeQuote / px;
+      remIn -= takeQuote;
+      levelsUsed += 1;
+    }
+  }
+  return {
+    outFloat: totalOut,
+    filledRatio: inputFloat > 0 ? Math.max(0, Math.min(1, (inputFloat - remIn) / inputFloat)) : 0,
+    levelsUsed,
+  };
+}
+
+async function fetchLiveUsdPricesDaemon({
+  httpClient = httpReq,
+  xahauRpcUrls = XAHAU_RPC_URLS,
+  xrplRpcUrls = XRPL_RPC_URLS,
+  timeoutMs = 4500,
+} = {}) {
+  const prices = {};
+  const sources = {};
+  const krakenPairList = Object.values(KRAKEN_USD_PAIRS).map((x) => x.pair).join(',');
+
+  const [krakenRes, bitrueRes, xahBookRes, rlusdBookRes] = await Promise.allSettled([
+    httpClient(`https://api.kraken.com/0/public/Ticker?pair=${encodeURIComponent(krakenPairList)}`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      timeoutMs,
+    }),
+    httpClient('https://openapi.bitrue.com/api/v1/ticker/price', {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      timeoutMs,
+    }),
+    rpcJsonWithClient(
+      xahauRpcUrls,
+      'book_offers',
+      { taker_gets: { currency: 'XAH' }, taker_pays: { currency: 'EVR', issuer: EVR_ISSUER }, limit: 5 },
+      httpClient,
+      timeoutMs
+    ),
+    rpcJsonWithClient(
+      xrplRpcUrls,
+      'book_offers',
+      { taker_gets: { currency: 'XRP' }, taker_pays: { currency: encodeXrplHexCurrency('RLUSD'), issuer: RLUSD_ISSUER }, limit: 5 },
+      httpClient,
+      timeoutMs
+    ),
+  ]);
+
+  if (krakenRes.status === 'fulfilled' && krakenRes.value.statusCode >= 200 && krakenRes.value.statusCode < 300) {
+    try {
+      const parsed = JSON.parse(krakenRes.value.text || '{}');
+      const result = parsed?.result || {};
+      for (const [sym, cfg] of Object.entries(KRAKEN_USD_PAIRS)) {
+        for (const k of cfg.keys) {
+          const entry = result[k];
+          const px = Number(entry?.c?.[0] || entry?.a?.[0] || 0);
+          if (Number.isFinite(px) && px > 0) {
+            prices[sym] = px;
+            sources[sym] = 'kraken';
+            break;
+          }
+        }
+      }
+    } catch {
+      // ignore malformed ticker payload
+    }
+  }
+
+  if (bitrueRes.status === 'fulfilled' && bitrueRes.value.statusCode >= 200 && bitrueRes.value.statusCode < 300) {
+    try {
+      const arr = JSON.parse(bitrueRes.value.text || '[]');
+      if (Array.isArray(arr)) {
+        const bySym = new Map();
+        for (const item of arr) {
+          if (item && item.symbol && item.price !== undefined) {
+            bySym.set(String(item.symbol).toUpperCase(), Number(item.price));
+          }
+        }
+        for (const [asset, bSym] of Object.entries(BITRUE_USDT_SYMBOLS)) {
+          const px = bySym.get(bSym);
+          if (Number.isFinite(px) && px > 0 && (asset === 'EVR' || asset === 'XAH' || !prices[asset])) {
+            prices[asset] = px;
+            sources[asset] = 'bitrue';
+          }
+        }
+      }
+    } catch {
+      // ignore malformed Bitrue response
+    }
+  }
+
+  // Xahau L1 EVR/XAH cross-rate fallback if Bitrue missed EVR or XAH
+  if (xahBookRes.status === 'fulfilled' && Array.isArray(xahBookRes.value?.offers) && xahBookRes.value.offers.length > 0) {
+    const top = xahBookRes.value.offers[0];
+    const paysEvr = parseXrplAmountNumber(top.taker_pays_funded ?? top.TakerPays);
+    const getsXah = parseXrplAmountNumber(top.taker_gets_funded ?? top.TakerGets);
+    if (paysEvr > 0 && getsXah > 0) {
+      const xahPerEvr = getsXah / paysEvr;
+      if (!prices.EVR && prices.XAH > 0) {
+        prices.EVR = xahPerEvr * prices.XAH;
+        sources.EVR = 'xahau_dex';
+      } else if (!prices.XAH && prices.EVR > 0) {
+        prices.XAH = prices.EVR / xahPerEvr;
+        sources.XAH = 'xahau_dex';
+      }
+    }
+  }
+
+  // Stablecoins anchored at 1.0 USD (or live XRPL RLUSD/XRP cross within [0.98, 1.02])
+  let rlusdPx = 1.0;
+  let rlusdSrc = 'peg_usd';
+  if (
+    rlusdBookRes.status === 'fulfilled' &&
+    Array.isArray(rlusdBookRes.value?.offers) &&
+    rlusdBookRes.value.offers.length > 0 &&
+    prices.XRP > 0
+  ) {
+    const top = rlusdBookRes.value.offers[0];
+    const paysRlusd = parseXrplAmountNumber(top.taker_pays_funded ?? top.TakerPays);
+    const getsXrp = parseXrplAmountNumber(top.taker_gets_funded ?? top.TakerGets);
+    if (paysRlusd > 0 && getsXrp > 0) {
+      const implied = (getsXrp / paysRlusd) * prices.XRP;
+      if (implied >= 0.98 && implied <= 1.02) {
+        rlusdPx = implied;
+        rlusdSrc = 'xrpl_dex';
+      }
+    }
+  }
+  const hasAnyLiveFeed = Object.keys(prices).length > 0;
+  if (hasAnyLiveFeed) {
+    prices.RLUSD = rlusdPx;
+    sources.RLUSD = rlusdSrc;
+    for (const s of ['USDC_XRP', 'USDC_SOL', 'USDC_XLM', 'USDC_ALGO']) {
+      prices[s] = 1.0;
+      sources[s] = 'peg_usd';
+    }
+  }
+
+  return {
+    ok: hasAnyLiveFeed,
+    updatedAtMs: Date.now(),
+    sourceCount: new Set(Object.values(sources)).size,
+    prices,
+    sources,
+  };
+}
+
+async function fetchCexUsdLegDepth(asset, inputFloat, side, httpClient, timeoutMs = 4500) {
+  const up = String(asset || '').toUpperCase();
+  if (STABLE_ASSETS.has(up)) {
+    return { ok: true, outFloat: inputFloat, venue: 'usd_peg', feeBps: 0 };
+  }
+  if (KRAKEN_USD_PAIRS[up]) {
+    const cfg = KRAKEN_USD_PAIRS[up];
+    try {
+      const res = await httpClient(`https://api.kraken.com/0/public/Depth?pair=${encodeURIComponent(cfg.pair)}&count=25`, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        timeoutMs,
+      });
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        const parsed = JSON.parse(res.text || '{}');
+        const result = parsed?.result || {};
+        const book = cfg.keys.map((k) => result[k]).find(Boolean) || Object.values(result)[0];
+        const levels = side === 'sell_base' ? book?.bids : book?.asks;
+        const walked = walkCexDepthLevels(levels, inputFloat, side);
+        if (walked.outFloat > 0 && walked.filledRatio >= 0.999) {
+          return { ok: true, outFloat: walked.outFloat, venue: 'kraken_l2', feeBps: 26 };
+        }
+      }
+    } catch {
+      // fall through to Bitrue
+    }
+  }
+  if (BITRUE_USDT_SYMBOLS[up]) {
+    const sym = BITRUE_USDT_SYMBOLS[up];
+    try {
+      const res = await httpClient(`https://openapi.bitrue.com/api/v1/depth?symbol=${encodeURIComponent(sym)}&limit=20`, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        timeoutMs,
+      });
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        const book = JSON.parse(res.text || '{}');
+        const levels = side === 'sell_base' ? book?.bids : book?.asks;
+        const walked = walkCexDepthLevels(levels, inputFloat, side);
+        if (walked.outFloat > 0 && walked.filledRatio >= 0.999) {
+          return { ok: true, outFloat: walked.outFloat, venue: 'bitrue_l2', feeBps: 20 };
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return { ok: false, error: `no_l2_depth:${up}` };
+}
+
+async function quoteLiveOrderbooksFromDaemon({
+  inputAsset,
+  outputAsset,
+  amountInAtomic,
+  feeBps = 25,
+  activateXahAccount = false,
+  httpClient = httpReq,
+  xahauRpcUrls = XAHAU_RPC_URLS,
+  xrplRpcUrls = XRPL_RPC_URLS,
+  timeoutMs = 4500,
+} = {}) {
+  const inUp = String(inputAsset || '').trim().toUpperCase();
+  const outUp = String(outputAsset || '').trim().toUpperCase();
+  if (!ASSET_DECIMALS[inUp] || !ASSET_DECIMALS[outUp] || inUp === outUp) {
+    return { ok: false, error: 'unsupported_pair' };
+  }
+  let amtInBig;
+  try {
+    amtInBig = BigInt(amountInAtomic);
+  } catch {
+    return { ok: false, error: 'invalid_amount_in' };
+  }
+  if (amtInBig <= 0n) return { ok: false, error: 'non_positive_amount_in' };
+
+  const inFloat = daemonAtomicToFloat(amtInBig, inUp);
+  const protoFeeBps = Math.max(0, Math.min(500, Number(feeBps ?? 25)));
+  const candidates = [];
+
+  // Direct 1-leg Xahau L1 DEX book (EVR <-> XAH)
+  if ((inUp === 'EVR' && outUp === 'XAH') || (inUp === 'XAH' && outUp === 'EVR')) {
+    try {
+      const book = await rpcJsonWithClient(
+        xahauRpcUrls,
+        'book_offers',
+        { taker_gets: formatXrplBookSpec(outUp), taker_pays: formatXrplBookSpec(inUp), limit: 20 },
+        httpClient,
+        timeoutMs
+      );
+      const walked = walkXrplBookOffers(book?.offers || [], inFloat);
+      if (walked.outFloat > 0 && walked.filledRatio >= 0.999) {
+        const grossAtomic = daemonFloatToAtomic(walked.outFloat, outUp);
+        const netAtomic = (grossAtomic * BigInt(10000 - protoFeeBps - 20)) / 10000n;
+        if (netAtomic > 0n) {
+          candidates.push({
+            venue: 'xahau_dex',
+            venueLabel: 'Xahau Native L1 Orderbook',
+            route: [inUp, outUp],
+            grossOutAtomic: grossAtomic,
+            netOutAtomic: netAtomic,
+          });
+        }
+      }
+    } catch {
+      // ignore direct failure
+    }
+  }
+
+  // Direct 1-leg XRPL L1 DEX book (RLUSD/USDC_XRP <-> XRP)
+  if (
+    (inUp === 'XRP' && (outUp === 'RLUSD' || outUp === 'USDC_XRP')) ||
+    (outUp === 'XRP' && (inUp === 'RLUSD' || inUp === 'USDC_XRP'))
+  ) {
+    try {
+      const book = await rpcJsonWithClient(
+        xrplRpcUrls,
+        'book_offers',
+        { taker_gets: formatXrplBookSpec(outUp), taker_pays: formatXrplBookSpec(inUp), limit: 20 },
+        httpClient,
+        timeoutMs
+      );
+      const walked = walkXrplBookOffers(book?.offers || [], inFloat);
+      if (walked.outFloat > 0 && walked.filledRatio >= 0.999) {
+        const grossAtomic = daemonFloatToAtomic(walked.outFloat, outUp);
+        const netAtomic = (grossAtomic * BigInt(10000 - protoFeeBps - 20)) / 10000n;
+        if (netAtomic > 0n) {
+          candidates.push({
+            venue: 'xrpl_dex',
+            venueLabel: 'XRPL Native L1 Orderbook',
+            route: [inUp, outUp],
+            grossOutAtomic: grossAtomic,
+            netOutAtomic: netAtomic,
+          });
+        }
+      }
+    } catch {
+      // ignore direct failure
+    }
+  }
+
+  // 2-leg real L2 orderbook USD pivot (works across all 18 assets)
+  try {
+    const leg1 = await fetchCexUsdLegDepth(inUp, inFloat, 'sell_base', httpClient, timeoutMs);
+    if (leg1.ok && leg1.outFloat > 0) {
+      const leg1NetUsd = leg1.outFloat * (1 - leg1.feeBps / 10000);
+      const leg2 = await fetchCexUsdLegDepth(outUp, leg1NetUsd, 'buy_base', httpClient, timeoutMs);
+      if (leg2.ok && leg2.outFloat > 0) {
+        const grossAtomic = daemonFloatToAtomic(leg2.outFloat, outUp);
+        const netAtomic = (grossAtomic * BigInt(10000 - protoFeeBps - leg2.feeBps)) / 10000n;
+        if (netAtomic > 0n) {
+          const venuesUsed = [...new Set([leg1.venue, leg2.venue].filter((v) => v && v !== 'usd_peg'))];
+          const route = STABLE_ASSETS.has(inUp) || STABLE_ASSETS.has(outUp) ? [inUp, outUp] : [inUp, 'USD', outUp];
+          candidates.push({
+            venue: venuesUsed.join('+') || 'l2_orderbook',
+            venueLabel: `Live L2 Orderbook (${venuesUsed.join(' -> ') || 'USD'})`,
+            route,
+            grossOutAtomic: grossAtomic,
+            netOutAtomic: netAtomic,
+          });
+        }
+      }
+    }
+  } catch {
+    // ignore pivot failure
+  }
+
+  if (candidates.length === 0) {
+    return { ok: false, error: 'no_live_orderbook_depth' };
+  }
+  candidates.sort((a, b) => (b.netOutAtomic > a.netOutAtomic ? 1 : b.netOutAtomic < a.netOutAtomic ? -1 : 0));
+  const best = candidates[0];
+  let finalNetOut = best.netOutAtomic;
+  let xahActivationBundle = null;
+
+  if (activateXahAccount && outUp === 'EVR') {
+    const reserveXah = 1.2;
+    const starterGasXah = 0.5;
+    const totalXah = reserveXah + starterGasXah;
+    let evrNeededFloat = 0;
+    try {
+      const xahBook = await rpcJsonWithClient(
+        xahauRpcUrls,
+        'book_offers',
+        { taker_gets: { currency: 'EVR', issuer: EVR_ISSUER }, taker_pays: { currency: 'XAH' }, limit: 10 },
+        httpClient,
+        timeoutMs
+      );
+      const walked = walkXrplBookOffers(xahBook?.offers || [], totalXah);
+      if (walked.outFloat > 0 && walked.filledRatio >= 0.999) {
+        evrNeededFloat = walked.outFloat;
+      }
+    } catch {
+      // fallback via USD depth
+    }
+    if (!(evrNeededFloat > 0)) {
+      const xahUsd = await fetchCexUsdLegDepth('XAH', totalXah, 'sell_base', httpClient, timeoutMs).catch(() => null);
+      const evrFromUsd = xahUsd?.ok ? await fetchCexUsdLegDepth('EVR', xahUsd.outFloat, 'buy_base', httpClient, timeoutMs).catch(() => null) : null;
+      if (evrFromUsd?.ok && evrFromUsd.outFloat > 0) evrNeededFloat = evrFromUsd.outFloat;
+    }
+    if (evrNeededFloat > 0) {
+      const evrNeededAtomic = daemonFloatToAtomic(evrNeededFloat, 'EVR');
+      const coversActivation = finalNetOut > evrNeededAtomic;
+      const netAfter = coversActivation ? finalNetOut - evrNeededAtomic : 0n;
+      xahActivationBundle = {
+        reserveXah,
+        starterGasXah,
+        totalXah,
+        evrDeductionAtomic: evrNeededAtomic.toString(),
+        coversActivation,
+        netEvrAfterActivationAtomic: netAfter.toString(),
+      };
+      if (coversActivation) finalNetOut = netAfter;
+    }
+  }
+
+  return {
+    ok: true,
+    venue: best.venue,
+    venueLabel: best.venueLabel,
+    route: best.route,
+    amountInAtomic: amtInBig.toString(),
+    grossOutAtomic: best.grossOutAtomic.toString(),
+    netOutAtomic: finalNetOut.toString(),
+    xahActivationBundle,
+    quotedAtMs: Date.now(),
+  };
+}
+
 function computeDaemonQuorumSecurity({ quorumSize = 1, quorumThreshold = 1, nodes = [] } = {}) {
   const list = Array.isArray(nodes) ? nodes : [];
   const n = Math.max(1, Number(quorumSize || list.length || 1));
@@ -698,12 +1343,30 @@ function createSashimonoWebServer({
       .map(normalizeFederationPeerUrl)
       .filter(Boolean)
   );
+  const pendingQuoteRequests = new Map();
+  const quotePollWaiters = new Set();
+  let livePricesCache = { fetchedAtMs: 0, payload: null };
   const eventLogs = [];
   let nextLogSeq = 1;
   const metricsHistory = [];
   let httpRequestsTotal = 0;
   let federationAnnouncementsTotal = 0;
   const startedAtMs = Date.now();
+
+  const prunePendingQuoteRequests = () => {
+    const now = Date.now();
+    for (const [id, rec] of pendingQuoteRequests.entries()) {
+      if (!rec || rec.closed || now > rec.expiresAtMs) {
+        pendingQuoteRequests.delete(id);
+      }
+    }
+  };
+
+  const notifyQuotePollWaiters = () => {
+    for (const waiter of [...quotePollWaiters]) {
+      waiter.wake();
+    }
+  };
 
   const pushLog = (level, service, msg) => {
     const cleanMsg = String(msg || '').replace(/[0-9a-f]{64}/gi, (m) => (m.length === 64 ? m : m));
@@ -908,11 +1571,248 @@ function createSashimonoWebServer({
           sendJson(res, 200, { ok: true, peers: [...knownFederationPeers] }, corsHeaders);
           return;
         }
+        if (req.method === 'GET' && pathname === '/api/federation/quote-requests') {
+          prunePendingQuoteRequests();
+          const solverId = String(parsedUrl.searchParams.get('solverId') || '').trim();
+          const waitMs = Math.min(5000, Math.max(0, Number(parsedUrl.searchParams.get('waitMs') || 3500)));
+          const assetFilterRaw = String(parsedUrl.searchParams.get('assets') || '').trim();
+          const assetFilter = assetFilterRaw
+            ? new Set(assetFilterRaw.split(',').map((s) => s.trim().toUpperCase()).filter(Boolean))
+            : null;
+
+          const collectUnanswered = () => {
+            prunePendingQuoteRequests();
+            const out = [];
+            for (const rec of pendingQuoteRequests.values()) {
+              if (rec.closed) continue;
+              if (solverId && rec.responses.has(solverId)) continue;
+              if (assetFilter && (!assetFilter.has(rec.inputAsset) || !assetFilter.has(rec.outputAsset))) continue;
+              out.push({
+                requestId: rec.requestId,
+                clusterId: rec.clusterId,
+                inputAsset: rec.inputAsset,
+                outputAsset: rec.outputAsset,
+                amountInAtomic: rec.amountInAtomic,
+                activateXahAccount: rec.activateXahAccount,
+                createdAtMs: rec.createdAtMs,
+                expiresAtMs: rec.expiresAtMs,
+              });
+            }
+            return out;
+          };
+
+          const immediate = collectUnanswered();
+          if (immediate.length > 0 || waitMs <= 0) {
+            sendJson(res, 200, { ok: true, requests: immediate }, corsHeaders);
+            return;
+          }
+
+          await new Promise((resolve) => {
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              clearTimeout(timer);
+              quotePollWaiters.delete(waiter);
+              req.off('close', finish);
+              resolve();
+            };
+            const waiter = {
+              solverId,
+              wake() {
+                if (collectUnanswered().length > 0) finish();
+              },
+              abort: finish,
+            };
+            const timer = setTimeout(finish, waitMs);
+            if (typeof timer.unref === 'function') timer.unref();
+            quotePollWaiters.add(waiter);
+            req.on('close', finish);
+          });
+
+          if (!res.writableEnded) {
+            sendJson(res, 200, { ok: true, requests: collectUnanswered() }, corsHeaders);
+          }
+          return;
+        }
+        if (req.method === 'POST' && pathname === '/api/federation/quote-response') {
+          prunePendingQuoteRequests();
+          const body = await readJsonBody(req);
+          const requestId = String(body?.requestId || '').trim();
+          const quote = body?.quote || null;
+          const rec = pendingQuoteRequests.get(requestId);
+          if (!rec || rec.closed || Date.now() > rec.expiresAtMs) {
+            sendJson(res, 404, { ok: false, error: 'unknown_or_expired_request' }, corsHeaders);
+            return;
+          }
+          const pubMeta = buildPublicMeta();
+          const verified = verifyEd25519ExecutableQuote(quote, {
+            expectedClusterId: pubMeta.clusterId || null,
+            expectedInputAsset: rec.inputAsset,
+            expectedOutputAsset: rec.outputAsset,
+            expectedAmountInAtomic: rec.amountInAtomic,
+            expectedActivateXahAccount: rec.activateXahAccount,
+            minRemainingTtlMs: 3000,
+          });
+          if (!verified.ok) {
+            pushLog('warn', 'solver-federation', `Rejected executable solver quote (${verified.error})`);
+            sendJson(res, 400, { ok: false, error: verified.error }, corsHeaders);
+            return;
+          }
+          rec.responses.set(verified.solverId, quote);
+          if (federatedSolvers.has(verified.solverId)) {
+            federatedSolvers.get(verified.solverId).lastSeenMs = Date.now();
+          }
+          if (rec.expectedSolvers > 0 && rec.responses.size >= rec.expectedSolvers && typeof rec.earlyResolve === 'function') {
+            rec.earlyResolve();
+          }
+          sendJson(res, 200, {
+            ok: true,
+            requestId,
+            quoteId: verified.quoteId,
+            solverId: verified.solverId,
+          }, corsHeaders);
+          return;
+        }
+        if (req.method === 'POST' && pathname === '/api/federation/quote') {
+          prunePendingQuoteRequests();
+          const body = await readJsonBody(req);
+          const inputAsset = String(body?.inputAsset || '').trim().toUpperCase();
+          const outputAsset = String(body?.outputAsset || '').trim().toUpperCase();
+          if (!ASSET_DECIMALS[inputAsset] || !ASSET_DECIMALS[outputAsset] || inputAsset === outputAsset) {
+            sendJson(res, 400, { ok: false, error: 'unsupported_asset_pair' }, corsHeaders);
+            return;
+          }
+          let amtInBig;
+          try {
+            amtInBig = BigInt(body?.amountInAtomic ?? body?.amountIn ?? '0');
+          } catch {
+            sendJson(res, 400, { ok: false, error: 'invalid_amount_in' }, corsHeaders);
+            return;
+          }
+          if (amtInBig <= 0n) {
+            sendJson(res, 400, { ok: false, error: 'non_positive_amount_in' }, corsHeaders);
+            return;
+          }
+          const activateXahAccount = Boolean(body?.activateXahAccount && outputAsset === 'EVR');
+          const pubMeta = buildPublicMeta();
+          const activeSolvers = pruneActiveSolvers().filter((s) => {
+            if (!Array.isArray(s.supportedAssets) || s.supportedAssets.length === 0) return true;
+            return s.supportedAssets.includes(inputAsset) && s.supportedAssets.includes(outputAsset);
+          });
+          const pollingSolverIds = new Set(
+            [...quotePollWaiters].map((w) => w.solverId).filter(Boolean)
+          );
+          const expectedSolvers = Math.max(activeSolvers.length, pollingSolverIds.size);
+          const waitBudgetMs = expectedSolvers > 0
+            ? Math.min(2500, Math.max(150, Number(body?.timeoutMs || 1400)))
+            : 120;
+
+          while (pendingQuoteRequests.size >= MAX_PENDING_QUOTE_REQUESTS) {
+            const oldestId = pendingQuoteRequests.keys().next().value;
+            if (oldestId) pendingQuoteRequests.delete(oldestId);
+            else break;
+          }
+
+          const requestId = `qreq_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`;
+          let earlyResolveFn = null;
+          const waitPromise = new Promise((resolve) => {
+            let resolved = false;
+            const finish = () => {
+              if (resolved) return;
+              resolved = true;
+              clearTimeout(timer);
+              resolve();
+            };
+            earlyResolveFn = finish;
+            const timer = setTimeout(finish, waitBudgetMs);
+            if (typeof timer.unref === 'function') timer.unref();
+          });
+
+          const rec = {
+            requestId,
+            clusterId: pubMeta.clusterId || null,
+            inputAsset,
+            outputAsset,
+            amountInAtomic: amtInBig.toString(),
+            activateXahAccount,
+            createdAtMs: Date.now(),
+            expiresAtMs: Date.now() + QUOTE_REQ_TTL_MS,
+            expectedSolvers: expectedSolvers > 0 ? expectedSolvers : 1,
+            responses: new Map(),
+            closed: false,
+            earlyResolve: earlyResolveFn,
+          };
+          pendingQuoteRequests.set(requestId, rec);
+          notifyQuotePollWaiters();
+
+          const liveMarketPromise = quoteLiveOrderbooksFromDaemon({
+            inputAsset,
+            outputAsset,
+            amountInAtomic: amtInBig.toString(),
+            feeBps: pubMeta.feeBps ?? 25,
+            activateXahAccount,
+            httpClient,
+            xahauRpcUrls,
+          }).catch(() => null);
+
+          await waitPromise;
+          rec.closed = true;
+          pendingQuoteRequests.delete(requestId);
+          const liveMarketQuote = await Promise.race([
+            liveMarketPromise,
+            new Promise((r) => {
+              const t = setTimeout(() => r(null), 900);
+              if (typeof t.unref === 'function') t.unref();
+            }),
+          ]);
+
+          const validSolverQuotes = [...rec.responses.values()].sort((a, b) => {
+            const ba = BigInt(a.guaranteedOutAtomic);
+            const bb = BigInt(b.guaranteedOutAtomic);
+            return bb > ba ? 1 : bb < ba ? -1 : 0;
+          });
+          const bestSolverQuote = validSolverQuotes[0] || null;
+
+          sendJson(res, 200, {
+            ok: true,
+            requestId,
+            executable: Boolean(bestSolverQuote),
+            bestSolverQuote,
+            allSolverQuotes: validSolverQuotes,
+            solverQuotesCount: validSolverQuotes.length,
+            activeSolversCount: Math.max(activeSolvers.length, pollingSolverIds.size),
+            liveMarketQuote: liveMarketQuote && liveMarketQuote.ok ? liveMarketQuote : null,
+            reason: bestSolverQuote ? null : 'no_active_solver_quote',
+          }, corsHeaders);
+          return;
+        }
         sendJson(res, 404, { ok: false, error: 'unknown_federation_endpoint' }, corsHeaders);
         return;
       }
 
       // 2. Non-custodial same-origin L1 helpers (zero keys handled by server)
+      if (req.method === 'GET' && pathname === '/api/l1/live-prices') {
+        const corsHeaders = { 'Access-Control-Allow-Origin': '*' };
+        const now = Date.now();
+        if (livePricesCache.payload && now - livePricesCache.fetchedAtMs < LIVE_PRICES_CACHE_TTL_MS) {
+          sendJson(res, 200, livePricesCache.payload, corsHeaders);
+          return;
+        }
+        const livePx = await fetchLiveUsdPricesDaemon({ httpClient, xahauRpcUrls }).catch(() => ({
+          ok: false,
+          updatedAtMs: Date.now(),
+          sourceCount: 0,
+          prices: {},
+          sources: {},
+        }));
+        if (livePx.ok) {
+          livePricesCache = { fetchedAtMs: now, payload: livePx };
+        }
+        sendJson(res, 200, livePx, corsHeaders);
+        return;
+      }
+
       if (req.method === 'GET' && pathname === '/api/l1/xahau-account') {
         const address = String(parsedUrl.searchParams.get('address') || '').trim();
         if (!/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(address)) {
@@ -1354,6 +2254,16 @@ function createSashimonoWebServer({
     },
     close() {
       clearInterval(metricsTimer);
+      for (const w of [...quotePollWaiters]) {
+        if (typeof w.abort === 'function') w.abort();
+        else if (typeof w.wake === 'function') w.wake();
+      }
+      quotePollWaiters.clear();
+      for (const rec of pendingQuoteRequests.values()) {
+        rec.closed = true;
+        if (typeof rec.earlyResolve === 'function') rec.earlyResolve();
+      }
+      pendingQuoteRequests.clear();
       return new Promise((resolve) => {
         frontServer.close(() => resolve());
       });
@@ -1418,6 +2328,9 @@ module.exports = {
   constantTimeHexEqual,
   canonicalStringifyDaemon,
   verifyEd25519Announcement,
+  verifyEd25519ExecutableQuote,
+  fetchLiveUsdPricesDaemon,
+  quoteLiveOrderbooksFromDaemon,
   computeDaemonQuorumSecurity,
   createSashimonoWebServer,
 };

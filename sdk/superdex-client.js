@@ -381,6 +381,174 @@ function verifySuperDexAction(signedPayload) {
   }
 }
 
+function generateQuoteId(nowMs = Date.now()) {
+  const ts = Number.isFinite(Number(nowMs)) ? Math.floor(Number(nowMs)) : Date.now();
+  const randHex = bytesToHex(randomBytes32()).slice(0, 16);
+  return `sq_${ts.toString(36)}_${randHex}`;
+}
+
+/**
+ * Signs a TTL-bounded Executable Solver Quote (`action: 'executable_solver_quote'`)
+ * that binds a solver's live Ed25519 identity to an exact input amount, guaranteed output,
+ * route, venue, and optional XLS-55d Xahau activation before the user approves a transaction.
+ */
+function signExecutableSolverQuote(params, secretKeyHex) {
+  if (!params || typeof params !== 'object' || Array.isArray(params)) {
+    throw new Error('Solver quote params must be a plain object');
+  }
+  const derived = deriveTraderIdentity(secretKeyHex);
+  const inputAsset = String(params.inputAsset || '').trim().toUpperCase();
+  const outputAsset = String(params.outputAsset || '').trim().toUpperCase();
+  if (!inputAsset || !outputAsset || inputAsset === outputAsset) {
+    throw new Error('Solver quote requires distinct inputAsset and outputAsset');
+  }
+  const amountInBig = BigInt(params.amountInAtomic ?? params.amountIn ?? '0');
+  const guaranteedOutBig = BigInt(params.guaranteedOutAtomic ?? '0');
+  if (amountInBig <= 0n) throw new Error('Solver quote amountInAtomic must be > 0');
+  if (guaranteedOutBig <= 0n) throw new Error('Solver quote guaranteedOutAtomic must be > 0');
+
+  const issuedAtMs = Number(params.issuedAtMs || Date.now());
+  if (!Number.isFinite(issuedAtMs) || issuedAtMs <= 0) {
+    throw new Error('Solver quote issuedAtMs must be a positive timestamp');
+  }
+  const ttlMs = Math.max(5000, Math.min(300000, Number(params.ttlMs || 45000)));
+  const expiresAtMs = Number(params.expiresAtMs || (issuedAtMs + ttlMs));
+  if (!Number.isFinite(expiresAtMs) || expiresAtMs <= issuedAtMs) {
+    throw new Error('Solver quote expiresAtMs must be greater than issuedAtMs');
+  }
+
+  const route = Array.isArray(params.route) && params.route.length >= 2
+    ? params.route.map((s) => String(s || '').trim().toUpperCase()).filter(Boolean)
+    : [inputAsset, outputAsset];
+
+  const payload = {
+    action: 'executable_solver_quote',
+    quoteId: String(params.quoteId || generateQuoteId(issuedAtMs)).trim().slice(0, 96),
+    clusterId: params.clusterId ? String(params.clusterId).trim().slice(0, 96) : null,
+    solverId: derived.traderId,
+    trader: derived.traderId,
+    inputAsset,
+    outputAsset,
+    amountInAtomic: amountInBig.toString(),
+    guaranteedOutAtomic: guaranteedOutBig.toString(),
+    activateXahAccount: Boolean(params.activateXahAccount),
+    venue: String(params.venue || 'direct_l1_solver').trim().slice(0, 64),
+    route: route.length >= 2 ? route : [inputAsset, outputAsset],
+    issuedAtMs: Math.floor(issuedAtMs),
+    expiresAtMs: Math.floor(expiresAtMs),
+  };
+
+  return signSuperDexAction(payload, secretKeyHex);
+}
+
+/**
+ * Verifies an Ed25519-signed Executable Solver Quote in browser RAM or Node.js.
+ * Checks canonical signature, derived solver identity, positive atomic bounds,
+ * TTL freshness, and exact parameter binding.
+ */
+function verifyExecutableSolverQuote(
+  signedQuote,
+  {
+    nowMs = Date.now(),
+    minRemainingTtlMs = 0,
+    maxQuoteTtlMs = 300000,
+    maxFutureSkewMs = 30000,
+    expectedClusterId = null,
+    expectedInputAsset = null,
+    expectedOutputAsset = null,
+    expectedAmountInAtomic = null,
+    expectedActivateXahAccount = null,
+  } = {}
+) {
+  try {
+    if (!signedQuote || typeof signedQuote !== 'object' || Array.isArray(signedQuote)) {
+      return { ok: false, error: 'invalid_solver_quote_payload' };
+    }
+    if (signedQuote.action !== 'executable_solver_quote') {
+      return { ok: false, error: 'invalid_solver_quote_action' };
+    }
+    const quoteId = String(signedQuote.quoteId || '').trim();
+    if (!quoteId || quoteId.length > 96) {
+      return { ok: false, error: 'invalid_quote_id' };
+    }
+    const pubHex = String(signedQuote.publicKeyHex || '').trim().toLowerCase();
+    const sigHex = String(signedQuote.signatureHex || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(pubHex)) return { ok: false, error: 'invalid_public_key' };
+    if (!/^[0-9a-f]{128}$/.test(sigHex)) return { ok: false, error: 'invalid_signature_hex' };
+
+    const expectedId = `sdex_${pubHex.slice(0, 16)}`;
+    if (signedQuote.solverId !== expectedId || signedQuote.trader !== expectedId) {
+      return { ok: false, error: 'solver_id_mismatch' };
+    }
+
+    let amountInBig;
+    let guaranteedOutBig;
+    try {
+      amountInBig = BigInt(signedQuote.amountInAtomic);
+      guaranteedOutBig = BigInt(signedQuote.guaranteedOutAtomic);
+    } catch {
+      return { ok: false, error: 'invalid_quote_amounts' };
+    }
+    if (amountInBig <= 0n || guaranteedOutBig <= 0n) {
+      return { ok: false, error: 'non_positive_quote_amounts' };
+    }
+
+    const issuedAtMs = Number(signedQuote.issuedAtMs);
+    const expiresAtMs = Number(signedQuote.expiresAtMs);
+    const refNow = Number(nowMs);
+    if (!Number.isFinite(issuedAtMs) || !Number.isFinite(expiresAtMs) || expiresAtMs <= issuedAtMs) {
+      return { ok: false, error: 'invalid_quote_timestamps' };
+    }
+    if (expiresAtMs - issuedAtMs > Number(maxQuoteTtlMs)) {
+      return { ok: false, error: 'solver_quote_ttl_exceeds_max' };
+    }
+    if (issuedAtMs > refNow + Number(maxFutureSkewMs)) {
+      return { ok: false, error: 'solver_quote_issued_in_future' };
+    }
+    if (expiresAtMs <= refNow + Number(minRemainingTtlMs)) {
+      return { ok: false, error: 'solver_quote_expired' };
+    }
+
+    if (expectedClusterId && signedQuote.clusterId && signedQuote.clusterId !== expectedClusterId) {
+      return { ok: false, error: 'cluster_id_mismatch' };
+    }
+    if (expectedInputAsset && String(signedQuote.inputAsset || '').toUpperCase() !== String(expectedInputAsset).toUpperCase()) {
+      return { ok: false, error: 'input_asset_mismatch' };
+    }
+    if (expectedOutputAsset && String(signedQuote.outputAsset || '').toUpperCase() !== String(expectedOutputAsset).toUpperCase()) {
+      return { ok: false, error: 'output_asset_mismatch' };
+    }
+    if (expectedAmountInAtomic !== null && expectedAmountInAtomic !== undefined) {
+      if (amountInBig !== BigInt(expectedAmountInAtomic)) {
+        return { ok: false, error: 'amount_in_mismatch' };
+      }
+    }
+    if (expectedActivateXahAccount !== null && expectedActivateXahAccount !== undefined) {
+      if (Boolean(signedQuote.activateXahAccount) !== Boolean(expectedActivateXahAccount)) {
+        return { ok: false, error: 'activate_xah_mismatch' };
+      }
+    }
+
+    if (!verifySuperDexAction(signedQuote)) {
+      return { ok: false, error: 'invalid_ed25519_signature' };
+    }
+
+    return {
+      ok: true,
+      quoteId,
+      solverId: expectedId,
+      publicKeyHex: pubHex,
+      guaranteedOutAtomic: guaranteedOutBig.toString(),
+      venue: String(signedQuote.venue || 'direct_l1_solver'),
+      route: Array.isArray(signedQuote.route) ? signedQuote.route : [signedQuote.inputAsset, signedQuote.outputAsset],
+      expiresAtMs,
+      remainingMs: Math.max(0, expiresAtMs - refNow),
+    };
+  } catch (err) {
+    return { ok: false, error: err?.message || 'verify_solver_quote_failed' };
+  }
+}
+
 /**
  * Builds a canonical `SDEX1:SWAP:...` memo matching `parseSuperDexMemo` in `src/core/vaults.js`.
  */
@@ -1090,6 +1258,9 @@ module.exports = {
   deriveTraderIdentity,
   signSuperDexAction,
   verifySuperDexAction,
+  generateQuoteId,
+  signExecutableSolverQuote,
+  verifyExecutableSolverQuote,
   buildSwapMemo,
   buildCreditMemo,
   buildRfqMemo,

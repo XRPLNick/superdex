@@ -167,6 +167,114 @@ function pruneCompletedRfqIntents(state, config) {
   }
 }
 
+function verifySignedExecutableSolverQuote(
+  state,
+  config,
+  signedQuote,
+  {
+    inputAsset,
+    outputAsset,
+    amountIn,
+    minAmountOut,
+    activateXahAccount = false,
+    nowMs = 0,
+  } = {}
+) {
+  try {
+    if (!signedQuote || typeof signedQuote !== 'object' || Array.isArray(signedQuote)) {
+      return { ok: false, error: 'invalid_solver_quote_payload' };
+    }
+    if (signedQuote.action !== 'executable_solver_quote') {
+      return { ok: false, error: 'invalid_solver_quote_action' };
+    }
+    const quoteId = String(signedQuote.quoteId || '').trim();
+    if (!quoteId || quoteId.length > 96) {
+      return { ok: false, error: 'invalid_solver_quote_id' };
+    }
+    const pubHex = String(signedQuote.publicKeyHex || '').trim().toLowerCase();
+    const sigHex = String(signedQuote.signatureHex || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(pubHex)) return { ok: false, error: 'invalid_solver_quote_pubkey' };
+    if (!/^[0-9a-f]{128}$/.test(sigHex)) return { ok: false, error: 'invalid_solver_quote_sig' };
+
+    const expectedSolverId = `sdex_${pubHex.slice(0, 16)}`;
+    if (signedQuote.solverId !== expectedSolverId || signedQuote.trader !== expectedSolverId) {
+      return { ok: false, error: 'solver_quote_id_mismatch' };
+    }
+
+    if (signedQuote.clusterId && state?.clusterId && signedQuote.clusterId !== state.clusterId) {
+      return { ok: false, error: 'solver_quote_cluster_mismatch' };
+    }
+
+    const inAsset = String(inputAsset || '').trim().toUpperCase();
+    const outAsset = String(outputAsset || '').trim().toUpperCase();
+    if (String(signedQuote.inputAsset || '').trim().toUpperCase() !== inAsset) {
+      return { ok: false, error: 'solver_quote_input_asset_mismatch' };
+    }
+    if (String(signedQuote.outputAsset || '').trim().toUpperCase() !== outAsset) {
+      return { ok: false, error: 'solver_quote_output_asset_mismatch' };
+    }
+
+    const qAmtIn = toBigInt(signedQuote.amountInAtomic, 'solverQuoteAmountIn');
+    const amtInBig = toBigInt(amountIn, 'rfqAmountIn');
+    if (qAmtIn <= 0n || qAmtIn !== amtInBig) {
+      return { ok: false, error: 'solver_quote_amount_in_mismatch' };
+    }
+
+    const wantXahAct = Boolean(activateXahAccount && chainForAsset(config, outAsset) === 'XAH');
+    if (Boolean(signedQuote.activateXahAccount) !== wantXahAct) {
+      return { ok: false, error: 'solver_quote_activate_xah_mismatch' };
+    }
+
+    const guaranteedOut = toBigInt(signedQuote.guaranteedOutAtomic, 'solverQuoteGuaranteedOut');
+    const minOutBig = toBigInt(minAmountOut, 'rfqMinAmountOut');
+    if (guaranteedOut <= 0n) {
+      return { ok: false, error: 'solver_quote_non_positive_out' };
+    }
+    if (minOutBig > guaranteedOut) {
+      return { ok: false, error: 'min_amount_out_exceeds_solver_quote' };
+    }
+    if (config?.requireExecutableSolverQuote === true) {
+      const maxSlipBps = BigInt(Math.max(0, Math.min(5000, Number(config.maxExecutableQuoteSlippageBps ?? 500))));
+      if (minOutBig * 10000n < guaranteedOut * (10000n - maxSlipBps)) {
+        return { ok: false, error: 'min_amount_out_below_quote_slippage_bound' };
+      }
+    }
+
+    const issuedAtMs = Number(signedQuote.issuedAtMs);
+    const expiresAtMs = Number(signedQuote.expiresAtMs);
+    if (!Number.isFinite(issuedAtMs) || !Number.isFinite(expiresAtMs) || expiresAtMs <= issuedAtMs) {
+      return { ok: false, error: 'invalid_solver_quote_timestamps' };
+    }
+    const maxTtlMs = Number(config?.maxSolverQuoteTtlMs ?? 300000);
+    if (expiresAtMs - issuedAtMs > maxTtlMs) {
+      return { ok: false, error: 'solver_quote_ttl_exceeds_max' };
+    }
+    const refNowMs = Number(nowMs || 0);
+    if (refNowMs > 0 && expiresAtMs < refNowMs) {
+      return { ok: false, error: 'solver_quote_expired' };
+    }
+
+    const { signatureHex: _dropSig, ...unsigned } = signedQuote;
+    const msgBuf = Buffer.from(canonicalStringify(unsigned), 'utf8');
+    const okSig = ed25519.verify(Buffer.from(sigHex, 'hex'), msgBuf, Buffer.from(pubHex, 'hex'));
+    if (!okSig) {
+      return { ok: false, error: 'invalid_solver_quote_ed25519_signature' };
+    }
+
+    return {
+      ok: true,
+      quoteId,
+      solverId: expectedSolverId,
+      publicKeyHex: pubHex,
+      guaranteedOutAtomic: guaranteedOut.toString(),
+      venue: String(signedQuote.venue || 'direct_l1_solver').slice(0, 64),
+      expiresAtMs,
+    };
+  } catch (err) {
+    return { ok: false, error: err?.message || 'solver_quote_verification_failed' };
+  }
+}
+
 function enqueueRfqIntent(state, config, outputs, {
   trader,
   inputAsset,
@@ -182,6 +290,7 @@ function enqueueRfqIntent(state, config, outputs, {
   sourceTxid = null,
   reason = 'explicit_rfq',
   activateXahAccount = false,
+  solverQuoteMeta = null,
 }) {
   if (state.lastWillActive || state.heir?.status === 'notice_period') {
     return { ok: false, error: 'rfq_disabled_during_wind_down' };
@@ -258,6 +367,10 @@ function enqueueRfqIntent(state, config, outputs, {
     bidCount: 0,
     graceExtended: false,
     deliveryClaim: null,
+    quoteId: solverQuoteMeta?.quoteId || null,
+    quotedSolver: solverQuoteMeta?.solverId || null,
+    quotedAmountOut: solverQuoteMeta?.guaranteedOutAtomic || null,
+    quotedVenue: solverQuoteMeta?.venue || null,
   };
   state.rfqIntents[id] = intent;
   outputs.push({
@@ -274,6 +387,7 @@ function enqueueRfqIntent(state, config, outputs, {
     destAddr: cleanDest,
     minAmountOut: minOut.toString(),
     activateXahAccount: wantActivateXah,
+    ...(solverQuoteMeta?.quoteId ? { quoteId: solverQuoteMeta.quoteId, quotedSolver: solverQuoteMeta.solverId } : {}),
     fillMemo: buildRfqFillMemo(id),
     expiresAtRound: intent.expiresAtRound,
   });
@@ -2366,6 +2480,23 @@ function processRound(prevState, config, round) {
       } else if (input.action === 'create_rfq_intent') {
         const amtIn = toBigInt(input.amountIn, 'rfqAmountIn');
         const inAsset = String(input.inputAsset || '').trim().toUpperCase();
+        const minOutVal = input.minAmountOut ?? input.minOut;
+        let solverQuoteMeta = null;
+        if (config.requireExecutableSolverQuote === true && !input.solverQuote) {
+          throw new Error('executable_solver_quote_required');
+        }
+        if (input.solverQuote) {
+          const qCheck = verifySignedExecutableSolverQuote(state, config, input.solverQuote, {
+            inputAsset: inAsset,
+            outputAsset: String(input.outputAsset || '').trim().toUpperCase(),
+            amountIn: amtIn,
+            minAmountOut: toBigInt(minOutVal, 'rfqMinAmountOut'),
+            activateXahAccount: Boolean(input.activateXahAccount),
+            nowMs: round.timestampMs || state.lastTimestampMs || 0,
+          });
+          if (!qCheck.ok) throw new Error(qCheck.error);
+          solverQuoteMeta = qCheck;
+        }
         if (getBalance(state, input.trader, inAsset) < amtIn) {
           throw new Error(`insufficient_balance:${inAsset}`);
         }
@@ -2376,11 +2507,12 @@ function processRound(prevState, config, round) {
           outputAsset: input.outputAsset,
           destChain: input.destChain || null,
           destAddr: input.destAddr,
-          minAmountOut: input.minAmountOut ?? input.minOut,
+          minAmountOut: minOutVal,
           ttlRounds: input.ttlRounds ?? null,
           fundedFromVault: false,
           reason: 'explicit_hpws_rfq',
           activateXahAccount: Boolean(input.activateXahAccount),
+          solverQuoteMeta,
         });
         if (!rfqRes.ok) throw new Error(rfqRes.error);
         debitBalance(state, input.trader, inAsset, amtIn);
@@ -3082,6 +3214,7 @@ function processRound(prevState, config, round) {
 
 module.exports = {
   canonicalStringify,
+  verifySignedExecutableSolverQuote,
   createInitialState,
   processRound,
   getBalance,

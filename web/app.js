@@ -337,11 +337,29 @@
   let lastDepthGeom = null;
   let activeChartHoverIdx = null;
 
-  // Live On-Cluster Derived Prices + Explore & Single-Coin Page State
+  // Live On-Cluster Derived Prices + Live Market Spot Feed + Executable Solver Quotes
   const liveUsdPrices = { ...SEED_USD_PRICES };
   const prevUsdPrices = { ...SEED_USD_PRICES };
   const tokenPriceDir = {};
   const tokenLiveTicks = {};
+  let liveSpotFeedActive = false;
+  let liveSpotPricesMap = {};
+  let hostedClusterMeta = null;
+  let liveSpotPollTimer = null;
+  let executableQuoteDebounceTimer = null;
+  let executableQuoteTtlTimer = null;
+  const liveQuoteState = {
+    key: '',
+    loading: false,
+    seq: 0,
+    executable: false,
+    solverQuote: null,
+    solverVerification: null,
+    liveMarketQuote: null,
+    solverQuotesCount: 0,
+    error: null,
+    fetchedAtMs: 0,
+  };
   let activeView = 'trade'; // 'trade' | 'explore' | 'book' | 'vaults'
   let activeTokenPage = null; // e.g. 'SOL' when on #/explore/tokens/solana/NATIVE
   let exploreChainFilter = 'ALL';
@@ -797,7 +815,12 @@
     const now = Date.now();
     for (const sym of Object.keys(SEED_USD_PRICES)) {
       const oldPx = liveUsdPrices[sym] || SEED_USD_PRICES[sym];
-      const newPx = Number.isFinite(next[sym]) && next[sym] > 0 ? next[sym] : oldPx;
+      const liveFeedPx = liveSpotFeedActive && Number.isFinite(liveSpotPricesMap[sym]) && liveSpotPricesMap[sym] > 0
+        ? liveSpotPricesMap[sym]
+        : null;
+      const newPx = liveFeedPx !== null
+        ? liveFeedPx
+        : (Number.isFinite(next[sym]) && next[sym] > 0 ? next[sym] : oldPx);
       prevUsdPrices[sym] = oldPx;
       liveUsdPrices[sym] = newPx;
       if (Math.abs(newPx - oldPx) / Math.max(oldPx, 1e-9) > 1e-6) {
@@ -809,6 +832,52 @@
       tokenLiveTicks[sym].push({ px: newPx, ts: now });
       if (tokenLiveTicks[sym].length > 24) tokenLiveTicks[sym].shift();
     }
+  }
+
+  async function pollLiveMarketPrices() {
+    try {
+      const res = await fetch('/api/l1/live-prices', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data || !data.ok || !data.prices || typeof data.prices !== 'object') return;
+      let updated = 0;
+      const now = Date.now();
+      for (const [sym, rawPx] of Object.entries(data.prices)) {
+        const px = Number(rawPx);
+        if (!Number.isFinite(px) || px <= 0) continue;
+        liveSpotPricesMap[sym] = px;
+        const oldPx = liveUsdPrices[sym] || SEED_USD_PRICES[sym] || px;
+        prevUsdPrices[sym] = oldPx;
+        liveUsdPrices[sym] = px;
+        if (Math.abs(px - oldPx) / Math.max(oldPx, 1e-9) > 1e-6) {
+          tokenPriceDir[sym] = px > oldPx ? 1 : -1;
+        }
+        if (!tokenLiveTicks[sym]) tokenLiveTicks[sym] = [];
+        tokenLiveTicks[sym].push({ px, ts: now });
+        if (tokenLiveTicks[sym].length > 24) tokenLiveTicks[sym].shift();
+        updated += 1;
+      }
+      if (updated > 0) {
+        liveSpotFeedActive = true;
+        renderSwapPanel();
+        renderLandingLiveMarkets();
+        renderBentoVisuals();
+        if (activeView === 'explore') {
+          if (activeTokenPage) renderTokenDetailPage(activeTokenPage, { animateOdo: false });
+          else renderExploreDirectory();
+        }
+      }
+    } catch {
+      // Static file or offline sandbox launch without live daemon
+    }
+  }
+
+  function startLiveMarketPricePolling() {
+    if (liveSpotPollTimer) clearInterval(liveSpotPollTimer);
+    pollLiveMarketPrices();
+    liveSpotPollTimer = setInterval(() => {
+      if (!document.hidden) pollLiveMarketPrices();
+    }, 20_000);
   }
 
   function fmtNumPrice(num) {
@@ -1152,6 +1221,11 @@
     l1CheckoutTitle: document.getElementById('l1-checkout-title'),
     l1CheckoutStatusPill: document.getElementById('l1-checkout-status-pill'),
     btnCloseL1Checkout: document.getElementById('btn-close-l1-checkout'),
+    l1CheckoutQuoteLock: document.getElementById('l1-checkout-quote-lock'),
+    l1QuoteLockLabel: document.getElementById('l1-quote-lock-label'),
+    l1QuoteTtlPill: document.getElementById('l1-quote-ttl-pill'),
+    btnRefreshSolverQuote: document.getElementById('btn-refresh-solver-quote'),
+    l1QuoteLockSummary: document.getElementById('l1-quote-lock-summary'),
     l1CheckoutDestLabel: document.getElementById('l1-checkout-dest-label'),
     l1CheckoutAddress: document.getElementById('l1-checkout-address'),
     l1CheckoutMemoBox: document.getElementById('l1-checkout-memo-box'),
@@ -1508,10 +1582,324 @@
   }
 
   // -------------------------------------------------------------------------
-  // Pure-BigInt 3-Rail Quote Matrix (Hybrid vs 0-Prefund JIT vs AMM Baseline)
+  // Live Executable Solver Quotes + Real L2 Orderbook Pricing (Zero-Trust RAM Verification)
   // -------------------------------------------------------------------------
+  function buildQuoteCacheKey(fromAsset, toAsset, amtInStr, wantActivateXah) {
+    return `${fromAsset}:${toAsset}:${amtInStr}:${wantActivateXah ? '1' : '0'}`;
+  }
+
+  function verifySolverQuoteInRam(solverQuote, { fromAsset, toAsset, amtInStr, wantActivateXah, minRemainingTtlMs = 1000 }) {
+    if (!solverQuote || typeof solverQuote !== 'object') {
+      return { ok: false, error: 'missing_solver_quote' };
+    }
+    return client.verifyExecutableSolverQuote(solverQuote, {
+      expectedClusterId: hostedClusterMeta?.clusterId || null,
+      expectedInputAsset: fromAsset,
+      expectedOutputAsset: toAsset,
+      expectedAmountInAtomic: amtInStr,
+      expectedActivateXahAccount: Boolean(wantActivateXah && toAsset === 'EVR'),
+      minRemainingTtlMs,
+    });
+  }
+
+  async function fetchLiveExecutableQuoteNow(fromAsset, toAsset, amtIn, { wantActivateXah = false } = {}) {
+    const amtInStr = amtIn.toString();
+    const reqKey = buildQuoteCacheKey(fromAsset, toAsset, amtInStr, wantActivateXah);
+    const mySeq = ++liveQuoteState.seq;
+    liveQuoteState.key = reqKey;
+    liveQuoteState.loading = true;
+    liveQuoteState.executable = false;
+    liveQuoteState.solverQuote = null;
+    liveQuoteState.solverVerification = null;
+    liveQuoteState.liveMarketQuote = null;
+    liveQuoteState.solverQuotesCount = 0;
+    liveQuoteState.error = null;
+    renderSwapPanel();
+
+    try {
+      const res = await fetch('/api/federation/quote', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          inputAsset: fromAsset,
+          outputAsset: toAsset,
+          amountInAtomic: amtInStr,
+          activateXahAccount: Boolean(wantActivateXah && toAsset === 'EVR'),
+          timeoutMs: 1400,
+        }),
+      });
+      if (mySeq !== liveQuoteState.seq) return null;
+      if (res.ok) {
+        const data = await res.json();
+        if (mySeq !== liveQuoteState.seq) return null;
+        liveQuoteState.loading = false;
+        liveQuoteState.fetchedAtMs = Date.now();
+        liveQuoteState.solverQuotesCount = Number(data?.solverQuotesCount || 0);
+        liveQuoteState.liveMarketQuote = data?.liveMarketQuote && data.liveMarketQuote.ok ? data.liveMarketQuote : null;
+
+        if (data?.bestSolverQuote) {
+          const ver = verifySolverQuoteInRam(data.bestSolverQuote, {
+            fromAsset,
+            toAsset,
+            amtInStr,
+            wantActivateXah,
+            minRemainingTtlMs: 2000,
+          });
+          if (ver.ok) {
+            liveQuoteState.executable = true;
+            liveQuoteState.solverQuote = data.bestSolverQuote;
+            liveQuoteState.solverVerification = ver;
+            liveQuoteState.error = null;
+          } else {
+            liveQuoteState.executable = false;
+            liveQuoteState.solverQuote = null;
+            liveQuoteState.solverVerification = ver;
+            liveQuoteState.error = `Solver quote rejected (${ver.error})`;
+          }
+        } else {
+          liveQuoteState.executable = false;
+          liveQuoteState.solverQuote = null;
+          liveQuoteState.error = data?.reason || 'no_active_solver_quote';
+        }
+        renderSwapPanel();
+        return liveQuoteState;
+      }
+    } catch {
+      // Static-hosted fallback (no daemon): probe public L1/DEX orderbooks directly as indicative benchmark
+    }
+
+    if (mySeq !== liveQuoteState.seq) return null;
+    try {
+      if (typeof aggregator.quoteLiveMatrix === 'function') {
+        const browserLive = await aggregator.quoteLiveMatrix({
+          inputAsset: fromAsset,
+          outputAsset: toAsset,
+          amountInAtomic: amtIn,
+          getDecimals: decOf,
+          getUsdPrice,
+          protocolFeeBps: 25,
+          activateXahWallet: Boolean(wantActivateXah && toAsset === 'EVR'),
+        });
+        if (mySeq !== liveQuoteState.seq) return null;
+        if (browserLive?.ok && browserLive.best && BigInt(browserLive.best.netSolverOutAtomic || '0') > 0n) {
+          liveQuoteState.liveMarketQuote = {
+            ok: true,
+            venue: browserLive.best.venue,
+            venueLabel: browserLive.best.venueLabel,
+            route: browserLive.best.route || [fromAsset, toAsset],
+            amountInAtomic: amtInStr,
+            grossOutAtomic: String(browserLive.best.grossOutAtomic || browserLive.best.netSolverOutAtomic),
+            netOutAtomic: String(browserLive.best.netSolverOutAtomic),
+            xahActivationBundle: browserLive.xahActivationBundle || null,
+            quotedAtMs: Date.now(),
+          };
+        }
+      }
+    } catch {
+      // ignore browser probe failure
+    }
+    if (mySeq !== liveQuoteState.seq) return null;
+    liveQuoteState.loading = false;
+    liveQuoteState.executable = false;
+    liveQuoteState.solverQuote = null;
+    liveQuoteState.fetchedAtMs = Date.now();
+    liveQuoteState.error = 'no_active_solver_quote';
+    renderSwapPanel();
+    return liveQuoteState;
+  }
+
+  function scheduleExecutableQuoteFetch(fromAsset, toAsset, amtIn, { immediate = false } = {}) {
+    const wantActivateXah = Boolean(el.chkXahRemit && el.chkXahRemit.checked && toAsset === 'EVR');
+    const reqKey = buildQuoteCacheKey(fromAsset, toAsset, amtIn.toString(), wantActivateXah);
+    if (executableQuoteDebounceTimer) {
+      clearTimeout(executableQuoteDebounceTimer);
+      executableQuoteDebounceTimer = null;
+    }
+    liveQuoteState.key = reqKey;
+    liveQuoteState.loading = true;
+    liveQuoteState.executable = false;
+    liveQuoteState.solverQuote = null;
+    liveQuoteState.solverVerification = null;
+    liveQuoteState.liveMarketQuote = null;
+    liveQuoteState.error = null;
+
+    if (immediate) {
+      fetchLiveExecutableQuoteNow(fromAsset, toAsset, amtIn, { wantActivateXah });
+      return;
+    }
+    executableQuoteDebounceTimer = setTimeout(() => {
+      executableQuoteDebounceTimer = null;
+      fetchLiveExecutableQuoteNow(fromAsset, toAsset, amtIn, { wantActivateXah });
+    }, 200);
+  }
+
+  function isCheckoutQuoteValid(ck, minRemainingTtlMs = 2000) {
+    if (!ck || !ck.solverQuote) return false;
+    const ver = verifySolverQuoteInRam(ck.solverQuote, {
+      fromAsset: ck.quote.fromAsset,
+      toAsset: ck.quote.toAsset,
+      amtInStr: ck.quote.amtIn.toString(),
+      wantActivateXah: ck.wantActivateXah,
+      minRemainingTtlMs,
+    });
+    return ver.ok;
+  }
+
+  function syncCheckoutQuoteLockUi(ck) {
+    if (!ck || !ck.solverQuote || !el.l1CheckoutQuoteLock) return;
+    const remSec = Math.ceil((Number(ck.solverQuote.expiresAtMs) - Date.now()) / 1000);
+    const expired = remSec <= 0;
+    const warning = !expired && remSec <= 10;
+
+    el.l1CheckoutQuoteLock.classList.toggle('is-expired', expired);
+    if (el.l1QuoteTtlPill) {
+      el.l1QuoteTtlPill.classList.toggle('is-expired', expired);
+      el.l1QuoteTtlPill.classList.toggle('is-warning', warning);
+      el.l1QuoteTtlPill.textContent = expired ? 'QUOTE EXPIRED' : `TTL ${remSec}s`;
+    }
+    if (el.l1QuoteLockLabel) {
+      el.l1QuoteLockLabel.textContent = expired
+        ? 'EXECUTABLE SOLVER QUOTE · EXPIRED (REFRESH REQUIRED)'
+        : 'EXECUTABLE SOLVER QUOTE · ED25519 VERIFIED';
+    }
+    if (el.l1CheckoutQrPanel) {
+      el.l1CheckoutQrPanel.classList.toggle('is-expired', expired);
+    }
+    if (el.l1CheckoutUriLink) {
+      el.l1CheckoutUriLink.classList.toggle('is-disabled', expired);
+    }
+    if (expired) {
+      el.btnL1SignBroadcast.disabled = true;
+      if (el.l1CheckoutStatusPill && !String(el.l1CheckoutStatusPill.textContent || '').includes('Settled') && !String(el.l1CheckoutStatusPill.textContent || '').includes('Validated')) {
+        el.l1CheckoutStatusPill.textContent = 'Quote Expired — Refresh Required';
+      }
+    } else {
+      el.btnL1SignBroadcast.disabled = !loadedLocalSigner;
+    }
+  }
+
+  function startExecutableQuoteTtlTicker() {
+    if (executableQuoteTtlTimer) clearInterval(executableQuoteTtlTimer);
+    executableQuoteTtlTimer = setInterval(() => {
+      if (document.hidden) return;
+      if (liveQuoteState.executable && liveQuoteState.solverQuote) {
+        const remMs = Number(liveQuoteState.solverQuote.expiresAtMs) - Date.now();
+        if (remMs <= 1000) {
+          liveQuoteState.executable = false;
+          liveQuoteState.solverQuote = null;
+          liveQuoteState.error = 'solver_quote_expired';
+          const fromAsset = el.swapFromAsset.value;
+          const toAsset = el.swapToAsset.value;
+          const rawAmt = el.swapAmountIn.value.trim();
+          if (fromAsset && toAsset && fromAsset !== toAsset && rawAmt && /^\d+(\.\d+)?$/.test(rawAmt)) {
+            const amtIn = toAtomic(rawAmt, fromAsset);
+            if (amtIn > 0n) scheduleExecutableQuoteFetch(fromAsset, toAsset, amtIn, { immediate: true });
+          } else {
+            renderSwapPanel();
+          }
+        } else {
+          const sec = Math.max(1, Math.ceil(remMs / 1000));
+          if (el.quoteDeltaPill && el.quoteDeltaPill.dataset.execQuote === '1') {
+            el.quoteDeltaPill.textContent = `Executable Solver Quote · ${sec}s`;
+          }
+        }
+      }
+      if (activeLiveCheckout && el.liveL1Checkout && !el.liveL1Checkout.classList.contains('hidden')) {
+        syncCheckoutQuoteLockUi(activeLiveCheckout);
+      }
+    }, 1000);
+  }
+
   function computeJitRfqQuote(fromAsset, toAsset, amtIn) {
     const wantActivateXah = Boolean(el.chkXahRemit && el.chkXahRemit.checked && toAsset === 'EVR');
+    const amtInStr = amtIn.toString();
+    const reqKey = buildQuoteCacheKey(fromAsset, toAsset, amtInStr, wantActivateXah);
+
+    if (liveQuoteState.key !== reqKey) {
+      scheduleExecutableQuoteFetch(fromAsset, toAsset, amtIn);
+    }
+
+    // Priority 1: Cryptographically verified Ed25519 Executable Solver Quote in browser RAM
+    if (liveQuoteState.key === reqKey && liveQuoteState.executable && liveQuoteState.solverQuote) {
+      const ver = verifySolverQuoteInRam(liveQuoteState.solverQuote, {
+        fromAsset,
+        toAsset,
+        amtInStr,
+        wantActivateXah,
+        minRemainingTtlMs: 1000,
+      });
+      if (ver.ok) {
+        const sq = liveQuoteState.solverQuote;
+        const netOut = BigInt(sq.guaranteedOutAtomic);
+        const minOut = (netOut * BigInt(10000 - slippageBps)) / 10000n;
+        const route = Array.isArray(sq.route) && sq.route.length >= 2 ? sq.route : [fromAsset, toAsset];
+        return {
+          ok: true,
+          isJitRfq: true,
+          isExecutableSolverQuote: true,
+          quoteOrigin: 'executable_solver',
+          quoteLoading: false,
+          solverQuote: sq,
+          solverVerification: ver,
+          venue: sq.venue || 'direct_l1_solver',
+          venueLabel: `Verified Solver ${sq.solverId.slice(0, 11)}… (${sq.venue || 'direct_l1_solver'})`,
+          shortVenueLabel: `Solver ${sq.solverId.slice(5, 11)}`,
+          fromAsset,
+          toAsset,
+          amtIn,
+          amountOut: netOut,
+          minOut: minOut > 0n ? minOut : 1n,
+          clobOut: 0n,
+          ammOut: 0n,
+          route,
+          hopsCount: Math.max(1, route.length - 1),
+          legs: [],
+          candidates: [],
+          effectiveFeeBps: 25,
+          xahActivationBundle: liveQuoteState.liveMarketQuote?.xahActivationBundle || null,
+          slices: 1,
+        };
+      }
+      liveQuoteState.executable = false;
+      liveQuoteState.solverQuote = null;
+    }
+
+    // Priority 2: Real L2 Orderbook Live Market Quote (non-executable benchmark until solver signs)
+    if (liveQuoteState.key === reqKey && liveQuoteState.liveMarketQuote?.ok) {
+      const lmq = liveQuoteState.liveMarketQuote;
+      const netOut = BigInt(lmq.netOutAtomic || '0');
+      if (netOut > 0n) {
+        const minOut = (netOut * BigInt(10000 - slippageBps)) / 10000n;
+        const route = Array.isArray(lmq.route) && lmq.route.length >= 2 ? lmq.route : [fromAsset, toAsset];
+        return {
+          ok: true,
+          isJitRfq: true,
+          isExecutableSolverQuote: false,
+          quoteOrigin: 'live_orderbook_indicative',
+          quoteLoading: liveQuoteState.loading,
+          solverQuote: null,
+          venue: lmq.venue || 'l2_orderbook',
+          venueLabel: lmq.venueLabel || 'Live Orderbook Indicative',
+          shortVenueLabel: lmq.venue || 'L2 Indicative',
+          fromAsset,
+          toAsset,
+          amtIn,
+          amountOut: netOut,
+          minOut: minOut > 0n ? minOut : 1n,
+          clobOut: 0n,
+          ammOut: 0n,
+          route,
+          hopsCount: Math.max(1, route.length - 1),
+          legs: [],
+          candidates: [],
+          effectiveFeeBps: 25,
+          xahActivationBundle: lmq.xahActivationBundle || null,
+          slices: 1,
+        };
+      }
+    }
+
+    // Priority 3: Offline / Pending Fetch Placeholder (explicitly non-executable!)
     const res = aggregator.quoteDeterministicMatrix({
       inputAsset: fromAsset,
       outputAsset: toAsset,
@@ -1540,6 +1928,10 @@
     return {
       ok: true,
       isJitRfq: true,
+      isExecutableSolverQuote: false,
+      quoteOrigin: 'offline_indicative',
+      quoteLoading: liveQuoteState.loading,
+      solverQuote: null,
       venue: best.venue,
       venueLabel: best.venueLabel,
       shortVenueLabel: best.shortVenueLabel || best.venueLabel,
@@ -2423,6 +2815,7 @@
       el.swapEstimatedOut.classList.add('is-empty');
       el.toUsd.textContent = fmtFiatZero(false);
       el.quoteDeltaPill.textContent = '';
+      el.quoteDeltaPill.dataset.execQuote = '0';
       el.quoteDeltaPill.classList.remove('is-rfq');
       el.quoteAccordion.classList.toggle('hidden', Boolean(matrix.empty));
       el.accordionRateText.textContent = `1 ${fromTicker} = —`;
@@ -2434,6 +2827,8 @@
       el.splitBarAmm.style.width = '0%';
       el.btnExecuteSwap.classList.add('is-muted');
       el.btnExecuteSwap.classList.remove('is-rfq');
+      el.btnExecuteSwap.disabled = true;
+      if (el.ctaSpinner) el.ctaSpinner.classList.add('hidden');
       el.btnCtaLabel.textContent = matrix.empty ? t('cta.enterAmount', 'Enter an amount') : (matrix.error || t('cta.enterAmount', 'Enter an amount'));
       renderDepositDrawer(null);
       return;
@@ -2461,7 +2856,10 @@
     el.accordionRateText.textContent = `1 ${fromTicker} = ${rateStr} ${toTicker} (${unitUsd})`;
 
     el.btnExecuteSwap.classList.remove('is-muted', 'is-rfq');
+    el.btnExecuteSwap.disabled = false;
+    if (el.ctaSpinner) el.ctaSpinner.classList.add('hidden');
     el.quoteDeltaPill.classList.remove('is-rfq');
+    el.quoteDeltaPill.dataset.execQuote = '0';
 
     if (activeExecTab === 'limit') {
       el.quoteDeltaPill.textContent = `Zero-gas · ${inlineTif}`;
@@ -2469,9 +2867,31 @@
       el.accordionFeeTag.textContent = '0% maker';
     } else if (quote.isJitRfq) {
       el.quoteDeltaPill.classList.add('is-rfq');
-      el.quoteDeltaPill.textContent = quote.autoOverflowed ? `Auto-overflow · ${fmtFiatZero(false)} vault` : '0-Prefund Direct L1';
-      el.btnExecuteSwap.classList.add('is-rfq');
-      el.btnCtaLabel.textContent = t('cta.swapRfq', 'Swap via 0-Prefund');
+      if (quote.isExecutableSolverQuote && quote.solverQuote) {
+        const remSec = Math.max(1, Math.ceil((Number(quote.solverQuote.expiresAtMs) - Date.now()) / 1000));
+        el.quoteDeltaPill.dataset.execQuote = '1';
+        el.quoteDeltaPill.textContent = `Executable Solver Quote · ${remSec}s`;
+        el.btnExecuteSwap.classList.add('is-rfq');
+        el.btnExecuteSwap.disabled = false;
+        el.btnCtaLabel.textContent = 'Approve Executable Swap';
+      } else if (currentMode === 'live') {
+        el.quoteDeltaPill.textContent = quote.quoteLoading
+          ? 'Requesting Solver Quote...'
+          : (quote.quoteOrigin === 'live_orderbook_indicative' ? 'Live Orderbook Indicative' : 'Awaiting Solver Quote');
+        el.btnExecuteSwap.classList.add('is-muted');
+        el.btnExecuteSwap.disabled = true;
+        if (el.ctaSpinner) el.ctaSpinner.classList.toggle('hidden', !quote.quoteLoading);
+        el.btnCtaLabel.textContent = quote.quoteLoading
+          ? 'Fetching executable solver quote...'
+          : 'Executable solver quote required';
+      } else {
+        el.quoteDeltaPill.textContent = quote.quoteLoading
+          ? 'Requesting Solver Quote...'
+          : (quote.quoteOrigin === 'live_orderbook_indicative' ? 'Live Orderbook Indicative' : 'Sandbox Indicative');
+        el.btnExecuteSwap.classList.add('is-rfq');
+        el.btnExecuteSwap.disabled = false;
+        el.btnCtaLabel.textContent = 'Simulate Sandbox Swap';
+      }
       el.accordionFeeTag.textContent = '0.25% · 0 gas';
       el.quoteRoutePath.innerHTML = (Array.isArray(quote.route) && quote.route.length >= 2 ? quote.route : [fromAsset, toAsset])
         .map((sym) => `${Icons.getAssetSvg(sym, 15)} ${tickerOf(sym)}`)
@@ -5027,6 +5447,28 @@
       return;
     }
     const quote = matrix.activeQuote;
+    const wantActivateXah = Boolean(el.chkXahRemit && el.chkXahRemit.checked && quote.toAsset === 'EVR');
+
+    if (currentMode === 'live' && quote.isJitRfq) {
+      const preCheck = quote.isExecutableSolverQuote && quote.solverQuote
+        ? verifySolverQuoteInRam(quote.solverQuote, {
+            fromAsset: quote.fromAsset,
+            toAsset: quote.toAsset,
+            amtInStr: quote.amtIn.toString(),
+            wantActivateXah,
+            minRemainingTtlMs: 3000,
+          })
+        : { ok: false, error: 'executable_solver_quote_required' };
+      if (!preCheck.ok) {
+        scheduleExecutableQuoteFetch(quote.fromAsset, quote.toAsset, quote.amtIn, { immediate: true });
+        showFeedback(
+          el.swapFeedback,
+          `Executable solver quote required or expired (${preCheck.error}) — fetching a fresh Ed25519-signed solver quote before transaction approval.`,
+          true
+        );
+        return;
+      }
+    }
 
     const fromBal = orderbook.getBalance(engineState, traderIdentity.traderId, quote.fromAsset);
     if (currentMode === 'sandbox' && fromBal < quote.amtIn) {
@@ -5048,6 +5490,8 @@
           destChain: toMeta.chain,
           destAddr,
           minAmountOut: (quote.minOut > 0n ? quote.minOut : 1n).toString(),
+          activateXahAccount: wantActivateXah,
+          ...(quote.solverQuote ? { solverQuote: quote.solverQuote } : {}),
         }
       : {
           action: 'swap',
@@ -5069,7 +5513,7 @@
       return;
     }
 
-    if (currentMode === 'live' && liveClient) {
+    if (currentMode === 'live') {
       await openLiveL1Checkout(quote, destAddr);
       return;
     }
@@ -5426,9 +5870,26 @@
       return;
     }
     const wantActivateXah = Boolean(el.chkXahRemit && el.chkXahRemit.checked && quote.toAsset === 'EVR');
-    // Conservative 70% minOut floor protects users while absorbing live CEX/DEX micro-spread variance
-    const liveMinOut = (quote.minOut * 70n) / 100n;
-    const minOutStr = (liveMinOut > 0n ? liveMinOut : 1n).toString();
+    const quoteCheck = quote.isExecutableSolverQuote && quote.solverQuote
+      ? verifySolverQuoteInRam(quote.solverQuote, {
+          fromAsset: quote.fromAsset,
+          toAsset: quote.toAsset,
+          amtInStr: quote.amtIn.toString(),
+          wantActivateXah,
+          minRemainingTtlMs: 3000,
+        })
+      : { ok: false, error: 'executable_solver_quote_required' };
+    if (!quoteCheck.ok) {
+      showFeedback(
+        el.swapFeedback,
+        `Cannot open L1 checkout without a valid Ed25519-signed Executable Solver Quote (${quoteCheck.error}).`,
+        true
+      );
+      return;
+    }
+    const guaranteedOut = BigInt(quote.solverQuote.guaranteedOutAtomic);
+    const exactMinOut = (guaranteedOut * BigInt(10000 - slippageBps)) / 10000n;
+    const minOutStr = (exactMinOut > 0n ? exactMinOut : 1n).toString();
     const memo = client.buildSwapMemo({
       outputAsset: quote.toAsset,
       destChain: toMeta.chain,
@@ -5443,6 +5904,11 @@
     el.l1CheckoutTitle.textContent = `Live Mainnet ${tickerOf(quote.fromAsset)} -> ${tickerOf(quote.toAsset)}${wantActivateXah ? ' (XLS-55d Remit)' : ''}`;
     el.l1CheckoutStatusPill.textContent = 'Preparing...';
     el.btnL1SignBroadcast.disabled = true;
+    if (el.l1QuoteLockSummary) {
+      const guaranteedFmt = fmtAsset(guaranteedOut, quote.toAsset, 6);
+      const minFmt = fmtAsset(BigInt(minOutStr), quote.toAsset, 6);
+      el.l1QuoteLockSummary.textContent = `${quote.solverQuote.quoteId} · ${quote.solverQuote.solverId} · Guaranteed >= ${guaranteedFmt} ${tickerOf(quote.toAsset)} (Min ${minFmt} @ ${(slippageBps / 100).toFixed(2)}% slip)`;
+    }
 
     let depositAddr = engineState.vaultAddresses[fromMeta.chain] || '';
     let allocatedMinor = null;
@@ -5501,6 +5967,7 @@
 
     activeLiveCheckout = {
       quote,
+      solverQuote: quote.solverQuote,
       fromMeta,
       toMeta,
       destAddr,
@@ -5512,12 +5979,12 @@
       amountDecimal: el.swapAmountIn.value.trim(),
     };
     renderLiveCheckoutQr();
-    el.btnL1SignBroadcast.disabled = !loadedLocalSigner;
+    syncCheckoutQuoteLockUi(activeLiveCheckout);
     showFeedback(
       el.swapFeedback,
       fromMeta.chain === 'XMR'
-        ? `Cluster allocated stealth subaddress ${shortenAddr(depositAddr, 8, 6)} (minor #${allocatedMinor}). Load signer JSON and click Sign & Broadcast.`
-        : `Ready to broadcast ${activeLiveCheckout.amountDecimal} ${tickerOf(quote.fromAsset)} to vault ${shortenAddr(depositAddr, 8, 6)}.`
+        ? `Cluster allocated stealth subaddress ${shortenAddr(depositAddr, 8, 6)} (minor #${allocatedMinor}). Solver quote ${quote.solverQuote.quoteId} verified — load signer JSON and approve.`
+        : `Executable solver quote ${quote.solverQuote.quoteId} verified. Ready to broadcast ${activeLiveCheckout.amountDecimal} ${tickerOf(quote.fromAsset)} to vault ${shortenAddr(depositAddr, 8, 6)}.`
     );
   }
 
@@ -5574,6 +6041,21 @@
   async function handleSignAndBroadcastLiveL1() {
     if (!activeLiveCheckout || !loadedLocalSigner) return;
     const ck = activeLiveCheckout;
+    const finalVer = verifySolverQuoteInRam(ck.solverQuote, {
+      fromAsset: ck.quote.fromAsset,
+      toAsset: ck.quote.toAsset,
+      amtInStr: ck.quote.amtIn.toString(),
+      wantActivateXah: ck.wantActivateXah,
+      minRemainingTtlMs: 2000,
+    });
+    if (!finalVer.ok) {
+      syncCheckoutQuoteLockUi(ck);
+      const errMsg = `Executable solver quote expired or invalid (${finalVer.error}). Click Refresh Quote before approving.`;
+      el.l1CheckoutReceipt.classList.remove('hidden');
+      el.l1CheckoutReceipt.textContent = errMsg;
+      showFeedback(el.swapFeedback, errMsg, true);
+      return;
+    }
     el.btnL1SignBroadcast.disabled = true;
     el.l1CheckoutStatusPill.textContent = 'Signing in RAM...';
     el.l1CheckoutReceipt.classList.remove('hidden');
@@ -5723,6 +6205,7 @@
       const r = await fetch('/superdex-meta.json', { cache: 'no-store' });
       if (!r.ok) return;
       const meta = await r.json();
+      hostedClusterMeta = meta;
       if (!meta || !Array.isArray(meta.endpoints) || meta.endpoints.length === 0) return;
       el.clusterEndpoints.value = meta.endpoints.join('\n');
       el.clusterQuorum.value = String(meta.quorumThreshold || meta.endpoints.length);
@@ -6146,6 +6629,7 @@
       el.modeSandbox.classList.add('active');
       el.modeLive.classList.remove('active');
       el.clusterDrawer.classList.add('hidden');
+      renderSwapPanel();
     });
     el.modeLive.addEventListener('click', () => {
       currentMode = 'live';
@@ -6153,8 +6637,33 @@
       el.modeSandbox.classList.remove('active');
       el.clusterDrawer.classList.remove('hidden');
       closePopovers();
+      renderSwapPanel();
     });
     el.btnConnectCluster.addEventListener('click', () => handleConnectLiveCluster());
+
+    if (el.btnRefreshSolverQuote) {
+      el.btnRefreshSolverQuote.addEventListener('click', async () => {
+        if (!activeLiveCheckout) return;
+        const ck = activeLiveCheckout;
+        el.btnRefreshSolverQuote.disabled = true;
+        el.btnRefreshSolverQuote.textContent = 'Refreshing...';
+        try {
+          await fetchLiveExecutableQuoteNow(ck.quote.fromAsset, ck.quote.toAsset, ck.quote.amtIn, {
+            wantActivateXah: ck.wantActivateXah,
+          });
+          const refreshed = computeRouteMatrix();
+          if (refreshed.ok && refreshed.activeQuote?.isExecutableSolverQuote) {
+            await openLiveL1Checkout(refreshed.activeQuote, ck.destAddr);
+          } else {
+            syncCheckoutQuoteLockUi(ck);
+            showFeedback(el.swapFeedback, 'No fresh executable solver quote returned yet. Retry in a moment.', true);
+          }
+        } finally {
+          el.btnRefreshSolverQuote.disabled = false;
+          el.btnRefreshSolverQuote.textContent = 'Refresh Quote';
+        }
+      });
+    }
 
     if (el.chkXahRemit) {
       el.chkXahRemit.addEventListener('change', () => renderSwapPanel());
@@ -6176,7 +6685,7 @@
           if (parsed?.xah?.address) parts.push(`XAH ${shortenAddr(parsed.xah.address, 6, 4)}`);
           if (parsed?.xmr?.address) parts.push(`XMR ${shortenAddr(parsed.xmr.address, 6, 4)}`);
           el.l1WalletFileStatus.textContent = `Signer loaded in RAM (${parts.join(' · ') || 'ready'})`;
-          if (activeLiveCheckout) el.btnL1SignBroadcast.disabled = false;
+          if (activeLiveCheckout) el.btnL1SignBroadcast.disabled = !isCheckoutQuoteValid(activeLiveCheckout, 2000);
         } catch (err) {
           loadedLocalSigner = null;
           el.l1WalletFileStatus.textContent = `Invalid signer JSON: ${err.message}`;
@@ -6250,7 +6759,15 @@
       el.quoteRingCircle.style.animation = 'none';
       void el.quoteRingCircle.offsetWidth;
       el.quoteRingCircle.style.animation = '';
-      renderSwapPanel();
+      const fromAsset = el.swapFromAsset.value;
+      const toAsset = el.swapToAsset.value;
+      const rawAmt = el.swapAmountIn.value.trim();
+      if (fromAsset && toAsset && fromAsset !== toAsset && rawAmt && /^\d+(\.\d+)?$/.test(rawAmt)) {
+        const amtIn = toAtomic(rawAmt, fromAsset);
+        if (amtIn > 0n) scheduleExecutableQuoteFetch(fromAsset, toAsset, amtIn, { immediate: true });
+      } else {
+        renderSwapPanel();
+      }
       setTimeout(() => el.btnRefreshQuote.classList.remove('spinning'), 360);
     });
 
@@ -7353,6 +7870,8 @@
   syncFromHash();
   startLiveTicker();
   startAgeTicker();
+  startLiveMarketPricePolling();
+  startExecutableQuoteTtlTicker();
   initScrollRevealAndCountUp();
   autoConnectFromHostedMeta();
 })();

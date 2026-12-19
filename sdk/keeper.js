@@ -4233,7 +4233,10 @@ const {
   signFederationAnnouncement,
   verifyFederationAnnouncement,
   normalizePeerUrl,
+  SolverQuoteResponder,
   FederatedSolverMesh,
+  signExecutableSolverQuote,
+  verifyExecutableSolverQuote,
 } = require('./solver-federation');
 
 module.exports = {
@@ -4257,9 +4260,12 @@ module.exports = {
   DirectL1DeliveryExecutor,
   LiquidityAggregatorRouter,
   SuperDexJitSolver,
+  SolverQuoteResponder,
   FederatedSolverMesh,
   signFederationAnnouncement,
   verifyFederationAnnouncement,
+  signExecutableSolverQuote,
+  verifyExecutableSolverQuote,
   normalizePeerUrl,
   planMakerQuotes,
   planArbitrageOpportunity,

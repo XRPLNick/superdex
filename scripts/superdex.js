@@ -271,40 +271,22 @@ async function checkGithubUpdate({
 }
 
 function startStaticWebServer({ host = '127.0.0.1', port = 8420, meta }) {
-  const server = http.createServer((req, res) => {
-    const rawUrl = (req.url || '/').split('?')[0];
-    if (rawUrl === '/superdex-meta.json') {
-      res.writeHead(200, {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': 'no-store',
-      });
-      res.end(JSON.stringify(meta, null, 2));
-      return;
-    }
-
-    const rel = rawUrl === '/' ? 'index.html' : rawUrl.replace(/^\/+/, '');
-    const safeTarget = path.resolve(WEB_DIR, rel);
-    if (!safeTarget.startsWith(WEB_DIR)) {
-      res.writeHead(403, { 'Content-Type': 'text/plain' });
-      res.end('Forbidden');
-      return;
-    }
-    if (!fs.existsSync(safeTarget) || fs.statSync(safeTarget).isDirectory()) {
-      res.writeHead(404, { 'Content-Type': 'text/plain' });
-      res.end('Not found');
-      return;
-    }
-    const ext = path.extname(safeTarget).toLowerCase();
-    res.writeHead(200, {
-      'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
-      'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=60',
-    });
-    fs.createReadStream(safeTarget).pipe(res);
+  const { createSashimonoWebServer } = require('../deploy/sashimono-web-daemon');
+  const daemon = createSashimonoWebServer({
+    webDir: WEB_DIR,
+    clusterWebMeta: meta || {},
   });
-
-  return new Promise((resolve, reject) => {
-    server.on('error', reject);
-    server.listen(port, host, () => resolve(server));
+  return daemon.listen(port, host).then(() => {
+    const srv = daemon.server;
+    const origClose = srv.close.bind(srv);
+    srv.close = (cb) => {
+      daemon.close().then(() => {
+        if (typeof cb === 'function') cb();
+      });
+      return srv;
+    };
+    srv._origClose = origClose;
+    return srv;
   });
 }
 

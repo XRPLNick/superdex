@@ -3214,4 +3214,406 @@ describe('Universal 10-Chain / 16-Asset Zero-Prefund JIT Liquidity Aggregator', 
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('ExecutableSolverQuote Ed25519 sign/verify enforces parameter binding, tamper detection & TTL expiry', () => {
+    const {
+      generateTraderIdentity,
+      signExecutableSolverQuote,
+      verifyExecutableSolverQuote,
+    } = require('../sdk/superdex-client');
+    const solverId = generateTraderIdentity();
+    const nowMs = 1_750_000_000_000;
+
+    const signed = signExecutableSolverQuote(
+      {
+        clusterId: 'superdex-mainnet-7of10',
+        inputAsset: 'EVR',
+        outputAsset: 'XMR',
+        amountInAtomic: '100000000', // 100 EVR
+        guaranteedOutAtomic: '38500000000', // 0.0385 XMR
+        activateXahAccount: false,
+        venue: 'kraken_l2+bitrue_l2',
+        route: ['EVR', 'USD', 'XMR'],
+        issuedAtMs: nowMs,
+        ttlMs: 45_000,
+      },
+      solverId.secretKeyHex
+    );
+
+    const okRes = verifyExecutableSolverQuote(signed, {
+      nowMs: nowMs + 5_000,
+      minRemainingTtlMs: 2_000,
+      expectedClusterId: 'superdex-mainnet-7of10',
+      expectedInputAsset: 'EVR',
+      expectedOutputAsset: 'XMR',
+      expectedAmountInAtomic: '100000000',
+      expectedActivateXahAccount: false,
+    });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.solverId, solverId.traderId);
+    assert.equal(okRes.guaranteedOutAtomic, '38500000000');
+
+    // Tampered guaranteedOutAtomic must fail Ed25519 verification
+    const tampered = { ...signed, guaranteedOutAtomic: '99999999999' };
+    const tamperedRes = verifyExecutableSolverQuote(tampered, { nowMs: nowMs + 5_000 });
+    assert.equal(tamperedRes.ok, false);
+    assert.equal(tamperedRes.error, 'invalid_ed25519_signature');
+
+    // Parameter mismatches must fail
+    const badAmt = verifyExecutableSolverQuote(signed, { nowMs: nowMs + 5_000, expectedAmountInAtomic: '200000000' });
+    assert.equal(badAmt.ok, false);
+    assert.equal(badAmt.error, 'amount_in_mismatch');
+
+    const badAsset = verifyExecutableSolverQuote(signed, { nowMs: nowMs + 5_000, expectedOutputAsset: 'BTC' });
+    assert.equal(badAsset.ok, false);
+    assert.equal(badAsset.error, 'output_asset_mismatch');
+
+    const badRemit = verifyExecutableSolverQuote(signed, { nowMs: nowMs + 5_000, expectedActivateXahAccount: true });
+    assert.equal(badRemit.ok, false);
+    assert.equal(badRemit.error, 'activate_xah_mismatch');
+
+    // Expired TTL must fail
+    const expiredRes = verifyExecutableSolverQuote(signed, { nowMs: nowMs + 46_000, minRemainingTtlMs: 0 });
+    assert.equal(expiredRes.ok, false);
+    assert.equal(expiredRes.error, 'solver_quote_expired');
+  });
+
+  it('Contract create_rfq_intent deterministically verifies signed solverQuote & enforces requireExecutableSolverQuote gate', () => {
+    const {
+      generateTraderIdentity,
+      signSuperDexAction,
+      signExecutableSolverQuote,
+    } = require('../sdk/superdex-client');
+    const { createInitialState, processRound } = require('../src/core/superdex');
+    const { generateMoneroStandardWallet } = require('../src/chains/monero');
+
+    const trader = generateTraderIdentity();
+    const solver = generateTraderIdentity();
+    const strictConfig = {
+      ...BASE_CONFIG,
+      clusterId: 'superdex-strict-quote-test',
+      enableJitRfq: true,
+      requireExecutableSolverQuote: true,
+      maxExecutableQuoteSlippageBps: 500,
+    };
+    const state = createInitialState(strictConfig, { vaultAddresses: {} });
+    state.balances[trader.traderId] = { EVR: '500000000' };
+    state.vaultTotals.EVR = '500000000';
+
+    const validDestXmr = generateMoneroStandardWallet().address;
+    const roundTs = 1_750_000_010_000;
+
+    // 1. Missing solverQuote -> rejected when requireExecutableSolverQuote=true
+    const rMissing = processRound(state, strictConfig, {
+      lclSeqNo: 1,
+      timestampMs: roundTs,
+      observations: [],
+      userInputs: [
+        signSuperDexAction(
+          {
+            action: 'create_rfq_intent',
+            trader: trader.traderId,
+            nonce: 1,
+            inputAsset: 'EVR',
+            amountIn: '100000000',
+            outputAsset: 'XMR',
+            destChain: 'XMR',
+            destAddr: validDestXmr,
+            minAmountOut: '38000000000',
+          },
+          trader.secretKeyHex
+        ),
+      ],
+    });
+    const rejMissing = rMissing.outputs.find((o) => o.type === 'action_rejected');
+    assert.ok(rejMissing, 'Expected action_rejected when solverQuote missing');
+    assert.equal(rejMissing.error, 'executable_solver_quote_required');
+
+    // 2. Expired solverQuote -> rejected
+    const expiredQuote = signExecutableSolverQuote(
+      {
+        clusterId: strictConfig.clusterId,
+        inputAsset: 'EVR',
+        outputAsset: 'XMR',
+        amountInAtomic: '100000000',
+        guaranteedOutAtomic: '38500000000',
+        issuedAtMs: roundTs - 60_000,
+        ttlMs: 30_000,
+      },
+      solver.secretKeyHex
+    );
+    const rExpired = processRound(rMissing.state, strictConfig, {
+      lclSeqNo: 2,
+      timestampMs: roundTs,
+      observations: [],
+      userInputs: [
+        signSuperDexAction(
+          {
+            action: 'create_rfq_intent',
+            trader: trader.traderId,
+            nonce: 2,
+            inputAsset: 'EVR',
+            amountIn: '100000000',
+            outputAsset: 'XMR',
+            destChain: 'XMR',
+            destAddr: validDestXmr,
+            minAmountOut: '38307500000',
+            solverQuote: expiredQuote,
+          },
+          trader.secretKeyHex
+        ),
+      ],
+    });
+    const rejExpired = rExpired.outputs.find((o) => o.type === 'action_rejected');
+    assert.ok(rejExpired);
+    assert.equal(rejExpired.error, 'solver_quote_expired');
+
+    // 3. minAmountOut > guaranteedOutAtomic -> rejected
+    const validQuote = signExecutableSolverQuote(
+      {
+        clusterId: strictConfig.clusterId,
+        inputAsset: 'EVR',
+        outputAsset: 'XMR',
+        amountInAtomic: '100000000',
+        guaranteedOutAtomic: '38500000000',
+        venue: 'kraken_l2',
+        route: ['EVR', 'USD', 'XMR'],
+        issuedAtMs: roundTs - 5_000,
+        ttlMs: 45_000,
+      },
+      solver.secretKeyHex
+    );
+    const rTooHigh = processRound(rExpired.state, strictConfig, {
+      lclSeqNo: 3,
+      timestampMs: roundTs,
+      observations: [],
+      userInputs: [
+        signSuperDexAction(
+          {
+            action: 'create_rfq_intent',
+            trader: trader.traderId,
+            nonce: 3,
+            inputAsset: 'EVR',
+            amountIn: '100000000',
+            outputAsset: 'XMR',
+            destChain: 'XMR',
+            destAddr: validDestXmr,
+            minAmountOut: '39000000000',
+            solverQuote: validQuote,
+          },
+          trader.secretKeyHex
+        ),
+      ],
+    });
+    const rejHigh = rTooHigh.outputs.find((o) => o.type === 'action_rejected');
+    assert.ok(rejHigh);
+    assert.equal(rejHigh.error, 'min_amount_out_exceeds_solver_quote');
+
+    // 4. Valid signed solverQuote with 0.5% slippage minAmountOut -> accepted & bound on rfqIntent
+    const rOk = processRound(rTooHigh.state, strictConfig, {
+      lclSeqNo: 4,
+      timestampMs: roundTs,
+      observations: [],
+      userInputs: [
+        signSuperDexAction(
+          {
+            action: 'create_rfq_intent',
+            trader: trader.traderId,
+            nonce: 4,
+            inputAsset: 'EVR',
+            amountIn: '100000000',
+            outputAsset: 'XMR',
+            destChain: 'XMR',
+            destAddr: validDestXmr,
+            minAmountOut: '38307500000', // 99.5% of 38500000000
+            solverQuote: validQuote,
+          },
+          trader.secretKeyHex
+        ),
+      ],
+    });
+    const created = rOk.outputs.find((o) => o.type === 'rfq_intent_created');
+    assert.ok(created, `Expected rfq_intent_created, got: ${JSON.stringify(rOk.outputs)}`);
+    assert.equal(created.quoteId, validQuote.quoteId);
+    assert.equal(created.quotedSolver, solver.traderId);
+    const stored = rOk.state.rfqIntents[created.intentId];
+    assert.equal(stored.quoteId, validQuote.quoteId);
+    assert.equal(stored.quotedSolver, solver.traderId);
+    assert.equal(stored.quotedAmountOut, '38500000000');
+  });
+
+  it('End-to-end sashimono-web-daemon reverse-long-poll POST /api/federation/quote <-> SolverQuoteResponder', async () => {
+    const {
+      generateTraderIdentity,
+      verifyExecutableSolverQuote,
+    } = require('../sdk/superdex-client');
+    const { SolverQuoteResponder } = require('../sdk/solver-federation');
+    const { createSashimonoWebServer } = require('../deploy/sashimono-web-daemon');
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sdex-quote-broker-'));
+    const webDir = path.join(tmpDir, 'web');
+    fs.mkdirSync(webDir, { recursive: true });
+    fs.writeFileSync(path.join(webDir, 'index.html'), '<h1>ok</h1>');
+
+    // Mock upstream HTTP client inside daemon so test runs strictly offline & deterministically
+    const mockDaemonHttp = async () => ({ statusCode: 503, headers: {}, text: '{}' });
+    const srv = createSashimonoWebServer({
+      webDir,
+      clusterWebMeta: {
+        clusterId: 'superdex-quote-e2e',
+        quorumThreshold: 7,
+        quorumSize: 10,
+        feeBps: 25,
+        endpoints: ['wss://127.0.0.1:9999'],
+      },
+      httpClient: mockDaemonHttp,
+    });
+
+    let responder = null;
+    try {
+      const info = await srv.listen(0, '127.0.0.1');
+      const base = `http://127.0.0.1:${info.port}`;
+
+      // 1. With ZERO solvers online, daemon MUST return executable: false (never fabricates a solver quote!)
+      const noSolverRes = JSON.parse(
+        (
+          await httpRequest(`${base}/api/federation/quote`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              inputAsset: 'EVR',
+              outputAsset: 'XMR',
+              amountInAtomic: '100000000',
+              timeoutMs: 250,
+            }),
+          })
+        ).text
+      );
+      assert.equal(noSolverRes.ok, true);
+      assert.equal(noSolverRes.executable, false);
+      assert.equal(noSolverRes.bestSolverQuote, null);
+      assert.equal(noSolverRes.reason, 'no_active_solver_quote');
+
+      // 2. Start SolverQuoteResponder reverse-long-polling the daemon
+      const solverId = generateTraderIdentity();
+      const mockRouter = {
+        async quoteBestRoute({ inputAsset, outputAsset, amountInAtomic }) {
+          if (inputAsset === 'EVR' && outputAsset === 'XMR') {
+            return {
+              ok: true,
+              best: {
+                venue: 'bitrue_l2+kraken_l2',
+                route: ['EVR', 'USD', 'XMR'],
+                amountOutAtomic: 39_000_000_000n,
+                netSolverOutAtomic: 38_600_000_000n,
+              },
+            };
+          }
+          if (inputAsset === 'XMR' && outputAsset === 'EVR') {
+            return {
+              ok: true,
+              best: {
+                venue: 'kraken_l2+bitrue_l2',
+                route: ['XMR', 'USD', 'EVR'],
+                amountOutAtomic: 25_000_000n, // 25 EVR
+                netSolverOutAtomic: 24_500_000n,
+              },
+            };
+          }
+          if (inputAsset === 'XAH' && outputAsset === 'EVR') {
+            return {
+              ok: true,
+              best: {
+                venue: 'xahau_dex',
+                route: ['XAH', 'EVR'],
+                amountOutAtomic: 250_000n, // 1 XAH = 0.25 EVR
+                netSolverOutAtomic: 245_000n,
+              },
+            };
+          }
+          return { ok: false, error: `unsupported:${inputAsset}->${outputAsset}:${amountInAtomic}` };
+        },
+      };
+
+      responder = new SolverQuoteResponder({
+        secretKeyHex: solverId.secretKeyHex,
+        router: mockRouter,
+        peerUrls: [base],
+        clusterId: 'superdex-quote-e2e',
+        minEdgeBps: 10,
+        quoteTtlMs: 45_000,
+        waitMs: 1500,
+      });
+      responder.start();
+      await new Promise((r) => setTimeout(r, 60));
+
+      // 3. Request EVR -> XMR executable solver quote and assert sub-300ms signed turnaround
+      const t0 = Date.now();
+      const q1 = JSON.parse(
+        (
+          await httpRequest(`${base}/api/federation/quote`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              inputAsset: 'EVR',
+              outputAsset: 'XMR',
+              amountInAtomic: '100000000',
+              timeoutMs: 1400,
+            }),
+          })
+        ).text
+      );
+      const elapsedMs = Date.now() - t0;
+      assert.equal(q1.ok, true);
+      assert.equal(q1.executable, true);
+      assert.ok(q1.bestSolverQuote, 'Expected signed bestSolverQuote');
+      assert.equal(q1.solverQuotesCount, 1);
+      assert.ok(elapsedMs < 350, `Expected fast reverse-long-poll turnaround (< 350ms), got ${elapsedMs}ms`);
+      const ver1 = verifyExecutableSolverQuote(q1.bestSolverQuote, {
+        expectedClusterId: 'superdex-quote-e2e',
+        expectedInputAsset: 'EVR',
+        expectedOutputAsset: 'XMR',
+        expectedAmountInAtomic: '100000000',
+        expectedActivateXahAccount: false,
+        minRemainingTtlMs: 5000,
+      });
+      assert.equal(ver1.ok, true);
+      assert.equal(ver1.solverId, solverId.traderId);
+      // 38_600_000_000 * 9990 / 10000 = 38_561_400_000
+      assert.equal(ver1.guaranteedOutAtomic, '38561400000');
+
+      // 4. Request XMR -> EVR with activateXahAccount=true (XLS-55d Remit deduction)
+      const q2 = JSON.parse(
+        (
+          await httpRequest(`${base}/api/federation/quote`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              inputAsset: 'XMR',
+              outputAsset: 'EVR',
+              amountInAtomic: '10000000000',
+              activateXahAccount: true,
+              timeoutMs: 1400,
+            }),
+          })
+        ).text
+      );
+      assert.equal(q2.ok, true);
+      assert.equal(q2.executable, true);
+      const ver2 = verifyExecutableSolverQuote(q2.bestSolverQuote, {
+        expectedClusterId: 'superdex-quote-e2e',
+        expectedInputAsset: 'XMR',
+        expectedOutputAsset: 'EVR',
+        expectedAmountInAtomic: '10000000000',
+        expectedActivateXahAccount: true,
+        minRemainingTtlMs: 5000,
+      });
+      assert.equal(ver2.ok, true);
+      assert.ok(BigInt(ver2.guaranteedOutAtomic) > 0n && BigInt(ver2.guaranteedOutAtomic) < 24_500_000n);
+    } finally {
+      if (responder) responder.stop();
+      await srv.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
