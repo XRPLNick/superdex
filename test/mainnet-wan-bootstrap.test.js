@@ -2,11 +2,14 @@
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
+const { execFileSync } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
+const net = require('net');
 const os = require('os');
 const path = require('path');
+const tls = require('tls');
 const { ed25519 } = require('@noble/curves/ed25519.js');
 const { schnorr } = require('@noble/curves/secp256k1.js');
 
@@ -41,6 +44,14 @@ const {
   generateHpOwnerKeypair,
   signHpOwnerPayload,
 } = require('../deploy/mainnet/run-mainnet');
+const {
+  extractRegistrableDomain,
+  createFleetDiscoveryBlacklist,
+  inferCandidateSashimonoUserPorts,
+  probeTlsTrustState,
+  probeCandidatePreLeaseTls,
+  handlePostLeaseVerificationResult,
+} = require('../deploy/mainnet/spinup-evernode');
 const { generateTraderIdentity, signSuperDexAction } = require('../sdk/superdex-client');
 
 const MAINNET_CONFIG = JSON.parse(
@@ -543,5 +554,188 @@ describe('Mainnet WAN Bootstrap, Zero-Dep Codecs & Esplora Binary Adapter', () =
     assert.equal(uniqueDigests.size, 1, 'All 5 nodes MUST compute byte-identical intentResults under 2-vs-3 RPC split');
     assert.equal(perNodeOutputs[0][0].status, 'submitted');
     assert.equal(perNodeOutputs[0][0].error, null);
+  });
+
+  it('extracts registrable parent domains safely across multi-part ccTLDs and raw IPs and infers Sashimono user ports', () => {
+    assert.equal(extractRegistrableDomain('evernode5.nodethecode.com'), 'nodethecode.com');
+    assert.equal(extractRegistrableDomain('EVERNODE2.NODETHECODE.COM.'), 'nodethecode.com');
+    assert.equal(extractRegistrableDomain('snitznode10.snitzcreek.my'), 'snitzcreek.my');
+    assert.equal(extractRegistrableDomain('node1.operator.co.uk'), 'operator.co.uk');
+    assert.equal(extractRegistrableDomain('host3.fleet.com.au'), 'fleet.com.au');
+    assert.equal(extractRegistrableDomain('74.112.118.133'), '');
+    assert.equal(extractRegistrableDomain('2001:db8::1'), '');
+    assert.equal(extractRegistrableDomain(''), '');
+
+    assert.deepEqual(inferCandidateSashimonoUserPorts('evernode5.nodethecode.com'), [30521, 30522]);
+    assert.deepEqual(inferCandidateSashimonoUserPorts('node18.evernode.online'), [31821, 31822]);
+    assert.deepEqual(inferCandidateSashimonoUserPorts('standalone.example.org'), [26201]);
+  });
+
+  it('runs free pre-lease TLS verification against local TLS endpoints and rejects untrusted certs even under NODE_TLS_REJECT_UNAUTHORIZED=0', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sdex-prelease-tls-'));
+    const servers = [];
+    const prevRejectEnv = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+
+    const startTlsServer = (keyPem, certPem) =>
+      new Promise((resolve) => {
+        const srv = tls.createServer({ key: keyPem, cert: certPem }, (sock) => {
+          sock.on('error', () => {});
+        });
+        srv.on('tlsClientError', () => {});
+        srv.listen(0, '127.0.0.1', () => {
+          servers.push(srv);
+          resolve(srv.address().port);
+        });
+      });
+
+    const getUnusedLocalPort = () =>
+      new Promise((resolve, reject) => {
+        const srv = net.createServer();
+        srv.listen(0, '127.0.0.1', () => {
+          const { port } = srv.address();
+          srv.close((err) => (err ? reject(err) : resolve(port)));
+        });
+      });
+
+    try {
+      const caKeyPath = path.join(tmpDir, 'ca.key');
+      const caCrtPath = path.join(tmpDir, 'ca.crt');
+      const leafKeyPath = path.join(tmpDir, 'leaf.key');
+      const leafCsrPath = path.join(tmpDir, 'leaf.csr');
+      const leafCrtPath = path.join(tmpDir, 'leaf.crt');
+      const leafExtPath = path.join(tmpDir, 'leaf.ext');
+      const selfKeyPath = path.join(tmpDir, 'self.key');
+      const selfCrtPath = path.join(tmpDir, 'self.crt');
+
+      fs.writeFileSync(
+        leafExtPath,
+        'subjectAltName=DNS:evernode4.sbnodes.org,DNS:evernode5.nodethecode.com\nextendedKeyUsage=serverAuth\n'
+      );
+      execFileSync('openssl', [
+        'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+        '-nodes', '-days', '2', '-subj', '/CN=SuperDex Test Root CA',
+        '-keyout', caKeyPath, '-out', caCrtPath,
+      ], { stdio: 'ignore' });
+      execFileSync('openssl', [
+        'req', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+        '-nodes', '-subj', '/CN=evernode4.sbnodes.org',
+        '-keyout', leafKeyPath, '-out', leafCsrPath,
+      ], { stdio: 'ignore' });
+      execFileSync('openssl', [
+        'x509', '-req', '-in', leafCsrPath, '-CA', caCrtPath, '-CAkey', caKeyPath,
+        '-CAcreateserial', '-out', leafCrtPath, '-days', '2', '-extfile', leafExtPath,
+      ], { stdio: 'ignore' });
+      execFileSync('openssl', [
+        'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+        '-nodes', '-days', '2', '-subj', '/CN=evernode5.nodethecode.com',
+        '-addext', 'subjectAltName=DNS:evernode5.nodethecode.com',
+        '-keyout', selfKeyPath, '-out', selfCrtPath,
+      ], { stdio: 'ignore' });
+
+      const caPem = fs.readFileSync(caCrtPath, 'utf8');
+      const validKeyPem = fs.readFileSync(leafKeyPath, 'utf8');
+      const validCrtPem = fs.readFileSync(leafCrtPath, 'utf8');
+      const selfKeyPem = fs.readFileSync(selfKeyPath, 'utf8');
+      const selfCrtPem = fs.readFileSync(selfCrtPath, 'utf8');
+
+      const trusted443Port = await startTlsServer(validKeyPem, validCrtPem);
+      const trustedSashimonoPort = await startTlsServer(validKeyPem, validCrtPem);
+      const untrustedPort = await startTlsServer(selfKeyPem, selfCrtPem);
+      const closedPort = await getUnusedLocalPort();
+
+      // Even if NODE_TLS_REJECT_UNAUTHORIZED='0' is set globally, explicit rejectUnauthorized:true MUST catch untrusted certs
+      process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+
+      // Case A: Untrusted :443 certificate rejected pre-lease
+      const bad443 = await probeCandidatePreLeaseTls(
+        { domain: 'evernode5.nodethecode.com', ip: '127.0.0.1' },
+        { httpsPort: untrustedPort, ca: caPem, timeoutMs: 2500 }
+      );
+      assert.equal(bad443.ok, false);
+      assert.equal(bad443.stage, 'https_443');
+      assert.equal(bad443.sashimonoVerified, false);
+
+      // Case B: Trusted :443 proxy + untrusted Sashimono user_port caught pre-lease (0 EVR cost)
+      const badSashimono = await probeCandidatePreLeaseTls(
+        { domain: 'evernode5.nodethecode.com', ip: '127.0.0.1', candidateUserPorts: [untrustedPort] },
+        { httpsPort: trusted443Port, ca: caPem, timeoutMs: 2500, sashimonoPortTimeoutMs: 1500 }
+      );
+      assert.equal(badSashimono.ok, false);
+      assert.equal(badSashimono.stage, 'sashimono_user_port');
+      assert.equal(badSashimono.sashimonoVerified, false);
+
+      // Case C: Trusted :443 + trusted Sashimono user_port passes and sets sashimonoVerified=true
+      const goodBoth = await probeCandidatePreLeaseTls(
+        { domain: 'evernode4.sbnodes.org', ip: '127.0.0.1', candidateUserPorts: [trustedSashimonoPort] },
+        { httpsPort: trusted443Port, ca: caPem, timeoutMs: 2500, sashimonoPortTimeoutMs: 1500 }
+      );
+      assert.equal(goodBoth.ok, true);
+      assert.equal(goodBoth.stage, 'sashimono_user_port');
+      assert.equal(goodBoth.sashimonoVerified, true);
+
+      // Case D: Closed TCP port resolves to 'unreachable' (not 'untrusted') and falls back cleanly when :443 is trusted
+      const closedProbe = await probeTlsTrustState('127.0.0.1', closedPort, 'evernode4.sbnodes.org', { timeoutMs: 1500, ca: caPem });
+      assert.equal(closedProbe.status, 'unreachable');
+
+      const good443Only = await probeCandidatePreLeaseTls(
+        { domain: 'evernode4.sbnodes.org', ip: '127.0.0.1', candidateUserPorts: [closedPort] },
+        { httpsPort: trusted443Port, ca: caPem, timeoutMs: 2500, sashimonoPortTimeoutMs: 1500 }
+      );
+      assert.equal(good443Only.ok, true);
+      assert.equal(good443Only.stage, 'https_443');
+      assert.equal(good443Only.sashimonoVerified, false);
+    } finally {
+      if (prevRejectEnv === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+      else process.env.NODE_TLS_REJECT_UNAUTHORIZED = prevRejectEnv;
+      await Promise.all(servers.map((s) => new Promise((r) => s.close(r))));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('immediately blacklists parent domain and ASN on caTrustedTls=false or portsOk=false so broken sibling fleets are never retried', () => {
+    const fleetBlacklist = createFleetDiscoveryBlacklist();
+    const queue = [
+      { address: 'rNodeTheCode5', domain: 'evernode5.nodethecode.com', rootDomain: extractRegistrableDomain('evernode5.nodethecode.com'), asn: 'AS11525' },
+      { address: 'rNodeTheCode2', domain: 'evernode2.nodethecode.com', rootDomain: extractRegistrableDomain('evernode2.nodethecode.com'), asn: 'AS11525' },
+      { address: 'rNodeTheCode3', domain: 'evernode3.nodethecode.com', rootDomain: extractRegistrableDomain('evernode3.nodethecode.com'), asn: 'AS11525' },
+      { address: 'rNodeTheCode4', domain: 'evernode4.nodethecode.com', rootDomain: extractRegistrableDomain('evernode4.nodethecode.com'), asn: 'AS11525' },
+      { address: 'rNodeTheCode1', domain: 'evernode1.nodethecode.com', rootDomain: extractRegistrableDomain('evernode1.nodethecode.com'), asn: 'AS11525' },
+      { address: 'rSameBrokenAsn', domain: 'mirror1.other-nodethecode-domain.net', rootDomain: extractRegistrableDomain('mirror1.other-nodethecode-domain.net'), asn: 'AS11525' },
+      { address: 'rBadPorts1', domain: 'brokenport1.badports.org', rootDomain: extractRegistrableDomain('brokenport1.badports.org'), asn: 'AS44444' },
+      { address: 'rBadPorts2', domain: 'brokenport2.badports.org', rootDomain: extractRegistrableDomain('brokenport2.badports.org'), asn: 'AS44444' },
+      { address: 'rHealthyZerp5', domain: 'evernode5.zerp.network', rootDomain: extractRegistrableDomain('evernode5.zerp.network'), asn: 'AS13037' },
+    ];
+
+    const simulatedPostLease = {
+      'evernode5.nodethecode.com': { portsOk: true, gpTcpPort: 30533, tlsTrusted: false },
+      'brokenport1.badports.org': { portsOk: false, gpTcpPort: 0, tlsTrusted: false },
+      'evernode5.zerp.network': { portsOk: true, gpTcpPort: 30531, tlsTrusted: true },
+    };
+
+    const attemptedDomains = [];
+    const acceptedDomains = [];
+    while (queue.length > 0) {
+      const host = queue.shift();
+      if (fleetBlacklist.isBlocked(host).blocked) continue;
+      attemptedDomains.push(host.domain);
+      const probe = simulatedPostLease[host.domain];
+      assert.ok(probe, `Unexpected lease attempt on blocked sibling host: ${host.domain}`);
+      const res = handlePostLeaseVerificationResult(host, probe, fleetBlacklist);
+      if (res.accepted) acceptedDomains.push(host.domain);
+    }
+
+    assert.deepEqual(attemptedDomains, [
+      'evernode5.nodethecode.com',
+      'brokenport1.badports.org',
+      'evernode5.zerp.network',
+    ]);
+    assert.deepEqual(acceptedDomains, ['evernode5.zerp.network']);
+    assert.equal(fleetBlacklist.domains.has('nodethecode.com'), true);
+    assert.equal(fleetBlacklist.asns.has('AS11525'), true);
+    assert.equal(fleetBlacklist.domains.has('badports.org'), true);
+    assert.equal(fleetBlacklist.asns.has('AS44444'), true);
+    assert.equal(fleetBlacklist.isBlocked({ domain: 'evernode99.nodethecode.com', asn: 'AS99999' }).scope, 'domain');
+    assert.equal(fleetBlacklist.isBlocked({ domain: 'brandnew.example.org', asn: 'AS11525' }).scope, 'asn');
+    assert.equal(fleetBlacklist.isBlocked({ domain: 'evernode5.zerp.network', asn: 'AS13037' }).blocked, false);
   });
 });

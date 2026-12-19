@@ -333,6 +333,278 @@ function verifyPublicTlsCert(hostIpOrDomain, port, servername, timeoutMs = 6000)
   });
 }
 
+const MULTI_PART_PUBLIC_SUFFIXES = new Set([
+  'co.uk', 'org.uk', 'net.uk', 'ac.uk', 'gov.uk',
+  'com.au', 'net.au', 'org.au',
+  'co.nz', 'org.nz',
+  'co.jp', 'ne.jp', 'or.jp',
+  'com.br', 'net.br',
+  'co.za', 'com.sg', 'co.kr', 'co.in',
+  'com.mx', 'com.tr', 'com.hk', 'com.tw',
+  'co.il', 'com.ar', 'com.co', 'com.my',
+]);
+
+function extractRegistrableDomain(domain) {
+  const clean = String(domain || '').trim().toLowerCase().replace(/\.+$/, '');
+  if (!clean || net.isIP(clean) !== 0) return '';
+  const parts = clean.split('.').filter(Boolean);
+  if (parts.length < 2) return clean;
+  const lastTwo = parts.slice(-2).join('.');
+  if (parts.length >= 3 && MULTI_PART_PUBLIC_SUFFIXES.has(lastTwo)) {
+    return parts.slice(-3).join('.');
+  }
+  return lastTwo;
+}
+
+function createFleetDiscoveryBlacklist({ initialDomains = [], initialAsns = [], initialAddresses = [] } = {}) {
+  const domains = new Set(
+    (initialDomains || []).map((d) => extractRegistrableDomain(d)).filter(Boolean)
+  );
+  const asns = new Set(
+    (initialAsns || []).map((a) => String(a || '').trim().toUpperCase()).filter(Boolean)
+  );
+  const addresses = new Set(
+    (initialAddresses || []).map((a) => String(a || '').trim()).filter(Boolean)
+  );
+  const reasons = new Map();
+
+  function skipAddress(address, reason = 'skipped') {
+    const cleanAddr = String(address || '').trim();
+    if (!cleanAddr) return false;
+    const added = !addresses.has(cleanAddr);
+    addresses.add(cleanAddr);
+    reasons.set(`address:${cleanAddr}`, String(reason || 'skipped'));
+    return added;
+  }
+
+  function blacklistFleet(host, reason = 'verification_failed', { includeDomain = true, includeAsn = true } = {}) {
+    const addr = String(host?.address || host?.hostAddress || '').trim();
+    const rootDomain = extractRegistrableDomain(host?.rootDomain || host?.domain || '');
+    const asn = String(host?.asn || '').trim().toUpperCase();
+    const cleanReason = String(reason || 'verification_failed');
+
+    if (addr) {
+      addresses.add(addr);
+      reasons.set(`address:${addr}`, cleanReason);
+    }
+
+    let domainAdded = false;
+    if (includeDomain && rootDomain) {
+      domainAdded = !domains.has(rootDomain);
+      domains.add(rootDomain);
+      reasons.set(`domain:${rootDomain}`, cleanReason);
+    }
+
+    let asnAdded = false;
+    if (includeAsn && asn) {
+      asnAdded = !asns.has(asn);
+      asns.add(asn);
+      reasons.set(`asn:${asn}`, cleanReason);
+    }
+
+    return { domainAdded, asnAdded, rootDomain, asn, reason: cleanReason };
+  }
+
+  function isBlocked(host) {
+    const addr = String(host?.address || host?.hostAddress || '').trim();
+    if (addr && addresses.has(addr)) {
+      return { blocked: true, scope: 'address', reason: reasons.get(`address:${addr}`) || 'host_skipped' };
+    }
+    const rootDomain = extractRegistrableDomain(host?.rootDomain || host?.domain || '');
+    if (rootDomain && domains.has(rootDomain)) {
+      return { blocked: true, scope: 'domain', reason: reasons.get(`domain:${rootDomain}`) || `blacklisted_domain:${rootDomain}` };
+    }
+    const asn = String(host?.asn || '').trim().toUpperCase();
+    if (asn && asns.has(asn)) {
+      return { blocked: true, scope: 'asn', reason: reasons.get(`asn:${asn}`) || `blacklisted_asn:${asn}` };
+    }
+    return { blocked: false, scope: null, reason: null };
+  }
+
+  return {
+    domains,
+    asns,
+    addresses,
+    reasons,
+    skipAddress,
+    blacklistFleet,
+    isBlocked,
+  };
+}
+
+function inferCandidateSashimonoUserPorts(domain) {
+  const firstLabel = String(domain || '').trim().toLowerCase().split('.')[0] || '';
+  const match = firstLabel.match(/(\d+)$/);
+  if (match) {
+    const n = Number(match[1]);
+    if (Number.isInteger(n) && n >= 1 && n <= 95) {
+      return [30000 + n * 100 + 21, 30000 + n * 100 + 22];
+    }
+  }
+  return [26201];
+}
+
+const RAW_SOCKET_ERROR_CODES = new Set([
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ECONNRESET',
+  'EPIPE',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'ECONNABORTED',
+  'ENETDOWN',
+  'EHOSTDOWN',
+]);
+
+function isTlsVerificationError(err) {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  if (RAW_SOCKET_ERROR_CODES.has(code)) return false;
+  if (/^(CERT_|UNABLE_TO_|DEPTH_ZERO_|SELF_SIGNED_|ERR_TLS_CERT_|ERR_TLS_HANDSHAKE|HOSTNAME_MISMATCH|INVALID_PURPOSE)/.test(code)) {
+    return true;
+  }
+  const msg = String(err.message || '');
+  return /certificate|tls|ssl|handshake|alert|altnames|hostname/i.test(msg);
+}
+
+function probeTlsTrustState(hostIpOrDomain, port, servername, { timeoutMs = 3500, ca = undefined, tlsConnectFn = tls.connect } = {}) {
+  return new Promise((resolve) => {
+    let done = false;
+    let sock = null;
+    const finish = (result) => {
+      if (done) return;
+      done = true;
+      try { if (sock && typeof sock.destroy === 'function') sock.destroy(); } catch { /* ignore */ }
+      resolve(result);
+    };
+    try {
+      const opts = {
+        host: hostIpOrDomain,
+        port: Number(port),
+        servername,
+        rejectUnauthorized: true,
+        timeout: timeoutMs,
+      };
+      if (ca !== undefined) opts.ca = ca;
+      sock = tlsConnectFn(opts);
+    } catch (err) {
+      finish({
+        status: isTlsVerificationError(err) ? 'untrusted' : 'unreachable',
+        code: err?.code || null,
+        message: err?.message || String(err),
+      });
+      return;
+    }
+    sock.once('secureConnect', () => {
+      if (sock.authorized === true) {
+        finish({ status: 'trusted', code: null, message: null });
+      } else {
+        const authErr = String(sock.authorizationError || 'TLS_UNAUTHORIZED');
+        finish({ status: 'untrusted', code: authErr, message: authErr });
+      }
+    });
+    sock.once('error', (err) => {
+      finish({
+        status: isTlsVerificationError(err) ? 'untrusted' : 'unreachable',
+        code: err?.code || null,
+        message: err?.message || String(err),
+      });
+    });
+    sock.once('timeout', () => {
+      finish({ status: 'unreachable', code: 'ETIMEDOUT', message: 'TLS probe timeout' });
+    });
+  });
+}
+
+async function probeCandidatePreLeaseTls(
+  host,
+  {
+    httpsPort = 443,
+    timeoutMs = 3200,
+    sashimonoPortTimeoutMs = 1400,
+    ca = undefined,
+    probeTlsFn = probeTlsTrustState,
+  } = {}
+) {
+  const directTarget = host?.ip || host?.domain;
+  const sni = host?.domain || host?.ip;
+  if (!directTarget || !sni) {
+    return { ok: true, stage: 'unreachable', sashimonoVerified: false, inconclusive: true, reason: null };
+  }
+
+  let res443 = await probeTlsFn(directTarget, httpsPort, sni, { timeoutMs, ca });
+  if (res443.status === 'untrusted') {
+    return {
+      ok: false,
+      stage: 'https_443',
+      sashimonoVerified: false,
+      inconclusive: false,
+      reason: res443.code || 'tls_443_untrusted',
+    };
+  }
+  if (res443.status === 'unreachable' && host?.ip && host?.domain && host.ip !== host.domain) {
+    const domainRes = await probeTlsFn(host.domain, httpsPort, host.domain, { timeoutMs, ca });
+    if (domainRes.status === 'untrusted') {
+      return {
+        ok: false,
+        stage: 'https_443',
+        sashimonoVerified: false,
+        inconclusive: false,
+        reason: domainRes.code || 'tls_443_untrusted',
+      };
+    }
+    res443 = domainRes;
+  }
+
+  const candidatePorts = Array.isArray(host?.candidateUserPorts)
+    ? host.candidateUserPorts
+    : (Number(host?.activeInstances || 0) > 0 ? inferCandidateSashimonoUserPorts(host?.domain) : []);
+
+  if (candidatePorts.length > 0) {
+    const portResults = await Promise.all(
+      candidatePorts.map((port) => probeTlsFn(directTarget, port, sni, { timeoutMs: sashimonoPortTimeoutMs, ca }))
+    );
+    const untrustedPort = portResults.find((r) => r.status === 'untrusted');
+    if (untrustedPort) {
+      return {
+        ok: false,
+        stage: 'sashimono_user_port',
+        sashimonoVerified: false,
+        inconclusive: false,
+        reason: untrustedPort.code || 'sashimono_tls_untrusted',
+      };
+    }
+    if (portResults.some((r) => r.status === 'trusted')) {
+      return {
+        ok: true,
+        stage: 'sashimono_user_port',
+        sashimonoVerified: true,
+        inconclusive: false,
+        reason: null,
+      };
+    }
+  }
+
+  if (res443.status === 'trusted') {
+    return { ok: true, stage: 'https_443', sashimonoVerified: false, inconclusive: false, reason: null };
+  }
+  return { ok: true, stage: 'unreachable', sashimonoVerified: false, inconclusive: true, reason: null };
+}
+
+function handlePostLeaseVerificationResult(host, { portsOk, gpTcpPort, tlsTrusted }, fleetBlacklist) {
+  if (portsOk && tlsTrusted) {
+    return { accepted: true, blacklistResult: null };
+  }
+  const failReason = !portsOk ? `portsOk=false(gpTcpPort=${gpTcpPort})` : 'caTrustedTls=false';
+  const blacklistResult = fleetBlacklist.blacklistFleet(host, failReason, {
+    includeDomain: true,
+    includeAsn: true,
+  });
+  return { accepted: false, blacklistResult };
+}
+
 function strictHttpsGet(urlStr, timeoutMs = 8000) {
   return new Promise((resolve, reject) => {
     const u = new URL(urlStr);
@@ -1210,6 +1482,16 @@ async function spinupEvernode({
   const dirList = [...evrPanelDir.values()].filter(
     (h) => h.domain && h.resolvedIp && h.asnNumber && h.availableInstances > 0 && /^(3\.|2\.99)/.test(String(h.evrPanelVersion || ''))
   );
+  const badAsns = new Set(['AS5617', 'AS11525', 'AS400427']);
+  const badIps = new Set(['51.155.107.33']);
+  const envExcludes = String(process.env.SUPERDEX_EXCLUDE_HOSTS || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  const isExcludedHost = (h) =>
+    badIps.has(h.ip) ||
+    envExcludes.some((ex) => String(h.domain || '').toLowerCase().includes(ex) || String(h.ip || '').includes(ex));
+
   const prioritized = dirList
     .map((h) => ({
       address: h.address,
@@ -1221,21 +1503,33 @@ async function spinupEvernode({
       isV31: String(h.evrPanelVersion || '').startsWith('3.'),
       clusterable: h.clusterable === 1,
       freeSlots: h.availableInstances,
+      activeInstances: Math.max(0, Number(h.activeInstances || 0)),
       leaseEvr: Number(h.leaseAmount || 0.01),
       slash16: h.resolvedIp.split('.').slice(0, 2).join('.'),
-      rootDomain: h.domain.toLowerCase().split('.').slice(-2).join('.'),
+      rootDomain: extractRegistrableDomain(h.domain),
     }))
-    .sort((a, b) => a.leaseEvr - b.leaseEvr || (b.isV31 ? 1 : 0) - (a.isV31 ? 1 : 0) || b.freeSlots - a.freeSlots);
+    .sort(
+      (a, b) =>
+        (badAsns.has(a.asn) ? 1 : 0) - (badAsns.has(b.asn) ? 1 : 0) ||
+        a.leaseEvr - b.leaseEvr ||
+        (b.isV31 ? 1 : 0) - (a.isV31 ? 1 : 0) ||
+        b.freeSlots - a.freeSlots
+    );
 
   const perAsnCount = new Map();
+  const perDomainCount = new Map();
   const shortlist = [];
   for (const h of prioritized) {
-    const c = perAsnCount.get(h.asn) || 0;
-    if (c >= 6) continue;
-    perAsnCount.set(h.asn, c + 1);
+    if (isExcludedHost(h)) continue;
+    const asnCount = perAsnCount.get(h.asn) || 0;
+    const domCount = h.rootDomain ? (perDomainCount.get(h.rootDomain) || 0) : 0;
+    if (asnCount >= 8 || (h.rootDomain && domCount >= 3)) continue;
+    perAsnCount.set(h.asn, asnCount + 1);
+    if (h.rootDomain) perDomainCount.set(h.rootDomain, domCount + 1);
     shortlist.push(h);
   }
 
+  const fleetBlacklist = createFleetDiscoveryBlacklist();
   const enrichedHosts = [];
   for (let i = 0; i < shortlist.length; i += 12) {
     const batch = shortlist.slice(i, i + 12);
@@ -1258,39 +1552,91 @@ async function spinupEvernode({
           ]);
           const apiLatencyMs = Date.now() - t0;
           const apiOk = Boolean(apiRes && apiRes.statusCode >= 200 && apiRes.statusCode < 300 && apiLatencyMs <= 3200);
+          let apiJson = null;
+          if (apiOk) {
+            try {
+              apiJson = JSON.parse(apiRes.text || '{}');
+            } catch {
+              apiJson = null;
+            }
+          }
+          const activeInstances = Math.max(Number(h.activeInstances || 0), Number(apiJson?.activeInstances || 0));
           const offers = (res.account_objects || []).filter(
             (o) => o.Owner === h.address && o.Amount !== undefined && o.Amount !== null && !o.Destination && typeof o.Amount === 'object' && o.Amount.currency === 'EVR'
           );
           const minEvr = offers.length > 0 ? Number(offers[0].Amount.value) : 0.01;
-          return { ...h, openOffers: offers.length, leaseEvr: minEvr, apiOk, apiLatencyMs };
+          let preTls = { ok: true, stage: 'skipped', sashimonoVerified: false, inconclusive: true, reason: null };
+          if (apiOk && offers.length > 0) {
+            preTls = await probeCandidatePreLeaseTls({ ...h, activeInstances });
+            if (!preTls.ok) {
+              fleetBlacklist.blacklistFleet(h, `pre_lease_${preTls.stage}:${preTls.reason}`, {
+                includeDomain: true,
+                includeAsn: preTls.stage === 'sashimono_user_port',
+              });
+            }
+          }
+          return {
+            ...h,
+            activeInstances,
+            openOffers: offers.length,
+            leaseEvr: minEvr,
+            apiOk,
+            apiLatencyMs,
+            preLeaseTlsOk: preTls.ok,
+            preLeaseTlsStage: preTls.stage,
+            preLeaseSashimonoTlsVerified: Boolean(preTls.sashimonoVerified),
+          };
         } catch {
-          return { ...h, openOffers: 0, apiOk: false, apiLatencyMs: 9999 };
+          return {
+            ...h,
+            openOffers: 0,
+            apiOk: false,
+            apiLatencyMs: 9999,
+            preLeaseTlsOk: false,
+            preLeaseTlsStage: 'error',
+            preLeaseSashimonoTlsVerified: false,
+          };
         }
       })
     );
     enrichedHosts.push(...checked);
   }
 
-  const badAsns = new Set(['AS5617', 'AS11525', 'AS400427']);
-  const badIps = new Set(['51.155.107.33']);
-  const envExcludes = String(process.env.SUPERDEX_EXCLUDE_HOSTS || '')
-    .split(',')
-    .map((s) => s.trim().toLowerCase())
-    .filter(Boolean);
-  const isExcludedHost = (h) =>
-    badIps.has(h.ip) ||
-    envExcludes.some((ex) => String(h.domain || '').toLowerCase().includes(ex) || String(h.ip || '').includes(ex));
-  const maxLeasePerHost = Math.max(0.001, Math.min(0.01, xahTenant.lineBalance / (targetClusterSize * targetMoments * 2)));
+  const preTlsRejected = enrichedHosts.filter((h) => h.preLeaseTlsOk === false && h.apiOk === true);
+  if (preTlsRejected.length > 0) {
+    console.log(
+      `  [Phase 1] Free pre-lease TLS check excluded ${preTlsRejected.length} candidate(s) at 0 EVR cost` +
+      ` (domains=[${[...fleetBlacklist.domains].join(', ') || 'none'}], asns=[${[...fleetBlacklist.asns].join(', ') || 'none'}])`
+    );
+  }
+
+  const maxLeasePerHost = Math.max(0.001, Math.min(0.01, xahTenant.lineBalance / targetMoments));
   const affordable = enrichedHosts.filter(
-    (h) => h.openOffers > 0 && h.apiOk === true && !isExcludedHost(h) && Number(h.leaseEvr || 0) <= maxLeasePerHost
+    (h) =>
+      h.openOffers > 0 &&
+      h.apiOk === true &&
+      h.preLeaseTlsOk !== false &&
+      !isExcludedHost(h) &&
+      !fleetBlacklist.isBlocked(h).blocked &&
+      Number(h.leaseEvr || 0) <= maxLeasePerHost
   );
-  const v31Candidates = affordable.filter((h) => h.isV31).sort((a, b) => a.leaseEvr - b.leaseEvr || a.apiLatencyMs - b.apiLatencyMs || b.openOffers - a.openOffers);
+  const v31Candidates = affordable
+    .filter((h) => h.isV31)
+    .sort(
+      (a, b) =>
+        (badAsns.has(a.asn) ? 1 : 0) - (badAsns.has(b.asn) ? 1 : 0) ||
+        a.leaseEvr - b.leaseEvr ||
+        (b.preLeaseSashimonoTlsVerified ? 1 : 0) - (a.preLeaseSashimonoTlsVerified ? 1 : 0) ||
+        a.apiLatencyMs - b.apiLatencyMs ||
+        b.openOffers - a.openOffers
+    );
   const v299Candidates = affordable
     .filter((h) => !h.isV31)
     .sort(
       (a, b) =>
         (badAsns.has(a.asn) ? 1 : 0) - (badAsns.has(b.asn) ? 1 : 0) ||
         a.leaseEvr - b.leaseEvr ||
+        (b.preLeaseSashimonoTlsVerified ? 1 : 0) - (a.preLeaseSashimonoTlsVerified ? 1 : 0) ||
         a.apiLatencyMs - b.apiLatencyMs ||
         (b.clusterable ? 1 : 0) - (a.clusterable ? 1 : 0) ||
         b.openOffers - a.openOffers
@@ -1337,17 +1683,20 @@ async function spinupEvernode({
     const usedS16 = new Set();
     const usedDom = new Set();
     const usedAsn = new Set();
-    const skipped = new Set();
     const inboundVerified = new Set();
     const addUsed = (n) => { usedIp.add(n.ip); usedS16.add(n.slash16); usedDom.add(n.rootDomain); usedAsn.add(n.asn); };
     const removeUsed = (n) => { usedIp.delete(n.ip); usedS16.delete(n.slash16); usedDom.delete(n.rootDomain); usedAsn.delete(n.asn); };
 
     while (queue.length > 0 && nodes.length < targetClusterSize) {
       const host = queue.shift();
-      if (skipped.has(host.address)) continue;
+      if (fleetBlacklist.isBlocked(host).blocked) continue;
       if (usedIp.has(host.ip) || usedS16.has(host.slash16) || usedDom.has(host.rootDomain) || usedAsn.has(host.asn)) continue;
 
       const singleMomentEvr = Number(host.leaseEvr || 0);
+      const committedExtendEvr = (targetMoments - 1) * nodes.reduce((sum, n) => sum + Number(n.leaseAmountEvr || 0), 0);
+      const remainingEvrBudget = Number(xahTenant.lineBalance || 0) - cumulativeEvrSpent - committedExtendEvr;
+      if (Number(xahTenant.lineBalance || 0) > 0 && singleMomentEvr * targetMoments > remainingEvrBudget + 1e-9) continue;
+
       const deployImage = buildSafeEnclaveImageRef({
         baseImage: 'evernode/sashimono:hp.0.6.5-beta-ubt.20.04-njs.20',
         secLevel: host.isV31 ? 'mid' : null,
@@ -1375,7 +1724,7 @@ async function spinupEvernode({
         res = await tenant.acquireLease(host.address, requirement, { timeout: 240000 });
       } catch (err) {
         console.warn(`    [WARN] acquireLease failed on ${host.domain}: ${err?.message || err}`);
-        skipped.add(host.address);
+        fleetBlacklist.skipAddress(host.address, 'acquire_lease_failed');
         await sleep(3000);
         await burnUnlistedUriTokensOnTenant(tenant, wallets.tenant.address, new Set(nodes.map((n) => String(n.uriTokenId).toUpperCase())));
         continue;
@@ -1390,9 +1739,17 @@ async function spinupEvernode({
         (await checkTcpPort(host.ip || hostAddr, inst.user_port)) &&
         (await checkTcpPort(host.ip || hostAddr, inst.peer_port));
       const tlsTrusted = portsOk ? await verifyPublicTlsCert(host.ip || hostAddr, inst.user_port, hostAddr) : false;
-      if (!portsOk || !tlsTrusted) {
-        console.warn(`    [WARN] ${host.domain} rejected (portsOk=${portsOk}, gpTcpPort=${gpTcpPort}, caTrustedTls=${tlsTrusted}); terminating...`);
-        skipped.add(host.address);
+      const verification = handlePostLeaseVerificationResult(host, { portsOk, gpTcpPort, tlsTrusted }, fleetBlacklist);
+      if (!verification.accepted) {
+        const bl = verification.blacklistResult;
+        const skippedSiblings = queue.filter((q) =>
+          (bl.rootDomain && q.rootDomain === bl.rootDomain) ||
+          (bl.asn && String(q.asn || '').trim().toUpperCase() === bl.asn)
+        ).length;
+        console.warn(
+          `    [WARN] ${host.domain} rejected (portsOk=${portsOk}, gpTcpPort=${gpTcpPort}, caTrustedTls=${tlsTrusted}); ` +
+          `blacklisting domain=${bl.rootDomain || 'n/a'} & asn=${bl.asn || 'n/a'} (skipping ${skippedSiblings} queued sibling(s)) and terminating...`
+        );
         await tenant.terminateLease(inst.name).catch(() => {});
         await sleep(4000);
         await burnUnlistedUriTokensOnTenant(tenant, wallets.tenant.address, new Set(nodes.map((n) => String(n.uriTokenId).toUpperCase())));
@@ -1437,7 +1794,7 @@ async function spinupEvernode({
         if (!primaryOk) {
           if (!inboundVerified.has(nodes[0].uriTokenId)) {
             console.warn(`    [WARN] Primary ${nodes[0].domain} not inbound reachable; re-electing`);
-            skipped.add(nodes[0].hostAddress);
+            fleetBlacklist.skipAddress(nodes[0].hostAddress, 'primary_inbound_unreachable');
             await tenant.terminateLease(nodes[0].uriTokenId).catch(() => {});
             await tenant.terminateLease(nodeRec.uriTokenId).catch(() => {});
             removeUsed(nodes[0]);
@@ -1447,7 +1804,7 @@ async function spinupEvernode({
             await burnUnlistedUriTokensOnTenant(tenant, wallets.tenant.address, new Set());
             continue;
           }
-          skipped.add(host.address);
+          fleetBlacklist.skipAddress(host.address, 'peer_mesh_unreachable');
           await tenant.terminateLease(nodeRec.uriTokenId).catch(() => {});
           await sleep(4500);
           await burnUnlistedUriTokensOnTenant(tenant, wallets.tenant.address, new Set(nodes.map((n) => String(n.uriTokenId).toUpperCase())));
@@ -1830,6 +2187,12 @@ module.exports = {
   QUORUM_PROFILES,
   resolveQuorumProfile,
   computeQuorumSecurityPosture,
+  extractRegistrableDomain,
+  createFleetDiscoveryBlacklist,
+  inferCandidateSashimonoUserPorts,
+  probeTlsTrustState,
+  probeCandidatePreLeaseTls,
+  handlePostLeaseVerificationResult,
   spinupEvernode,
   retireOperatorXahauVault,
   runAutonomousJitSolver,
