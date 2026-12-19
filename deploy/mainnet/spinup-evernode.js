@@ -840,6 +840,10 @@ async function runAutonomousJitSolver({
       router,
       peerUrls: quotePeerUrls,
       clusterId: cluster.clusterId || null,
+      chainStateProvider,
+      wallets: solverWallets,
+      config: mainnetCfg,
+      requireSpendableInventory: true,
       minEdgeBps: 0,
       logger: (msg) => console.log(`  [quote-responder] ${msg}`),
     });

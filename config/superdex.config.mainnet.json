@@ -7,6 +7,8 @@
   "xmrNetwork": "mainnet",
   "adaNetwork": "mainnet",
   "enableJitRfq": true,
+  "requireExecutableSolverQuote": true,
+  "maxExecutableQuoteSlippageBps": 500,
   "rfqProtocolFeeBps": 25,
   "rfqSolverBondAtomic": "0",
   "rfqDefaultTtlRounds": 350,

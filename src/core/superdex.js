@@ -2437,6 +2437,22 @@ function processRound(prevState, config, round) {
             BigInt(input.minOut || 0) > 0n
           ) {
             const amtIn = toBigInt(input.amountIn, 'swapAmountIn');
+            let solverQuoteMeta = null;
+            if (config.requireExecutableSolverQuote === true && !input.solverQuote) {
+              throw new Error('executable_solver_quote_required');
+            }
+            if (input.solverQuote) {
+              const qCheck = verifySignedExecutableSolverQuote(state, config, input.solverQuote, {
+                inputAsset: String(input.inputAsset || '').trim().toUpperCase(),
+                outputAsset: String(input.outputAsset || '').trim().toUpperCase(),
+                amountIn: amtIn,
+                minAmountOut: toBigInt(input.minOut, 'swapMinOut'),
+                activateXahAccount: Boolean(input.activateXahAccount),
+                nowMs: round.timestampMs || state.lastTimestampMs || 0,
+              });
+              if (!qCheck.ok) throw new Error(qCheck.error);
+              solverQuoteMeta = qCheck;
+            }
             const rfqRes = enqueueRfqIntent(state, config, outputs, {
               trader: input.trader,
               inputAsset: input.inputAsset,
@@ -2449,6 +2465,7 @@ function processRound(prevState, config, round) {
               fundedFromVault: false,
               reason: `jit_swap_fallback_${res.error || 'insufficient_liquidity'}`,
               activateXahAccount: Boolean(input.activateXahAccount),
+              solverQuoteMeta,
             });
             if (rfqRes.ok) {
               try {

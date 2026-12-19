@@ -3616,4 +3616,337 @@ describe('Universal 10-Chain / 16-Asset Zero-Prefund JIT Liquidity Aggregator', 
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('Mainnet config enables requireExecutableSolverQuote=true and blocks unsigned create_rfq_intent & swap RFQ fallback', () => {
+    const {
+      generateTraderIdentity,
+      signSuperDexAction,
+      signExecutableSolverQuote,
+    } = require('../sdk/superdex-client');
+    const { createInitialState, processRound } = require('../src/core/superdex');
+    const { generateMoneroStandardWallet } = require('../src/chains/monero');
+
+    const mainnetCfg = JSON.parse(
+      fs.readFileSync(path.join(__dirname, '..', 'config', 'superdex.config.mainnet.json'), 'utf8')
+    );
+    assert.equal(mainnetCfg.requireExecutableSolverQuote, true);
+    assert.equal(mainnetCfg.maxExecutableQuoteSlippageBps, 500);
+
+    const trader = generateTraderIdentity();
+    const solver = generateTraderIdentity();
+    const state = createInitialState(mainnetCfg, { vaultAddresses: {} });
+    state.balances[trader.traderId] = { EVR: '500000000' };
+    state.vaultTotals.EVR = '500000000';
+    const destXmr = generateMoneroStandardWallet().address;
+    const roundTs = 1_750_100_000_000;
+
+    // 1. Direct create_rfq_intent without solverQuote MUST fail under mainnet config
+    const rCreateNoQuote = processRound(state, mainnetCfg, {
+      lclSeqNo: 1,
+      timestampMs: roundTs,
+      observations: [],
+      userInputs: [
+        signSuperDexAction(
+          {
+            action: 'create_rfq_intent',
+            trader: trader.traderId,
+            nonce: 1,
+            inputAsset: 'EVR',
+            amountIn: '100000000',
+            outputAsset: 'XMR',
+            destChain: 'XMR',
+            destAddr: destXmr,
+            minAmountOut: '38000000000',
+          },
+          trader.secretKeyHex
+        ),
+      ],
+    });
+    const rejCreate = rCreateNoQuote.outputs.find((o) => o.type === 'action_rejected');
+    assert.ok(rejCreate);
+    assert.equal(rejCreate.error, 'executable_solver_quote_required');
+
+    // 2. action='swap' with allowRfqFallback=true without solverQuote MUST NOT bypass requireExecutableSolverQuote
+    const rSwapFallbackNoQuote = processRound(rCreateNoQuote.state, mainnetCfg, {
+      lclSeqNo: 2,
+      timestampMs: roundTs,
+      observations: [],
+      userInputs: [
+        signSuperDexAction(
+          {
+            action: 'swap',
+            trader: trader.traderId,
+            nonce: 2,
+            inputAsset: 'EVR',
+            outputAsset: 'XMR',
+            amountIn: '100000000',
+            minOut: '38000000000',
+            allowRfqFallback: true,
+            destChain: 'XMR',
+            destAddr: destXmr,
+          },
+          trader.secretKeyHex
+        ),
+      ],
+    });
+    const rejSwapFallback = rSwapFallbackNoQuote.outputs.find((o) => o.type === 'action_rejected');
+    assert.ok(rejSwapFallback);
+    assert.equal(rejSwapFallback.error, 'executable_solver_quote_required');
+
+    // 3. Signed solverQuote on swap RFQ fallback succeeds and binds quoteId/quotedSolver on consensus intent
+    const validQuote = signExecutableSolverQuote(
+      {
+        clusterId: mainnetCfg.clusterId,
+        inputAsset: 'EVR',
+        outputAsset: 'XMR',
+        amountInAtomic: '100000000',
+        guaranteedOutAtomic: '38500000000',
+        venue: 'bitrue_l2+kraken_l2',
+        route: ['EVR', 'USD', 'XMR'],
+        issuedAtMs: roundTs - 2_000,
+        ttlMs: 45_000,
+      },
+      solver.secretKeyHex
+    );
+    const rSwapFallbackOk = processRound(rSwapFallbackNoQuote.state, mainnetCfg, {
+      lclSeqNo: 3,
+      timestampMs: roundTs,
+      observations: [],
+      userInputs: [
+        signSuperDexAction(
+          {
+            action: 'swap',
+            trader: trader.traderId,
+            nonce: 3,
+            inputAsset: 'EVR',
+            outputAsset: 'XMR',
+            amountIn: '100000000',
+            minOut: '38307500000', // 99.5% of guaranteedOutAtomic
+            allowRfqFallback: true,
+            destChain: 'XMR',
+            destAddr: destXmr,
+            solverQuote: validQuote,
+          },
+          trader.secretKeyHex
+        ),
+      ],
+    });
+    const created = rSwapFallbackOk.outputs.find((o) => o.type === 'rfq_intent_created');
+    assert.ok(created, `Expected rfq_intent_created, got: ${JSON.stringify(rSwapFallbackOk.outputs)}`);
+    assert.equal(created.quoteId, validQuote.quoteId);
+    assert.equal(created.quotedSolver, solver.traderId);
+    assert.equal(rSwapFallbackOk.state.rfqIntents[created.intentId].quotedAmountOut, '38500000000');
+  });
+
+  it('SolverQuoteResponder checks live spendable inventory (unlocked XMR & free XAH+EVR) and soft-reserves quoted amounts for quote TTL', async () => {
+    const {
+      generateTraderIdentity,
+      verifyExecutableSolverQuote,
+    } = require('../sdk/superdex-client');
+    const { SolverQuoteResponder } = require('../sdk/solver-federation');
+    const { SolverChainStateProvider } = require('../sdk/keeper');
+    const { generateMoneroStandardWallet } = require('../src/chains/monero');
+
+    const mainnetCfg = JSON.parse(
+      fs.readFileSync(path.join(__dirname, '..', 'config', 'superdex.config.mainnet.json'), 'utf8')
+    );
+    const solverId = generateTraderIdentity();
+    const xmrWallet = generateMoneroStandardWallet();
+    const xahSolverAddr = 'rSolverXahInventoryTest11111111111';
+
+    let clockMs = 1_750_200_000_000;
+    let mockUnlockedXmr = 1_000_000_000_000n; // 1.0 XMR unlocked
+    let mockXahBalanceDrops = 2_500_000n;     // 2.50 XAH total (with OwnerCount=2 -> 1.45 XAH reserve -> 1.05 XAH free)
+    let mockEvrBalanceStr = '500.000000';     // 500 EVR
+
+    const chainStateProvider = new SolverChainStateProvider({
+      config: mainnetCfg,
+      wallets: {
+        XMR: xmrWallet,
+        XAH: { address: xahSolverAddr },
+      },
+      xmrOutputsProvider: async () => ({ spendableAtomic: mockUnlockedXmr.toString() }),
+      httpReq: async (_url, opts) => {
+        const reqBody = JSON.parse(opts.body || '{}');
+        if (reqBody.method === 'account_info') {
+          return {
+            statusCode: 200,
+            text: JSON.stringify({
+              result: {
+                account_data: {
+                  Account: xahSolverAddr,
+                  Balance: mockXahBalanceDrops.toString(),
+                  OwnerCount: 2, // reserve = 1_050_000 + 2 * 200_000 = 1_450_000 drops (1.45 XAH)
+                },
+              },
+            }),
+          };
+        }
+        if (reqBody.method === 'account_lines') {
+          return {
+            statusCode: 200,
+            text: JSON.stringify({
+              result: {
+                lines: [
+                  {
+                    account: mainnetCfg.assets.EVR.issuer,
+                    currency: 'EVR',
+                    balance: mockEvrBalanceStr,
+                  },
+                ],
+              },
+            }),
+          };
+        }
+        return { statusCode: 404, text: '{}' };
+      },
+    });
+
+    const mockRouter = {
+      config: mainnetCfg,
+      async quoteBestRoute({ inputAsset, outputAsset }) {
+        if (inputAsset === 'EVR' && outputAsset === 'XMR') {
+          return {
+            ok: true,
+            best: {
+              venue: 'bitrue_l2+kraken_l2',
+              route: ['EVR', 'USD', 'XMR'],
+              amountOutAtomic: 600_000_000_000n,    // 0.60 XMR
+              netSolverOutAtomic: 600_000_000_000n,
+            },
+          };
+        }
+        if (inputAsset === 'XMR' && outputAsset === 'EVR') {
+          return {
+            ok: true,
+            best: {
+              venue: 'kraken_l2+bitrue_l2',
+              route: ['XMR', 'USD', 'EVR'],
+              amountOutAtomic: 30_000_000n,    // 30 EVR gross
+              netSolverOutAtomic: 30_000_000n,
+            },
+          };
+        }
+        if (inputAsset === 'XAH' && outputAsset === 'EVR') {
+          return {
+            ok: true,
+            best: {
+              venue: 'xahau_dex',
+              route: ['XAH', 'EVR'],
+              amountOutAtomic: 250_000n, // 1 XAH = 0.25 EVR
+              netSolverOutAtomic: 250_000n,
+            },
+          };
+        }
+        return { ok: false, error: 'unsupported' };
+      },
+    };
+
+    const responder = new SolverQuoteResponder({
+      secretKeyHex: solverId.secretKeyHex,
+      router: mockRouter,
+      clusterId: mainnetCfg.clusterId,
+      chainStateProvider,
+      wallets: { XMR: xmrWallet, XAH: { address: xahSolverAddr } },
+      config: mainnetCfg,
+      minEdgeBps: 0,
+      quoteTtlMs: 30_000,
+      inventoryCacheTtlMs: 0,
+      nowFn: () => clockMs,
+    });
+
+    // --- Part A: Unlocked XMR + Concurrent Check-and-Reserve + TTL Expiry ---
+    // With 1.0 XMR unlocked, 2 concurrent 0.60 XMR quote requests must ONLY sign 1 (zero double-commit!)
+    const [qXmrA, qXmrB] = await Promise.all([
+      responder.quoteAndSignRequest({
+        inputAsset: 'EVR',
+        outputAsset: 'XMR',
+        amountInAtomic: '1500000000',
+      }),
+      responder.quoteAndSignRequest({
+        inputAsset: 'EVR',
+        outputAsset: 'XMR',
+        amountInAtomic: '1500000000',
+      }),
+    ]);
+    const signedXmrQuotes = [qXmrA, qXmrB].filter(Boolean);
+    assert.equal(signedXmrQuotes.length, 1, 'Exactly 1 of 2 concurrent 0.60 XMR quotes should succeed against 1.0 XMR unlocked');
+    const firstXmrQuote = signedXmrQuotes[0];
+    assert.equal(
+      verifyExecutableSolverQuote(firstXmrQuote, { nowMs: clockMs + 1000 }).ok,
+      true
+    );
+    // Soft-reservation includes guaranteedOut (0.60 XMR) + XMR delivery fee buffer (0.00006 XMR)
+    assert.equal(responder.getReservedAtomic('XMR', clockMs), 600_060_000_000n);
+
+    // Advance clock past quoteTtlMs (30s): reservation expires automatically and next 0.60 XMR quote succeeds
+    clockMs += 31_000;
+    assert.equal(responder.getReservedAtomic('XMR', clockMs), 0n);
+    const qXmrAfterExpiry = await responder.quoteAndSignRequest({
+      inputAsset: 'EVR',
+      outputAsset: 'XMR',
+      amountInAtomic: '1500000000',
+    });
+    assert.ok(qXmrAfterExpiry, 'Expected new XMR quote to succeed after prior TTL reservation expired');
+    responder.releaseReservation(qXmrAfterExpiry.quoteId);
+    assert.equal(responder.getReservedAtomic('XMR', clockMs), 0n);
+
+    // --- Part B: Free XAH + EVR check for XLS-55d Remit activation ---
+    // Currently XAH total = 2.50 XAH, OwnerCount = 2 -> reserve = 1.45 XAH -> free XAH = 1.05 XAH (< 1.715 XAH needed for Remit!)
+    const qRemitNoFreeXah = await responder.quoteAndSignRequest({
+      inputAsset: 'XMR',
+      outputAsset: 'EVR',
+      amountInAtomic: '12000000000',
+      activateXahAccount: true,
+    });
+    assert.equal(qRemitNoFreeXah, null, 'Must refuse EVR+XAH Remit quote when free XAH above reserve < 1.715 XAH');
+
+    // Raise XAH balance to 3.50 XAH (free = 2.05 XAH > 1.715 XAH) and set EVR balance to 40 EVR
+    mockXahBalanceDrops = 3_500_000n;
+    mockEvrBalanceStr = '40.000000';
+    const qRemit1 = await responder.quoteAndSignRequest({
+      inputAsset: 'XMR',
+      outputAsset: 'EVR',
+      amountInAtomic: '12000000000',
+      activateXahAccount: true,
+    });
+    assert.ok(qRemit1, 'Expected EVR+XAH Remit quote to succeed when free XAH >= 1.715 XAH and EVR covers output');
+    assert.equal(qRemit1.activateXahAccount, true);
+    assert.equal(responder.getReservedAtomic('XAH', clockMs), 1_715_000n);
+    assert.equal(responder.getReservedAtomic('EVR', clockMs), BigInt(qRemit1.guaranteedOutAtomic));
+
+    // A second overlapping EVR+XAH Remit quote must be blocked (only 0.335 XAH free unreserved + ~10.4 EVR unreserved)
+    const qRemit2Blocked = await responder.quoteAndSignRequest({
+      inputAsset: 'XMR',
+      outputAsset: 'EVR',
+      amountInAtomic: '12000000000',
+      activateXahAccount: true,
+    });
+    assert.equal(qRemit2Blocked, null, 'Second overlapping Remit quote must fail due to active XAH+EVR soft-reservation');
+
+    // Releasing the first reservation frees both XAH and EVR immediately
+    assert.equal(responder.releaseReservation(qRemit1.quoteId), true);
+    assert.equal(responder.getReservedAtomic('XAH', clockMs), 0n);
+    assert.equal(responder.getReservedAtomic('EVR', clockMs), 0n);
+    const qRemitAfterRelease = await responder.quoteAndSignRequest({
+      inputAsset: 'XMR',
+      outputAsset: 'EVR',
+      amountInAtomic: '12000000000',
+      activateXahAccount: true,
+    });
+    assert.ok(qRemitAfterRelease, 'Expected Remit quote to succeed after releasing prior reservation');
+
+    // Fail-closed guard: requireSpendableInventory=true without any provider refuses to sign
+    const failClosedResponder = new SolverQuoteResponder({
+      secretKeyHex: solverId.secretKeyHex,
+      router: mockRouter,
+      requireSpendableInventory: true,
+    });
+    const refused = await failClosedResponder.quoteAndSignRequest({
+      inputAsset: 'EVR',
+      outputAsset: 'XMR',
+      amountInAtomic: '1500000000',
+    });
+    assert.equal(refused, null, 'Must fail closed when requireSpendableInventory=true without chainStateProvider');
+  });
 });

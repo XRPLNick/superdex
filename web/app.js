@@ -5503,7 +5503,12 @@
           minOut: quote.minOut.toString(),
           slices: quote.slices,
           ...(quote.minOut > 0n && quote.slices <= 1
-            ? { allowRfqFallback: true, destChain: toMeta.chain, destAddr }
+            ? {
+                allowRfqFallback: true,
+                destChain: toMeta.chain,
+                destAddr,
+                ...(quote.solverQuote ? { solverQuote: quote.solverQuote } : {}),
+              }
             : {}),
         };
 

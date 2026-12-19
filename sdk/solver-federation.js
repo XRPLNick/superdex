@@ -33,6 +33,31 @@ const { httpRequest } = require('../src/bridge/rpc-adapters');
 
 const BPS_DENOM = 10000n;
 
+const DEFAULT_QUOTE_FEE_BUFFER_BY_ASSET = {
+  XMR: 60_000_000n,
+  XAH: 15_000n,
+  XRP: 15_000n,
+  BTC: 3_000n,
+  LTC: 10_000n,
+  ZEC: 10_000n,
+  DASH: 10_000n,
+  SOL: 15_000n,
+  ADA: 250_000n,
+  ALGO: 2_000n,
+  NEAR: 100_000n,
+  XLM: 10_000n,
+};
+
+const ASSET_DEFAULT_CHAIN = {
+  EVR: 'XAH',
+  RLUSD: 'XRP',
+  USDC_XRP: 'XRP',
+  USDC_SOL: 'SOL',
+  EURC_SOL: 'SOL',
+  USDC_XLM: 'XLM',
+  USDC_ALGO: 'ALGO',
+};
+
 function signFederationAnnouncement(payload = {}, secretKeyHex) {
   const id = deriveTraderIdentity(secretKeyHex);
   const body = {
@@ -207,6 +232,11 @@ class FederatedSolverMesh {
         ...this.peerUrls,
       ],
       httpClient: this.httpClient,
+      chainStateProvider: this.chainStateProvider,
+      wallets: this.wallets,
+      solverSourceAddresses: this._allSolverAddresses(),
+      config: this.router?.config || null,
+      deliveryFeeBufferByAsset: this.deliveryFeeBufferByAsset,
       minEdgeBps: Number(this.minEdgeBps),
       maxIntentAtomicByAsset: this.maxIntentAtomicByAsset,
       logger: this.logger,
@@ -607,6 +637,9 @@ class FederatedSolverMesh {
       if (delivery.senderAccountId) claimPayload.senderAccountId = delivery.senderAccountId;
 
       const submitRes = await this._submitCluster(client, clusterKey, claimPayload);
+      if (intent.quoteId && this.quoteResponder) {
+        this.quoteResponder.releaseReservation(intent.quoteId);
+      }
       this.logger(
         `[federation-mesh] Delivered ${intent.id} on ${clusterKey} (${intent.inputAsset}->${intent.outputAsset}) via ${best.venue} tx=${delivery.txid}`
       );
@@ -664,12 +697,22 @@ class SolverQuoteResponder {
     peerUrls = [],
     clusterId = null,
     httpClient = httpRequest,
+    chainStateProvider = null,
+    inventoryProvider = null,
+    wallets = {},
+    solverSourceAddresses = {},
+    config = null,
+    deliveryFeeBufferByAsset = {},
+    xahActivationDrops = 1_700_000n,
+    inventoryCacheTtlMs = 1500,
+    requireSpendableInventory = undefined,
     quoteTtlMs = 45_000,
     minEdgeBps = 15,
     maxIntentAtomicByAsset = {},
     waitMs = 3500,
     maxIssuedQuotes = 256,
     routeCacheTtlMs = 2000,
+    nowFn = () => Date.now(),
     logger = () => {},
   } = {}) {
     if (!secretKeyHex) throw new Error('SolverQuoteResponder requires secretKeyHex');
@@ -681,20 +724,151 @@ class SolverQuoteResponder {
     this.router = router;
     this.clusterId = clusterId || null;
     this.httpClient = httpClient;
+    this.chainStateProvider = chainStateProvider || null;
+    this.inventoryProvider = typeof inventoryProvider === 'function' ? inventoryProvider : null;
+    this.wallets = resolveMeshSolverWallets(wallets);
+    this.solverSourceAddresses = { ...solverSourceAddresses };
+    this.config = config || router?.config || null;
+    this.deliveryFeeBufferByAsset = { ...deliveryFeeBufferByAsset };
+    this.xahActivationDrops = BigInt(xahActivationDrops ?? 1_700_000n);
+    this.inventoryCacheTtlMs = Math.max(0, Number(inventoryCacheTtlMs ?? 1500));
+    this.requireSpendableInventory = requireSpendableInventory !== undefined
+      ? Boolean(requireSpendableInventory)
+      : Boolean(this.chainStateProvider || this.inventoryProvider);
     this.quoteTtlMs = Math.max(5_000, Math.min(300_000, Number(quoteTtlMs || 45_000)));
     this.minEdgeBps = Math.max(0, Math.min(5000, Number(minEdgeBps ?? 15)));
     this.maxIntentAtomicByAsset = { ...maxIntentAtomicByAsset };
     this.waitMs = Math.max(250, Math.min(5000, Number(waitMs || 3500)));
     this.maxIssuedQuotes = Math.max(16, Number(maxIssuedQuotes || 256));
     this.routeCacheTtlMs = Math.max(0, Number(routeCacheTtlMs ?? 2000));
+    this.nowFn = typeof nowFn === 'function' ? nowFn : () => Date.now();
     this.logger = logger;
 
     this.issuedQuotes = new Map();
+    this.activeReservations = new Map();
+    this._inventoryCache = new Map();
     this._routeCache = new Map();
+    this._reserveLock = Promise.resolve();
     this._peerUrls = new Set();
     this._activeLoops = new Map();
     this._running = false;
     this.setPeerUrls(peerUrls);
+  }
+
+  _withReserveLock(fn) {
+    const run = this._reserveLock.then(fn, fn);
+    this._reserveLock = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  _chainForAsset(asset) {
+    const up = String(asset || '').trim().toUpperCase();
+    return String(this.config?.assets?.[up]?.chain || ASSET_DEFAULT_CHAIN[up] || up).toUpperCase();
+  }
+
+  _sourceAddressForChain(chain) {
+    const c = String(chain || '').trim().toUpperCase();
+    return this.solverSourceAddresses[c] || this.wallets[c]?.address || this.wallets[c]?.account || null;
+  }
+
+  pruneExpiredReservations(nowMs = this.nowFn()) {
+    const refNow = Number(nowMs);
+    for (const [qId, rec] of this.activeReservations.entries()) {
+      if (!rec || Number(rec.expiresAtMs || 0) <= refNow) {
+        this.activeReservations.delete(qId);
+      }
+    }
+  }
+
+  getReservedAtomic(asset, nowMs = this.nowFn()) {
+    this.pruneExpiredReservations(nowMs);
+    const up = String(asset || '').trim().toUpperCase();
+    let total = 0n;
+    for (const rec of this.activeReservations.values()) {
+      const v = rec?.amountsByAsset?.[up];
+      if (v !== undefined && v !== null) total += BigInt(v);
+    }
+    return total;
+  }
+
+  getReservationSummary(nowMs = this.nowFn()) {
+    this.pruneExpiredReservations(nowMs);
+    const reservedByAsset = {};
+    for (const rec of this.activeReservations.values()) {
+      for (const [asset, amtStr] of Object.entries(rec.amountsByAsset || {})) {
+        reservedByAsset[asset] = (BigInt(reservedByAsset[asset] || '0') + BigInt(amtStr || '0')).toString();
+      }
+    }
+    return {
+      activeQuotesCount: this.activeReservations.size,
+      reservedByAsset,
+    };
+  }
+
+  releaseReservation(quoteId) {
+    const rec = this.activeReservations.get(quoteId);
+    if (!rec) return false;
+    this.activeReservations.delete(quoteId);
+    for (const asset of Object.keys(rec.amountsByAsset || {})) {
+      this._inventoryCache.delete(asset);
+    }
+    return true;
+  }
+
+  computeRequiredInventory({ outputAsset, guaranteedOutAtomic, activateXahAccount = false }) {
+    const outUp = String(outputAsset || '').trim().toUpperCase();
+    const outBig = BigInt(guaranteedOutAtomic);
+    const feeBuf = BigInt(
+      this.deliveryFeeBufferByAsset[outUp] !== undefined
+        ? this.deliveryFeeBufferByAsset[outUp]
+        : (DEFAULT_QUOTE_FEE_BUFFER_BY_ASSET[outUp] ?? 0n)
+    );
+    const required = { [outUp]: outBig + feeBuf };
+
+    if (outUp === 'EVR') {
+      const xahGasBuf = BigInt(
+        this.deliveryFeeBufferByAsset.XAH !== undefined
+          ? this.deliveryFeeBufferByAsset.XAH
+          : (DEFAULT_QUOTE_FEE_BUFFER_BY_ASSET.XAH ?? 15_000n)
+      );
+      const xahNeeded = (activateXahAccount ? this.xahActivationDrops : 0n) + xahGasBuf;
+      required.XAH = (required.XAH || 0n) + xahNeeded;
+    }
+    return required;
+  }
+
+  async _fetchLiveSpendableAtomic(asset, nowMs) {
+    const up = String(asset || '').trim().toUpperCase();
+    const chain = this._chainForAsset(up);
+    const address = this._sourceAddressForChain(chain);
+    const cached = this._inventoryCache.get(up);
+    if (cached && this.inventoryCacheTtlMs > 0 && nowMs - cached.atMs < this.inventoryCacheTtlMs) {
+      return cached.spendableAtomic;
+    }
+    let rawVal = 0n;
+    try {
+      if (this.inventoryProvider) {
+        rawVal = await this.inventoryProvider({ asset: up, chain, address });
+      } else if (this.chainStateProvider && typeof this.chainStateProvider.fetchAssetBalance === 'function') {
+        rawVal = await this.chainStateProvider.fetchAssetBalance({ asset: up, address });
+      } else {
+        return 0n;
+      }
+    } catch (err) {
+      this.logger(`[quote-responder] Live spendable balance check failed for ${up}: ${err?.message || err}`);
+      return 0n;
+    }
+    let spendableAtomic = 0n;
+    try {
+      const parsed = BigInt(rawVal ?? 0n);
+      spendableAtomic = parsed > 0n ? parsed : 0n;
+    } catch {
+      spendableAtomic = 0n;
+    }
+    if (this.inventoryCacheTtlMs > 0) {
+      this._inventoryCache.set(up, { atMs: nowMs, spendableAtomic });
+    }
+    return spendableAtomic;
   }
 
   setPeerUrls(urls = []) {
@@ -728,11 +902,11 @@ class SolverQuoteResponder {
 
     const wantActivateXah = Boolean(reqObj.activateXahAccount && outputAsset === 'EVR');
     const cacheKey = `${inputAsset}:${outputAsset}:${amountInBig.toString()}:${wantActivateXah ? '1' : '0'}`;
-    const now = Date.now();
+    const routeCheckNow = Number(this.nowFn());
     let bestQuoteData = null;
 
     const cached = this._routeCache.get(cacheKey);
-    if (cached && this.routeCacheTtlMs > 0 && now - cached.atMs < this.routeCacheTtlMs) {
+    if (cached && this.routeCacheTtlMs > 0 && routeCheckNow - cached.atMs < this.routeCacheTtlMs) {
       bestQuoteData = cached.data;
     } else {
       const quoteRes = await this.router.quoteBestRoute({
@@ -785,31 +959,82 @@ class SolverQuoteResponder {
           const oldestKey = this._routeCache.keys().next().value;
           if (oldestKey) this._routeCache.delete(oldestKey);
         }
-        this._routeCache.set(cacheKey, { atMs: now, data: bestQuoteData });
+        this._routeCache.set(cacheKey, { atMs: routeCheckNow, data: bestQuoteData });
       }
     }
 
-    const signed = signExecutableSolverQuote(
-      {
-        clusterId: clusterId || reqObj.clusterId || this.clusterId || null,
-        inputAsset,
-        outputAsset,
-        amountInAtomic: amountInBig.toString(),
-        guaranteedOutAtomic: bestQuoteData.guaranteedOutAtomic,
-        activateXahAccount: wantActivateXah,
-        venue: bestQuoteData.venue,
-        route: bestQuoteData.route,
-        ttlMs: this.quoteTtlMs,
-      },
-      this.secretKeyHex
-    );
+    return this._withReserveLock(async () => {
+      const nowMs = Number(this.nowFn());
+      this.pruneExpiredReservations(nowMs);
 
-    if (this.issuedQuotes.size >= this.maxIssuedQuotes) {
-      const oldestId = this.issuedQuotes.keys().next().value;
-      if (oldestId) this.issuedQuotes.delete(oldestId);
-    }
-    this.issuedQuotes.set(signed.quoteId, signed);
-    return signed;
+      let requiredByAsset = null;
+      if (this.requireSpendableInventory) {
+        if (!this.inventoryProvider && !this.chainStateProvider) {
+          this.logger('[quote-responder] Refusing to sign quote: requireSpendableInventory=true without inventory/chainStateProvider');
+          return null;
+        }
+        if (this.activeReservations.size >= this.maxIssuedQuotes) {
+          this.logger('[quote-responder] Refusing to sign quote: active soft-reservation cap reached');
+          return null;
+        }
+        requiredByAsset = this.computeRequiredInventory({
+          outputAsset,
+          guaranteedOutAtomic: bestQuoteData.guaranteedOutAtomic,
+          activateXahAccount: wantActivateXah,
+        });
+        for (const [asset, neededBig] of Object.entries(requiredByAsset)) {
+          const liveSpendable = await this._fetchLiveSpendableAtomic(asset, nowMs);
+          const reservedBig = this.getReservedAtomic(asset, nowMs);
+          const netFreeBig = liveSpendable > reservedBig ? (liveSpendable - reservedBig) : 0n;
+          if (netFreeBig < neededBig) {
+            this.logger(
+              `[quote-responder] Insufficient spendable ${asset} for ${inputAsset}->${outputAsset} quote ` +
+              `(free=${netFreeBig}, needed=${neededBig}, live=${liveSpendable}, reserved=${reservedBig})`
+            );
+            return null;
+          }
+        }
+      }
+
+      const signed = signExecutableSolverQuote(
+        {
+          clusterId: clusterId || reqObj.clusterId || this.clusterId || null,
+          inputAsset,
+          outputAsset,
+          amountInAtomic: amountInBig.toString(),
+          guaranteedOutAtomic: bestQuoteData.guaranteedOutAtomic,
+          activateXahAccount: wantActivateXah,
+          venue: bestQuoteData.venue,
+          route: bestQuoteData.route,
+          issuedAtMs: nowMs,
+          expiresAtMs: nowMs + this.quoteTtlMs,
+          ttlMs: this.quoteTtlMs,
+        },
+        this.secretKeyHex
+      );
+
+      if (this.requireSpendableInventory && requiredByAsset) {
+        const amountsByAsset = {};
+        for (const [asset, amtBig] of Object.entries(requiredByAsset)) {
+          amountsByAsset[asset] = amtBig.toString();
+        }
+        this.activeReservations.set(signed.quoteId, {
+          quoteId: signed.quoteId,
+          createdAtMs: nowMs,
+          expiresAtMs: signed.expiresAtMs,
+          inputAsset,
+          outputAsset,
+          amountsByAsset,
+        });
+      }
+
+      if (this.issuedQuotes.size >= this.maxIssuedQuotes) {
+        const oldestId = this.issuedQuotes.keys().next().value;
+        if (oldestId) this.issuedQuotes.delete(oldestId);
+      }
+      this.issuedQuotes.set(signed.quoteId, signed);
+      return signed;
+    });
   }
 
   async pollPeerOnce(peerBase) {
@@ -828,8 +1053,9 @@ class SolverQuoteResponder {
     const requests = Array.isArray(data?.requests) ? data.requests : [];
     let answered = 0;
     for (const reqObj of requests) {
+      let signed = null;
       try {
-        const signed = await this.quoteAndSignRequest(reqObj, { clusterId: reqObj.clusterId || null });
+        signed = await this.quoteAndSignRequest(reqObj, { clusterId: reqObj.clusterId || null });
         if (!signed) continue;
         const postRes = await this.httpClient(`${base}/api/federation/quote-response`, {
           method: 'POST',
@@ -839,8 +1065,11 @@ class SolverQuoteResponder {
         });
         if (postRes.statusCode >= 200 && postRes.statusCode < 300) {
           answered += 1;
+        } else {
+          this.releaseReservation(signed.quoteId);
         }
       } catch (err) {
+        if (signed?.quoteId) this.releaseReservation(signed.quoteId);
         this.logger(`[quote-responder] Request ${reqObj?.requestId || '?'} warning: ${err?.message || err}`);
       }
     }
