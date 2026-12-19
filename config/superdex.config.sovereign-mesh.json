@@ -1,7 +1,7 @@
 {
   "clusterId": "superdex-sovereign-mesh-v1",
-  "quorumThreshold": 5,
-  "quorumSize": 7,
+  "quorumThreshold": 7,
+  "quorumSize": 10,
   "btcNetwork": "mainnet",
   "ltcNetwork": "mainnet",
   "xmrNetwork": "mainnet",

@@ -2793,21 +2793,24 @@ describe('Universal 10-Chain / 16-Asset Zero-Prefund JIT Liquidity Aggregator', 
     assert.ok(remitBuilt.rawHex.toUpperCase().includes('400000000007A120'));
   });
 
-  it('defaults to 4-of-5 production BFT quorum, supports sovereign 5-of-7 profiles & evaluates ASN fault-tolerance posture', () => {
+  it('defaults to 7-of-10 production BFT quorum, supports 5-of-7/4-of-5/3-of-4/2-of-2 profiles & evaluates ASN fault-tolerance posture', () => {
     const { resolveQuorumProfile, computeQuorumSecurityPosture } = require('../deploy/mainnet/spinup-evernode');
     const { parseSuperdexCli } = require('../scripts/superdex');
 
-    // Default production profile is 4-of-5 (f=1 fault tolerance, 4-ASN collusion bound)
+    // Default production profile is 7-of-10 (f=3 fault tolerance, 7-ASN collusion bound)
     const defProf = resolveQuorumProfile();
     assert.equal(defProf.profile, 'production');
-    assert.equal(defProf.clusterSize, 5);
-    assert.equal(defProf.quorumThreshold, 4);
-    assert.equal(defProf.hpThresholdPct, 80);
+    assert.equal(defProf.clusterSize, 10);
+    assert.equal(defProf.quorumThreshold, 7);
+    assert.equal(defProf.hpThresholdPct, 70);
 
-    // Sovereign 5-of-7 (f=2), Standard 3-of-4 (f=1), Canary 2-of-2 (f=0)
+    // Sovereign 5-of-7 (f=2), Compact 4-of-5 (f=1), Standard 3-of-4 (f=1), Canary 2-of-2 (f=0)
     const sov = resolveQuorumProfile({ quorumProfile: 'sovereign' });
     assert.equal(sov.clusterSize, 7);
     assert.equal(sov.quorumThreshold, 5);
+    const cmp = resolveQuorumProfile({ quorumProfile: 'compact' });
+    assert.equal(cmp.clusterSize, 5);
+    assert.equal(cmp.quorumThreshold, 4);
     const std = resolveQuorumProfile({ quorumProfile: 'standard' });
     assert.equal(std.clusterSize, 4);
     assert.equal(std.quorumThreshold, 3);
@@ -2815,7 +2818,15 @@ describe('Universal 10-Chain / 16-Asset Zero-Prefund JIT Liquidity Aggregator', 
     assert.equal(can.clusterSize, 2);
     assert.equal(can.quorumThreshold, 2);
 
-    // Security posture distinguishes canary (0 crash tolerance) from 4-of-5 & 5-of-7
+    // Explicit replicas up to 15 (e.g. 10 -> 7-of-10, 15 -> 11-of-15)
+    const r10 = resolveQuorumProfile({ replicas: 10 });
+    assert.equal(r10.clusterSize, 10);
+    assert.equal(r10.quorumThreshold, 7);
+    const r15 = resolveQuorumProfile({ replicas: 15 });
+    assert.equal(r15.clusterSize, 15);
+    assert.equal(r15.quorumThreshold, 11);
+
+    // Security posture distinguishes canary (0 crash tolerance) from 5-of-7 (f=2) & 7-of-10 (f=3)
     const pCanary = computeQuorumSecurityPosture({
       quorumSize: 2,
       quorumThreshold: 2,
@@ -2824,32 +2835,34 @@ describe('Universal 10-Chain / 16-Asset Zero-Prefund JIT Liquidity Aggregator', 
     assert.equal(pCanary.productionGrade, false);
     assert.equal(pCanary.crashFaultTolerance, 0);
     assert.equal(pCanary.byzantineFaultTolerance, 0);
-    assert.ok(pCanary.recommendation.includes('4-of-5'));
-
-    const pProd = computeQuorumSecurityPosture({
-      quorumSize: 5,
-      quorumThreshold: 4,
-      nodes: [{ asn: 'AS1' }, { asn: 'AS2' }, { asn: 'AS3' }, { asn: 'AS4' }, { asn: 'AS5' }],
-    });
-    assert.equal(pProd.productionGrade, true);
-    assert.equal(pProd.crashFaultTolerance, 1);
-    assert.equal(pProd.byzantineFaultTolerance, 1);
-    assert.equal(pProd.uniqueAsns, 5);
+    assert.ok(pCanary.recommendation.includes('7-of-10'));
 
     const pSov = computeQuorumSecurityPosture({
       quorumSize: 7,
       quorumThreshold: 5,
-      nodes: [{ asn: 'AS1' }, { asn: 'AS2' }, { asn: 'AS3' }, { asn: 'AS4' }, { asn: 'AS5' }, { asn: 'AS6' }, { asn: 'AS7' }],
+      nodes: Array.from({ length: 7 }, (_, i) => ({ asn: `AS${i + 1}` })),
     });
+    assert.equal(pSov.productionGrade, true);
     assert.equal(pSov.byzantineFaultTolerance, 2);
     assert.equal(pSov.crashFaultTolerance, 2);
 
+    const pProd = computeQuorumSecurityPosture({
+      quorumSize: 10,
+      quorumThreshold: 7,
+      nodes: Array.from({ length: 10 }, (_, i) => ({ asn: `AS${i + 1}` })),
+    });
+    assert.equal(pProd.productionGrade, true);
+    assert.equal(pProd.tier, 'production');
+    assert.equal(pProd.crashFaultTolerance, 3);
+    assert.equal(pProd.byzantineFaultTolerance, 3);
+    assert.equal(pProd.uniqueAsns, 10);
+
     // CLI parses --quorum-profile & --federation-peers cleanly
     const cli = parseSuperdexCli([
-      'up', '--mode', 'evernode', '--quorum-profile', 'sovereign',
+      'up', '--mode', 'evernode', '--quorum-profile', 'production',
       '--federation-peers', 'https://a.evernode.info:34231,https://b.evernode.info:30333',
     ]);
-    assert.equal(cli.quorumProfile, 'sovereign');
+    assert.equal(cli.quorumProfile, 'production');
     assert.equal(cli.replicas, null);
     assert.deepEqual(cli.federationPeers, ['https://a.evernode.info:34231', 'https://b.evernode.info:30333']);
   });

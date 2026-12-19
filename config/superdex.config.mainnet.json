@@ -1,7 +1,7 @@
 {
   "clusterId": "superdex-mainnet-canary-v1",
-  "quorumThreshold": 4,
-  "quorumSize": 5,
+  "quorumThreshold": 7,
+  "quorumSize": 10,
   "btcNetwork": "mainnet",
   "ltcNetwork": "mainnet",
   "xmrNetwork": "mainnet",

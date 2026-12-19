@@ -538,15 +538,15 @@ function computeDaemonQuorumSecurity({ quorumSize = 1, quorumThreshold = 1, node
   const uniqueAsns = new Set(list.map((nd) => nd && nd.asn).filter(Boolean)).size;
   const uniqueSubnets = new Set(list.map((nd) => nd && (nd.slash16 || (nd.ip ? String(nd.ip).split('.').slice(0, 2).join('.') : null))).filter(Boolean)).size;
   const asnDiverse = list.length === 0 ? true : uniqueAsns >= Math.min(list.length, n);
-  const tier = n <= 2 ? 'canary' : (n <= 4 ? 'standard' : (n <= 6 ? 'production' : 'sovereign'));
+  const tier = n <= 2 ? 'canary' : (n <= 4 ? 'standard' : (n <= 6 ? 'compact' : (n <= 9 ? 'sovereign' : 'production')));
   const productionGrade = n >= 4 && t >= 3 && crashFaultTolerance >= 1;
   const recommendation = !productionGrade
-    ? 'Canary quorum (0 crash fault tolerance — 1 offline host halts consensus). Upgrade to 4-of-5 (--quorum-profile production) or 5-of-7 (--quorum-profile sovereign).'
-    : (n === 4
-      ? '3-of-4 Standard BFT active (f=1 fault tolerance). Upgrade to 4-of-5 or 5-of-7 for deeper ASN collusion resistance.'
+    ? 'Canary quorum (0 crash fault tolerance — 1 offline host halts consensus). Upgrade to 7-of-10 (--quorum-profile production) for production BFT.'
+    : (n >= 10
+      ? '7-of-10 Production BFT active (tolerates 3 simultaneous validator failures across 10 distinct BGP ASNs).'
       : (n >= 7
-        ? '5-of-7 Sovereign BFT active (tolerates 2 simultaneous validator failures across distinct BGP ASNs).'
-        : '4-of-5 Production BFT active (tolerates 1 validator failure with 4-ASN collusion bound).'));
+        ? '5-of-7 Sovereign BFT active (tolerates 2 simultaneous validator failures). Upgrade to 7-of-10 (--quorum-profile production) for f=3 fault tolerance.'
+        : 'Compact/Standard BFT active (f=1 fault tolerance). Upgrade to 7-of-10 (--quorum-profile production) for f=3 fault tolerance and 7-ASN collusion bound.'));
   return {
     quorumSize: n,
     quorumThreshold: t,

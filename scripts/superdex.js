@@ -53,7 +53,7 @@ function printHelp() {
     '',
     'Usage:',
     '  node scripts/superdex.js up [--mode sandbox|local|evernode] [--port 8420] [--host 127.0.0.1]',
-    '                              [--quorum-profile production|sovereign|standard|canary] [--replicas 2..7]',
+    '                              [--quorum-profile production|sovereign|compact|standard|canary] [--replicas 2..15]',
     '                              [--moments 2] [--fee-bps 25] [--federation-peers URL1,URL2,...]',
     '                              [--deploy-only] [--teardown] [--assets ALL|BTC,XMR,EVR,...]',
     '  node scripts/superdex.js operator [--port 8420] [--host 127.0.0.1]',

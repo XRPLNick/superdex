@@ -865,14 +865,14 @@ const QUORUM_PROFILES = {
     clusterSize: 4,
     quorumThreshold: 3,
     hpThresholdPct: 75,
-    label: '3-of-4 Standard BFT (f=1 fault tolerance)',
+    label: '3-of-4 Standard BFT (f=1 fault tolerance, 3-ASN collusion bound)',
   },
-  production: {
-    profile: 'production',
+  compact: {
+    profile: 'compact',
     clusterSize: 5,
     quorumThreshold: 4,
     hpThresholdPct: 80,
-    label: '4-of-5 Production BFT (f=1 fault tolerance, 4-ASN collusion bound)',
+    label: '4-of-5 Compact BFT (f=1 fault tolerance, 4-ASN collusion bound)',
   },
   sovereign: {
     profile: 'sovereign',
@@ -881,15 +881,22 @@ const QUORUM_PROFILES = {
     hpThresholdPct: 72,
     label: '5-of-7 Sovereign BFT (f=2 fault tolerance, 5-ASN collusion bound)',
   },
+  production: {
+    profile: 'production',
+    clusterSize: 10,
+    quorumThreshold: 7,
+    hpThresholdPct: 70,
+    label: '7-of-10 Production BFT (f=3 fault tolerance, 7-ASN collusion bound)',
+  },
 };
 
 function resolveQuorumProfile({ replicas = null, quorumProfile = 'production' } = {}) {
   const hasExplicitReplicas = replicas !== null && replicas !== undefined && Number.isFinite(Number(replicas)) && Number(replicas) > 0;
   if (hasExplicitReplicas) {
-    const clusterSize = Math.max(2, Math.min(7, Math.floor(Number(replicas))));
+    const clusterSize = Math.max(2, Math.min(15, Math.floor(Number(replicas))));
     const quorumThreshold = clusterSize === 2 ? 2 : Math.floor((clusterSize * 2) / 3) + 1;
     const hpThresholdPct = clusterSize === 2 ? 80 : Math.ceil((quorumThreshold / clusterSize) * 100);
-    const tier = clusterSize <= 2 ? 'canary' : (clusterSize <= 4 ? 'standard' : (clusterSize <= 6 ? 'production' : 'sovereign'));
+    const tier = clusterSize <= 2 ? 'canary' : (clusterSize <= 4 ? 'standard' : (clusterSize <= 6 ? 'compact' : (clusterSize <= 9 ? 'sovereign' : 'production')));
     return {
       profile: tier,
       clusterSize,
@@ -902,7 +909,7 @@ function resolveQuorumProfile({ replicas = null, quorumProfile = 'production' } 
   return { ...(QUORUM_PROFILES[key] || QUORUM_PROFILES.production) };
 }
 
-function computeQuorumSecurityPosture({ quorumSize = 2, quorumThreshold = 2, nodes = [] } = {}) {
+function computeQuorumSecurityPosture({ quorumSize = 10, quorumThreshold = 7, nodes = [] } = {}) {
   const n = Math.max(1, Number(quorumSize || (Array.isArray(nodes) ? nodes.length : 1) || 1));
   const t = Math.max(1, Math.min(n, Number(quorumThreshold || n)));
   const crashFaultTolerance = Math.max(0, n - t);
@@ -911,15 +918,15 @@ function computeQuorumSecurityPosture({ quorumSize = 2, quorumThreshold = 2, nod
   const uniqueAsns = new Set(list.map((nd) => nd && nd.asn).filter(Boolean)).size;
   const uniqueSubnets = new Set(list.map((nd) => nd && nd.slash16).filter(Boolean)).size;
   const asnDiverse = list.length === 0 ? true : uniqueAsns >= Math.min(list.length, n);
-  const tier = n <= 2 ? 'canary' : (n <= 4 ? 'standard' : (n <= 6 ? 'production' : 'sovereign'));
+  const tier = n <= 2 ? 'canary' : (n <= 4 ? 'standard' : (n <= 6 ? 'compact' : (n <= 9 ? 'sovereign' : 'production')));
   const productionGrade = n >= 4 && t >= 3 && crashFaultTolerance >= 1;
   const recommendation = !productionGrade
-    ? 'Canary quorum has 0 crash fault tolerance (1 offline host halts consensus). Upgrade to 4-of-5 (--quorum-profile production) or 5-of-7 (--quorum-profile sovereign) for production.'
-    : (n === 4
-      ? '3-of-4 BFT tolerates 1 offline/Byzantine validator. Consider 4-of-5 (--quorum-profile production) or 5-of-7 (--quorum-profile sovereign) for deeper ASN collusion resistance.'
+    ? 'Canary quorum has 0 crash fault tolerance (1 offline host halts consensus). Upgrade to 7-of-10 (--quorum-profile production) for production BFT.'
+    : (n >= 10
+      ? 'Production 7-of-10 BFT active (tolerates 3 simultaneous validator failures across 10 distinct BGP ASNs).'
       : (n >= 7
-        ? 'Institutional 5-of-7 Sovereign BFT active (tolerates 2 simultaneous validator failures across distinct BGP ASNs).'
-        : 'Production 4-of-5 BFT active (tolerates 1 validator failure with 4-ASN collusion bound).'));
+        ? 'Sovereign 5-of-7 BFT active (tolerates 2 simultaneous validator failures). Upgrade to 7-of-10 (--quorum-profile production) for f=3 fault tolerance.'
+        : 'Compact/Standard BFT active (f=1 fault tolerance). Upgrade to 7-of-10 (--quorum-profile production) for f=3 fault tolerance and 7-ASN collusion bound.'));
   return {
     quorumSize: n,
     quorumThreshold: t,
@@ -957,8 +964,8 @@ async function spinupEvernode({
     const savedCluster = JSON.parse(fs.readFileSync(ACTIVE_CLUSTER_FILE, 'utf8'));
     const { wallets } = await ensureAllChainWallets();
     const mainnetCfg = JSON.parse(fs.readFileSync(MAINNET_CONFIG_PATH, 'utf8'));
-    mainnetCfg.quorumThreshold = savedCluster.quorumThreshold || 4;
-    mainnetCfg.quorumSize = savedCluster.quorumSize || (savedCluster.nodes || []).length || 5;
+    mainnetCfg.quorumThreshold = savedCluster.quorumThreshold || 7;
+    mainnetCfg.quorumSize = savedCluster.quorumSize || (savedCluster.nodes || []).length || 10;
     mainnetCfg.rfqProtocolFeeBps = Number(feeBps || 25);
     return runAutonomousJitSolver({ cluster: savedCluster, wallets, mainnetCfg, feeBps, solverIntervalMs, federationPeers });
   }
@@ -975,18 +982,19 @@ async function spinupEvernode({
   console.log('========================================================================');
   if (resolvedQuorum.profile === 'canary') {
     console.log('  [Security Notice] 2-of-2 canary mode has 0 crash fault tolerance (1 offline host halts consensus).');
-    console.log('                    Use default `--quorum-profile production` (4-of-5) or `sovereign` (5-of-7) for production.');
+    console.log('                    Use default `--quorum-profile production` (7-of-10) or `sovereign` (5-of-7) for production.');
   }
 
   const { wallets, created } = await ensureAllChainWallets();
   const minRequiredXah = Number((1.0 + 0.2 * (1 + targetClusterSize) + 0.05).toFixed(4));
+  const recommendedXah = Math.max(4, Math.ceil(minRequiredXah + 2));
   let xahTenant = await queryXrplAccount(XAHAU_RPC_URL, wallets.tenant.address, { peer: EVR_ISSUER, currency: 'EVR' });
 
   if (created || !xahTenant.exists || xahTenant.balance < minRequiredXah) {
     console.log('\n[Setup Required] Fund your single Xahau Mainnet operator address:');
     console.log(`  Xahau Mainnet Address : ${wallets.tenant.address}`);
     console.log(`  Current Balance       : ${xahTenant.balance.toFixed(6)} XAH | ${xahTenant.lineBalanceStr} EVR`);
-    console.log(`  Minimum Required      : >= ${minRequiredXah} XAH (recommended: 4 XAH; EVR is bought automatically on Xahau DEX)`);
+    console.log(`  Minimum Required      : >= ${minRequiredXah} XAH (recommended: ${recommendedXah} XAH for ${targetQuorum}-of-${targetClusterSize}; EVR is bought automatically on Xahau DEX)`);
     console.log(`  Zero Vault Pre-Fund   : BTC, XMR, SOL, ADA, XRP, XLM, LTC, ALGO, NEAR, ZEC & DASH require $0 pre-funded vaults!`);
     console.log('\nOnce funded, re-run:');
     console.log('  npm run up -- --mode evernode\n');
@@ -1053,7 +1061,7 @@ async function spinupEvernode({
   }
 
   // Auto-buy EVR on Xahau Mainnet Native DEX if needed while preserving XLS-55d Remit XAH headroom
-  const targetEvr = Number(minEvrTarget || 0.05);
+  const targetEvr = Math.max(Number(minEvrTarget || 0.055), Number((targetClusterSize * targetMoments * 0.0055).toFixed(4)));
   const reserveFloorXah = 1.0 + 0.2 * (1 + targetClusterSize);
   const freeXah = Math.max(0, xahTenant.balance - reserveFloorXah - 0.02);
   const minLeaseEvr = Math.max(0.015, targetClusterSize * targetMoments * 0.003);

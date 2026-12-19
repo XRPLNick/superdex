@@ -36,24 +36,25 @@ function makeUserWallet(label) {
 }
 
 function main() {
-  console.log('========================================================================');
-  console.log('  SUPERDEX — 5-of-7 Evernode HotPocket BFT Native Cross-Chain DEX Demo  ');
-  console.log('========================================================================\n');
-
   const cluster = new SuperDexClusterSim({
     // Generous caps for clean demo showcase
     maxHourlyOutflowBps: 5000,
   });
+  const qLabel = `${cluster.quorumMin}-of-${cluster.quorumMax}`;
 
-  console.log('[1] 5-of-7 Dual-Curve RFC 9591 FROST DKG & Quorum Diversity Verified');
+  console.log('========================================================================');
+  console.log(`  SUPERDEX — ${qLabel} Evernode HotPocket BFT Native Cross-Chain DEX Demo  `);
+  console.log('========================================================================\n');
+
+  console.log(`[1] ${qLabel} Dual-Curve RFC 9591 FROST DKG & Quorum Diversity Verified`);
   console.log(`    Quorum Trust Check : ${cluster.quorumAssessment.trusted ? 'PASS' : 'FAIL'} (${cluster.quorumAssessment.activeSigners.length} synced signers across diverse /16, /48, ASN, domain)`);
   console.log(`    BTC Taproot Vault  : ${cluster.btcVaultAddress} (BIP-341 P2TR, parity=${cluster.btcFrost.taproot.outputParity})`);
   console.log(`    OP_CSV Recovery    : ${cluster.csvDelayBlocks} blocks (~14d) MAST controlBlock verified=${cluster.taprootScriptPathVerified}`);
   console.log(`    Xahau Vault (XAH)  : ${cluster.xahVaultAccount}`);
   console.log(`    XRPL Vault  (XRP)  : ${cluster.xrpVaultAccount}`);
   console.log(`    Stellar Vault (XLM): ${cluster.xlmVaultAddress}`);
-  console.log(`    Cardano Vault (ADA): ${cluster.adaVaultAddress} (5-of-7 ed25519_FROST Conway CBOR)`);
-  console.log(`    Monero Vault  (XMR): ${cluster.xmrVaultAddress.slice(0, 32)}... (5-of-7 FROST-CLSAG + Bulletproofs+)\n`);
+  console.log(`    Cardano Vault (ADA): ${cluster.adaVaultAddress} (${qLabel} ed25519_FROST Conway CBOR)`);
+  console.log(`    Monero Vault  (XMR): ${cluster.xmrVaultAddress.slice(0, 32)}... (${qLabel} FROST-CLSAG + Bulletproofs+)\n`);
 
   const mm = makeUserWallet('market-maker');
   const alice = makeUserWallet('alice');

@@ -84,15 +84,15 @@ const DEFAULT_CONFIG = JSON.parse(
 class SuperDexClusterSim {
   constructor(configOverrides = {}) {
     this.config = { ...DEFAULT_CONFIG, ...configOverrides };
-    this.quorumMin = this.config.quorumThreshold ?? 5;
-    this.quorumMax = this.config.quorumSize ?? 7;
+    this.quorumMin = this.config.quorumThreshold ?? 7;
+    this.quorumMax = this.config.quorumSize ?? 10;
     this.roundSeq = 0;
     this.timestampMs = 1_765_000_000_000;
     this.frostFaultHooks = {};
     this.pendingFrostBlame = [];
     this.byzantineNodeObs = new Map();
 
-    // 1. Provision 7 geographically & ASN-diverse Evernode validator nodes
+    // 1. Provision up to 15 geographically & ASN-diverse Evernode validator nodes
     const diverseNodes = [
       { ip: '198.51.100.11', asn: 'AS13335', domain: 'node1.everhost-alpha.io' },
       { ip: '203.0.113.22', asn: 'AS24940', domain: 'node2.nordic-mesh.net' },
@@ -101,6 +101,14 @@ class SuperDexClusterSim {
       { ip: '45.33.5.55', asn: 'AS63949', domain: 'node5.tokyo-mesh.jp' },
       { ip: '2001:db8:100::1', asn: 'AS16509', domain: 'node6.sydney-node.au' },
       { ip: '2001:db8:200::1', asn: 'AS15169', domain: 'node7.zurich-vault.ch' },
+      { ip: '198.18.8.88', asn: 'AS7018', domain: 'node8.dallas-enclave.us' },
+      { ip: '198.19.9.99', asn: 'AS3356', domain: 'node9.frankfurt-bft.de' },
+      { ip: '2001:db8:300::1', asn: 'AS1299', domain: 'node10.stockholm-quorum.se' },
+      { ip: '2001:db8:400::1', asn: 'AS2914', domain: 'node11.osaka-vault.jp' },
+      { ip: '2001:db8:500::1', asn: 'AS6453', domain: 'node12.singapore-enclave.sg' },
+      { ip: '2001:db8:600::1', asn: 'AS174', domain: 'node13.toronto-mesh.ca' },
+      { ip: '2001:db8:700::1', asn: 'AS3257', domain: 'node14.amsterdam-bft.nl' },
+      { ip: '2001:db8:800::1', asn: 'AS6939', domain: 'node15.london-quorum.uk' },
     ];
 
     this.nodes = [];

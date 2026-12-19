@@ -1248,7 +1248,7 @@
           <div class="rw-panel">
             <div class="rw-panel-head">
               <h3 class="rw-panel-title">BFT Quorum Security Profiles</h3>
-              <span class="rw-badge ok mono">Default: 4-of-5 Production BFT</span>
+              <span class="rw-badge ok mono">Default: 7-of-10 Production BFT</span>
             </div>
             <div class="rw-table-wrap">
               <table>
@@ -1265,10 +1265,10 @@
                 <tbody>
                   <tr>
                     <td><span class="rw-badge ok">production (default)</span></td>
-                    <td class="mono">4-of-5 (80%)</td>
-                    <td class="mono">1 offline host</td>
-                    <td class="mono">f = 1</td>
-                    <td class="mono">4 independent ASNs</td>
+                    <td class="mono">7-of-10 (70%)</td>
+                    <td class="mono">3 offline hosts</td>
+                    <td class="mono">f = 3</td>
+                    <td class="mono">7 independent ASNs</td>
                     <td class="mono">npm run up -- --mode evernode</td>
                   </tr>
                   <tr>
@@ -1278,6 +1278,14 @@
                     <td class="mono">f = 2</td>
                     <td class="mono">5 independent ASNs</td>
                     <td class="mono">npm run up -- --mode evernode --quorum-profile sovereign</td>
+                  </tr>
+                  <tr>
+                    <td><span class="rw-badge">compact</span></td>
+                    <td class="mono">4-of-5 (80%)</td>
+                    <td class="mono">1 offline host</td>
+                    <td class="mono">f = 1</td>
+                    <td class="mono">4 independent ASNs</td>
+                    <td class="mono">npm run up -- --mode evernode --quorum-profile compact</td>
                   </tr>
                   <tr>
                     <td><span class="rw-badge">standard</span></td>
@@ -1438,17 +1446,21 @@
         var services = [];
         var nodeHeight = 148;
         var gapY = 26;
-        var totalH = nodes.length * nodeHeight + Math.max(0, nodes.length - 1) * gapY;
+        var twoCol = nodes.length > 6;
+        var rowsPerCol = twoCol ? Math.ceil(nodes.length / 2) : nodes.length;
+        var totalH = rowsPerCol * nodeHeight + Math.max(0, rowsPerCol - 1) * gapY;
         var centerY = Math.max(40, Math.round(totalH / 2 - 78));
 
         nodes.forEach(function (n, idx) {
+          var col = twoCol && idx >= rowsPerCol ? 1 : 0;
+          var row = twoCol && idx >= rowsPerCol ? (idx - rowsPerCol) : idx;
           services.push({
             id: 'validator-' + (n.index || (idx + 1)),
             kind: 'validator',
             title: n.domain || ('validator-' + (idx + 1)),
             subtitle: 'Evernode Safe Enclave Validator #' + (n.index || (idx + 1)),
-            x: 34,
-            y: 28 + idx * (nodeHeight + gapY),
+            x: twoCol ? (col === 0 ? 24 : 336) : 34,
+            y: 28 + row * (nodeHeight + gapY),
             status: 'ONLINE',
             statusTone: 'ok',
             iconType: 'server',
@@ -1464,7 +1476,7 @@
           kind: 'core',
           title: 'superdex-bft-core',
           subtitle: 'HotPocket Consensus + Web Terminal',
-          x: 418,
+          x: twoCol ? 696 : 418,
           y: centerY,
           status: d.clusterLocked ? 'BFT LOCKED' : 'SYNCING',
           statusTone: d.clusterLocked ? 'ok' : 'warn',
@@ -1484,7 +1496,7 @@
           kind: 'federation',
           title: 'solver-federation-mesh',
           subtitle: 'Zero-Prefund JIT + Shared Federation',
-          x: 804,
+          x: twoCol ? 1040 : 804,
           y: centerY,
           status: fed.enabled ? 'FEDERATED' : 'LOCAL ONLY',
           statusTone: 'purple',
@@ -1517,7 +1529,7 @@
 
       function computeFitZoom() {
         var count = (state.overview && Array.isArray(state.overview.nodes)) ? state.overview.nodes.length : 1;
-        if (count >= 7) return 0.76;
+        if (count > 6) return 0.76;
         if (count >= 5) return 0.88;
         return 1;
       }

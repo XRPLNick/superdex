@@ -281,6 +281,8 @@ describe('Mainnet WAN Bootstrap, Zero-Dep Codecs & Esplora Binary Adapter', () =
 
       const cfg = {
         ...MAINNET_CONFIG,
+        quorumThreshold: 4,
+        quorumSize: 5,
         rpc: { pollEveryRounds: 10 }, // no external network calls in unit test
         genesisBootstrap: {
           ownerPubKeyHex: owner.publicKeyHex,

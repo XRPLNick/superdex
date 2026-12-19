@@ -66,7 +66,7 @@ async function executeRound({
     fs.unlinkSync(pendingIntentsFile);
   }
 
-  const threshold = Number(config.quorumThreshold ?? 5);
+  const threshold = Number(config.quorumThreshold ?? 7);
   const { accepted: observations, rejected: rejectedObservations } = validUnlPubKeys.length > 0
     ? tallyObservations(nplObservationMessages, validUnlPubKeys, threshold)
     : { accepted: nplObservationMessages.flatMap((m) => m.observations || []), rejected: [] };

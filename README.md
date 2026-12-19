@@ -112,16 +112,18 @@ npm install
 npm run up -- --mode evernode
 ```
 
-1. **First run**: Automatically generates encrypted `0o600` operator wallets and prints **one single Xahau Mainnet funding address** (`~4 XAH` recommended — no separate `EVR`, `XMR`, `BTC`, or `SOL` vault pre-funding required).
+1. **First run**: Automatically generates encrypted `0o600` operator wallets and prints **one single Xahau Mainnet funding address** (`~6 XAH` recommended for the default `7-of-10` quorum — no separate `EVR`, `XMR`, `BTC`, or `SOL` vault pre-funding required).
 2. **Second run (`npm run up -- --mode evernode`)**:
    - Auto-sets your `EVR` trustline, auto-activates your Xahau entry vault, and automatically buys required `EVR` on the Xahau Mainnet Native DEX.
-   - Leases **5 BGP-ASN-diverse PKI-verified `evrPanel` Safe Enclave hosts (`4-of-5` production BFT quorum by default, `--quorum-profile sovereign` for `5-of-7`, `--quorum-profile standard` for `3-of-4`, or `--quorum-profile canary` for `2-of-2`)**, verifies CA-trusted TLS and `gp_tcp_port`, uploads the all-in-one bundle, seals per-validator 32-byte KEKs directly into kernel `tmpfs` (`/dev/shm`), and locks private BFT quorum.
+   - Leases **10 BGP-ASN-diverse PKI-verified `evrPanel` Safe Enclave hosts (`7-of-10` production BFT quorum by default with `f = 3` fault tolerance, `--quorum-profile sovereign` for `5-of-7`, `--quorum-profile compact` for `4-of-5`, `--quorum-profile standard` for `3-of-4`, or `--quorum-profile canary` for `2-of-2`)**, verifies CA-trusted TLS and `gp_tcp_port`, uploads the all-in-one bundle, seals per-validator 32-byte KEKs directly into kernel `tmpfs` (`/dev/shm`), and locks private BFT quorum.
    - Serves the full **Public Trading UI** (`https://<evernode-host>:<gp_tcp_port>/`) with offline SVG QR codes & atomic Xahau `Remit` (`XLS-55d`) wallet onboarding, plus your SHA-256 token-gated **Railway-style Private Operator Dashboard** (`https://<evernode-host>:<gp_tcp_port>/operator` — interactive Architecture topology canvas, Service Inspector drawer, Observability metrics, live Logs, and `⌘K` Command Palette).
    - Starts the built-in **Zero-Prefund JIT Liquidity Aggregator & Shared Solver Federation Mesh** (`SuperDexJitSolver` / `FederatedSolverMesh`) exposing `/api/federation/rfqs` & Ed25519-verified `/api/federation/announce` so external solvers can competitively bid (`lock_rfq_intent` / `bid_rfq_intent`) and settle cross-chain swaps across Xahau DEX, XRPL DEX, NEAR Intents 1Click, THORChain, Solana Jupiter, and Kraken/Bitrue Spot (including native Monero RingCT v2 & atomic Xahau `XLS-55d Remit`).
 
 ```bash
 # Optional flags & operator commands
-npm run up -- --mode evernode --quorum-profile sovereign          # 5-of-7 institutional BFT quorum (f=2 fault tolerance)
+npm run up -- --mode evernode                                     # Default 7-of-10 production BFT quorum (f=3 fault tolerance)
+npm run up -- --mode evernode --quorum-profile sovereign          # 5-of-7 BFT quorum (f=2 fault tolerance)
+npm run up -- --mode evernode --quorum-profile compact            # 4-of-5 BFT quorum (f=1 fault tolerance)
 npm run up -- --mode evernode --quorum-profile canary             # 2-of-2 low-reserve dev canary
 npm run up -- --mode evernode --federation-peers https://peer1:30333,https://peer2:34231
 npm run up -- --mode evernode --teardown                          # Terminate leases & reclaim XAH reserves
@@ -180,7 +182,7 @@ npm run evernode:hosts:enclave -- --network mainnet --count 7   # Filter strictl
 | [Hardened HotPocket Config](config/hp.cfg.override) | Private NPL & consensus P2P lockdown (`msg_forwarding: false`, `peer_discovery.enabled: false`, rate limits) |
 
 > [!WARNING]
-> **Experimental Research Software & Honest Security Bound** — SuperDex has **not** undergone a formal third-party security audit and was verified live using micro-TVL canary funds. Native L1 threshold custody (`4-of-5` / `5-of-7`) depends on an honest majority of independent Evernode validators: `maxVaultTvl`, `maxHourlyOutflowBps`, `OP_CSV` recovery leaves, and strict ASN/subnet diversity contain blast radius, and evrPanel Safe Enclave (`authz.py`, AppArmor/Yama `ptrace_scope=3`, Swarm `--autolock`, and `/run/secrets/superdex_kek` envelope sealing) closes casual/remote host-admin snooping — while full protection against adversarial bare-metal/hypervisor root access additionally requires hardware Confidential Compute (`AMD SEV-SNP` / `Intel TDX`, enforceable via `--require-tee`). Size `maxVaultTvl` conservatively and never deposit funds you cannot afford to lose.
+> **Experimental Research Software & Honest Security Bound** — SuperDex has **not** undergone a formal third-party security audit and was verified live using micro-TVL canary funds. Native L1 threshold custody (`7-of-10` default / `5-of-7` / `4-of-5`) depends on an honest supermajority of independent Evernode validators: `maxVaultTvl`, `maxHourlyOutflowBps`, `OP_CSV` recovery leaves, and strict ASN/subnet diversity contain blast radius, and evrPanel Safe Enclave (`authz.py`, AppArmor/Yama `ptrace_scope=3`, Swarm `--autolock`, and `/run/secrets/superdex_kek` envelope sealing) closes casual/remote host-admin snooping — while full protection against adversarial bare-metal/hypervisor root access additionally requires hardware Confidential Compute (`AMD SEV-SNP` / `Intel TDX`, enforceable via `--require-tee`). Size `maxVaultTvl` conservatively and never deposit funds you cannot afford to lose.
 
 ## License
 

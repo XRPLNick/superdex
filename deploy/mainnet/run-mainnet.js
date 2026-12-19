@@ -126,7 +126,7 @@ function parseArgs(argv) {
   const opts = {
     stage: 'preflight',
     moments: 2,
-    replicas: 5,
+    replicas: 10,
     maxBudgetEvr: 2.0,
     confirmIrreversible: false,
     forceNewWallets: false,
@@ -630,7 +630,7 @@ async function countOpenLeaseOffers(hostAddress) {
   }
 }
 
-async function discoverReadyMainnetHosts(replicas = 5, maxCandidates = 250, { enclaveOnly = false, requireTee = false } = {}) {
+async function discoverReadyMainnetHosts(replicas = 10, maxCandidates = 250, { enclaveOnly = false, requireTee = false } = {}) {
   const report = await discoverEvernodeHosts({
     network: 'mainnet',
     count: Math.max(replicas * 10, 50),

@@ -70,7 +70,7 @@ function extractRegistrableDomain(domain) {
  * 4. Enforces registrable domain diversity.
  */
 function assessQuorumTrust(peers, {
-  quorumThreshold = 5,
+  quorumThreshold = 7,
   maxPerSubnet = 2,
   maxPerAsn = 2,
   maxPerDomain = 2,
