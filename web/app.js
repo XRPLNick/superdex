@@ -347,6 +347,8 @@
   const tokenLiveTicks = {};
   let liveSpotFeedActive = false;
   let liveSpotPricesMap = {};
+  let liveSpotChanges24hMap = {};
+  let liveSpotVolumes24hMap = {};
   let hostedClusterMeta = null;
   let liveSpotPollTimer = null;
   let executableQuoteDebounceTimer = null;
@@ -886,45 +888,82 @@
   }
 
   async function pollLiveMarketPrices() {
+    let updated = 0;
+    const now = Date.now();
+    const applyLiveEntry = (sym, rawPx, rawChange24h, rawVol24h) => {
+      const px = Number(rawPx);
+      if (!Number.isFinite(px) || px <= 0) return;
+      liveSpotPricesMap[sym] = px;
+      const chg = Number(rawChange24h);
+      if (Number.isFinite(chg)) liveSpotChanges24hMap[sym] = chg;
+      const vol = Number(rawVol24h);
+      if (Number.isFinite(vol) && vol > 0) liveSpotVolumes24hMap[sym] = vol;
+      const oldPx = currentMode === 'live'
+        ? (liveUsdPrices[sym] || px)
+        : (liveUsdPrices[sym] || SEED_USD_PRICES[sym] || px);
+      prevUsdPrices[sym] = oldPx;
+      liveUsdPrices[sym] = px;
+      if (Math.abs(px - oldPx) / Math.max(oldPx, 1e-9) > 1e-6) {
+        tokenPriceDir[sym] = px > oldPx ? 1 : -1;
+      }
+      if (!tokenLiveTicks[sym]) tokenLiveTicks[sym] = [];
+      tokenLiveTicks[sym].push({ px, ts: now });
+      if (tokenLiveTicks[sym].length > 24) tokenLiveTicks[sym].shift();
+      updated += 1;
+    };
+
     try {
       const res = await fetch('/api/l1/live-prices', { cache: 'no-store' });
-      if (!res.ok) return;
-      const data = await res.json();
-      if (!data || !data.ok || !data.prices || typeof data.prices !== 'object') return;
-      let updated = 0;
-      const now = Date.now();
-      for (const [sym, rawPx] of Object.entries(data.prices)) {
-        const px = Number(rawPx);
-        if (!Number.isFinite(px) || px <= 0) continue;
-        liveSpotPricesMap[sym] = px;
-        const oldPx = currentMode === 'live'
-          ? (liveUsdPrices[sym] || px)
-          : (liveUsdPrices[sym] || SEED_USD_PRICES[sym] || px);
-        prevUsdPrices[sym] = oldPx;
-        liveUsdPrices[sym] = px;
-        if (Math.abs(px - oldPx) / Math.max(oldPx, 1e-9) > 1e-6) {
-          tokenPriceDir[sym] = px > oldPx ? 1 : -1;
-        }
-        if (!tokenLiveTicks[sym]) tokenLiveTicks[sym] = [];
-        tokenLiveTicks[sym].push({ px, ts: now });
-        if (tokenLiveTicks[sym].length > 24) tokenLiveTicks[sym].shift();
-        updated += 1;
-      }
-      if (updated > 0) {
-        liveSpotFeedActive = true;
-        renderSwapPanel();
-        renderLandingLiveMarkets();
-        syncFloatingOrbPrices();
-        renderBentoVisuals();
-        if (activeView === 'explore') {
-          if (activeTokenPage) renderTokenDetailPage(activeTokenPage, { animateOdo: false });
-          else renderExploreDirectory();
-        } else if (activeView === 'book') {
-          renderOrderbookPanel();
+      if (res.ok) {
+        const data = await res.json();
+        if (data && data.ok && data.prices && typeof data.prices === 'object') {
+          const chgs = (data.changes24h && typeof data.changes24h === 'object') ? data.changes24h : {};
+          const vols = (data.volumes24h && typeof data.volumes24h === 'object') ? data.volumes24h : {};
+          for (const [sym, rawPx] of Object.entries(data.prices)) {
+            applyLiveEntry(sym, rawPx, chgs[sym], vols[sym]);
+          }
         }
       }
     } catch {
       // Static file or offline sandbox launch without live daemon
+    }
+
+    // Secondary live CoinGecko backup if daemon missed EVR, XAH, or EURC_SOL
+    if (!(liveSpotPricesMap.EVR > 0 && liveSpotPricesMap.XAH > 0 && liveSpotPricesMap.EURC_SOL > 0)) {
+      try {
+        const cgRes = await fetch(
+          'https://api.coingecko.com/api/v3/simple/price?ids=evernode,xahau,euro-coin&vs_currencies=usd&include_24hr_vol=true&include_24hr_change=true',
+          { cache: 'no-store' }
+        );
+        if (cgRes.ok) {
+          const cg = await cgRes.json();
+          const pairs = [
+            ['EVR', cg?.evernode],
+            ['XAH', cg?.xahau],
+            ['EURC_SOL', cg?.['euro-coin']],
+          ];
+          for (const [sym, rec] of pairs) {
+            if (!rec || liveSpotPricesMap[sym] > 0) continue;
+            applyLiveEntry(sym, rec.usd, rec.usd_24h_change, rec.usd_24h_vol);
+          }
+        }
+      } catch {
+        // ignore browser-side CoinGecko fallback errors
+      }
+    }
+
+    if (updated > 0) {
+      liveSpotFeedActive = true;
+      renderSwapPanel();
+      renderLandingLiveMarkets();
+      syncFloatingOrbPrices();
+      renderBentoVisuals();
+      if (activeView === 'explore') {
+        if (activeTokenPage) renderTokenDetailPage(activeTokenPage, { animateOdo: false });
+        else renderExploreDirectory();
+      } else if (activeView === 'book') {
+        renderOrderbookPanel();
+      }
     }
   }
 
@@ -4128,11 +4167,21 @@
     const open1h = s1h.raw[0].open * s1h.scale;
     const open1d = s1d.raw[0].open * s1d.scale;
     const pct1h = open1h > 0 ? ((px - open1h) / open1h) * 100 : 0;
-    const pct1d = open1d > 0 ? ((px - open1d) / open1d) * 100 : 0;
+    const liveChg1d = liveSpotFeedActive && Number.isFinite(liveSpotChanges24hMap[sym])
+      ? liveSpotChanges24hMap[sym]
+      : null;
+    const pct1d = liveChg1d !== null ? liveChg1d : (open1d > 0 ? ((px - open1d) / open1d) * 100 : 0);
 
     const prng = makePrng(hashSeed(`tokmetrics::${sym}`));
     const isLiveOffline = currentMode === 'live' && !(px > 0);
-    const vol1d = isLiveOffline ? 0 : Math.max(tvlUsd * (1.15 + prng() * 1.4), 120_000 + prng() * 680_000);
+    const liveVol1d = liveSpotFeedActive && Number.isFinite(liveSpotVolumes24hMap[sym]) && liveSpotVolumes24hMap[sym] > 0
+      ? liveSpotVolumes24hMap[sym]
+      : null;
+    const vol1d = isLiveOffline
+      ? 0
+      : (liveVol1d !== null
+          ? Math.max(tvlUsd, liveVol1d)
+          : Math.max(tvlUsd * (1.15 + prng() * 1.4), 120_000 + prng() * 680_000));
     const buyPct = isLiveOffline ? 50 : Math.round(45 + prng() * 16);
     const boughtUsd = isLiveOffline ? 0 : (vol1d * buyPct) / 100;
     const soldUsd = isLiveOffline ? 0 : vol1d - boughtUsd;

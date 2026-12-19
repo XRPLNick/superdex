@@ -27,6 +27,7 @@ const https = require('https');
 const net = require('net');
 const os = require('os');
 const path = require('path');
+const tls = require('tls');
 
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 const FEDERATION_SOLVER_TTL_MS = 10 * 60 * 1000;
@@ -85,6 +86,7 @@ const KRAKEN_USD_PAIRS = {
   ADA: { pair: 'ADAUSD', keys: ['ADAUSD'] },
   XRP: { pair: 'XXRPZUSD', keys: ['XXRPZUSD', 'XRPUSD'] },
   XLM: { pair: 'XXLMZUSD', keys: ['XXLMZUSD', 'XLMUSD'] },
+  EURC_SOL: { pair: 'EURCUSD', keys: ['EURCUSD'] },
 };
 
 const BITRUE_USDT_SYMBOLS = {
@@ -819,15 +821,27 @@ async function fetchLiveUsdPricesDaemon({
 } = {}) {
   const prices = {};
   const sources = {};
+  const changes24h = {};
+  const volumes24h = {};
   const krakenPairList = Object.values(KRAKEN_USD_PAIRS).map((x) => x.pair).join(',');
 
-  const [krakenRes, bitrueRes, xahBookRes, rlusdBookRes] = await Promise.allSettled([
+  const [krakenRes, bitrueEvrRes, bitrueXahRes, coingeckoRes, xahBookRes, rlusdBookRes] = await Promise.allSettled([
     httpClient(`https://api.kraken.com/0/public/Ticker?pair=${encodeURIComponent(krakenPairList)}`, {
       method: 'GET',
       headers: { Accept: 'application/json' },
       timeoutMs,
     }),
-    httpClient('https://openapi.bitrue.com/api/v1/ticker/price', {
+    httpClient('https://openapi.bitrue.com/api/v1/ticker/24hr?symbol=EVRUSDT', {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      timeoutMs,
+    }),
+    httpClient('https://openapi.bitrue.com/api/v1/ticker/24hr?symbol=XAHUSDT', {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      timeoutMs,
+    }),
+    httpClient('https://api.coingecko.com/api/v3/simple/price?ids=evernode,xahau,euro-coin&vs_currencies=usd&include_24hr_vol=true&include_24hr_change=true', {
       method: 'GET',
       headers: { Accept: 'application/json' },
       timeoutMs,
@@ -859,6 +873,15 @@ async function fetchLiveUsdPricesDaemon({
           if (Number.isFinite(px) && px > 0) {
             prices[sym] = px;
             sources[sym] = 'kraken';
+            const openPx = Number(entry?.o || 0);
+            if (Number.isFinite(openPx) && openPx > 0) {
+              changes24h[sym] = ((px - openPx) / openPx) * 100;
+            }
+            const volBase = Number(entry?.v?.[1] || entry?.v?.[0] || 0);
+            const vwap = Number(entry?.p?.[1] || entry?.p?.[0] || px);
+            if (Number.isFinite(volBase) && volBase > 0 && Number.isFinite(vwap) && vwap > 0) {
+              volumes24h[sym] = volBase * vwap;
+            }
             break;
           }
         }
@@ -868,30 +891,59 @@ async function fetchLiveUsdPricesDaemon({
     }
   }
 
-  if (bitrueRes.status === 'fulfilled' && bitrueRes.value.statusCode >= 200 && bitrueRes.value.statusCode < 300) {
+  const parseBitrueTicker24h = (settled, assetSym) => {
+    if (settled.status !== 'fulfilled' || settled.value.statusCode < 200 || settled.value.statusCode >= 300) return;
     try {
-      const arr = JSON.parse(bitrueRes.value.text || '[]');
-      if (Array.isArray(arr)) {
-        const bySym = new Map();
-        for (const item of arr) {
-          if (item && item.symbol && item.price !== undefined) {
-            bySym.set(String(item.symbol).toUpperCase(), Number(item.price));
-          }
-        }
-        for (const [asset, bSym] of Object.entries(BITRUE_USDT_SYMBOLS)) {
-          const px = bySym.get(bSym);
-          if (Number.isFinite(px) && px > 0 && (asset === 'EVR' || asset === 'XAH' || !prices[asset])) {
-            prices[asset] = px;
-            sources[asset] = 'bitrue';
-          }
-        }
+      const raw = JSON.parse(settled.value.text || 'null');
+      const item = Array.isArray(raw) ? raw[0] : raw;
+      if (!item || typeof item !== 'object') return;
+      const px = Number(item.lastPrice ?? item.price ?? 0);
+      if (Number.isFinite(px) && px > 0) {
+        prices[assetSym] = px;
+        sources[assetSym] = 'bitrue';
+        const pct = Number(item.priceChangePercent);
+        if (Number.isFinite(pct)) changes24h[assetSym] = pct;
+        const qVol = Number(item.quoteVolume);
+        if (Number.isFinite(qVol) && qVol > 0) volumes24h[assetSym] = qVol;
       }
     } catch {
       // ignore malformed Bitrue response
     }
+  };
+  parseBitrueTicker24h(bitrueEvrRes, 'EVR');
+  parseBitrueTicker24h(bitrueXahRes, 'XAH');
+
+  // Independent CoinGecko live market backup for EVR, XAH, and EURC_SOL
+  if (coingeckoRes.status === 'fulfilled' && coingeckoRes.value.statusCode >= 200 && coingeckoRes.value.statusCode < 300) {
+    try {
+      const cg = JSON.parse(coingeckoRes.value.text || '{}');
+      const cgMap = [
+        ['EVR', cg?.evernode],
+        ['XAH', cg?.xahau],
+        ['EURC_SOL', cg?.['euro-coin']],
+      ];
+      for (const [sym, rec] of cgMap) {
+        if (!rec || typeof rec !== 'object') continue;
+        const px = Number(rec.usd || 0);
+        if (!prices[sym] && Number.isFinite(px) && px > 0) {
+          prices[sym] = px;
+          sources[sym] = 'coingecko';
+        }
+        const pct = Number(rec.usd_24h_change);
+        if (changes24h[sym] === undefined && Number.isFinite(pct)) {
+          changes24h[sym] = pct;
+        }
+        const vol = Number(rec.usd_24h_vol);
+        if (volumes24h[sym] === undefined && Number.isFinite(vol) && vol > 0) {
+          volumes24h[sym] = vol;
+        }
+      }
+    } catch {
+      // ignore malformed CoinGecko response
+    }
   }
 
-  // Xahau L1 EVR/XAH cross-rate fallback if Bitrue missed EVR or XAH
+  // Xahau L1 EVR/XAH cross-rate fallback if only one of EVR or XAH resolved
   if (xahBookRes.status === 'fulfilled' && Array.isArray(xahBookRes.value?.offers) && xahBookRes.value.offers.length > 0) {
     const top = xahBookRes.value.offers[0];
     const paysEvr = parseXrplAmountNumber(top.taker_pays_funded ?? top.TakerPays);
@@ -944,6 +996,8 @@ async function fetchLiveUsdPricesDaemon({
     sourceCount: new Set(Object.values(sources)).size,
     prices,
     sources,
+    changes24h,
+    volumes24h,
   };
 }
 
@@ -1326,12 +1380,21 @@ function createSashimonoWebServer({
   cacheDir = null,
   tlsCertPath = null,
   tlsKeyPath = null,
+  sashiVars = {},
+  internalUserPort = null,
   xahauRpcUrls = XAHAU_RPC_URLS,
   moneroRpcUrls = XMR_RPC_URLS,
   githubApiBase = 'https://api.github.com',
   httpClient = httpReq,
 } = {}) {
   const resolvedWebDir = path.resolve(webDir || path.join(__dirname, 'web'));
+  const resolvedInternalUserPort = Number(
+    internalUserPort || sashiVars?.INTERNAL_USER_PORT || process.env.INTERNAL_USER_PORT || 0
+  );
+  const servedByHost =
+    (sashiVars?.HOST_DOMAIN_ADDRESS && String(sashiVars.HOST_DOMAIN_ADDRESS).trim()) ||
+    null;
+  const validatorHeaderVal = servedByHost || clusterWebMeta?.clusterId || 'local';
   const expectedTokenSha = String(
     operatorTokenSha256 || clusterWebMeta.operatorTokenSha256 || process.env.SUPERDEX_OPERATOR_TOKEN_SHA256 || ''
   ).trim().toLowerCase();
@@ -1434,6 +1497,12 @@ function createSashimonoWebServer({
     };
     const endpoints = Array.isArray(safeClusterMeta.endpoints) ? safeClusterMeta.endpoints : [];
     const nodes = Array.isArray(safeClusterMeta.nodes) ? safeClusterMeta.nodes : [];
+    const rawSashiCustomDom =
+      sashiVars?.CUSTOM_DOMAIN_ADDRESS && sashiVars.CUSTOM_DOMAIN_ADDRESS !== 'not.available.on.this.node'
+        ? String(sashiVars.CUSTOM_DOMAIN_ADDRESS).trim()
+        : null;
+    const customDomain = safeClusterMeta.customDomain || rawSashiCustomDom || null;
+    const publicUrl = safeClusterMeta.publicUrl || (customDomain ? `https://${customDomain}/` : null);
     return {
       name: 'superdex',
       version: safeClusterMeta.version || '0.1.0',
@@ -1443,6 +1512,9 @@ function createSashimonoWebServer({
       branch: safeClusterMeta.branch || 'main',
       mode: safeClusterMeta.mode || 'evernode',
       clusterId: liveState?.clusterId || safeClusterMeta.clusterId || null,
+      customDomain,
+      publicUrl,
+      servedByHost,
       quorumThreshold: Number(safeClusterMeta.quorumThreshold || endpoints.length || 1),
       quorumSize: Number(safeClusterMeta.quorumSize || nodes.length || endpoints.length || 1),
       feeBps: Number(safeClusterMeta.feeBps ?? 25),
@@ -1481,7 +1553,10 @@ function createSashimonoWebServer({
 
       // 1. Public cluster metadata & Shared Solver Federation endpoints (strictly zero secrets)
       if (req.method === 'GET' && pathname === '/superdex-meta.json') {
-        sendJson(res, 200, buildPublicMeta(), { 'Access-Control-Allow-Origin': '*' });
+        sendJson(res, 200, buildPublicMeta(), {
+          'Access-Control-Allow-Origin': '*',
+          'X-SuperDex-Validator': validatorHeaderVal,
+        });
         return;
       }
 
@@ -1490,6 +1565,7 @@ function createSashimonoWebServer({
           'Access-Control-Allow-Origin': '*',
           'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
           'Access-Control-Allow-Headers': 'Content-Type',
+          'X-SuperDex-Validator': validatorHeaderVal,
         };
         if (req.method === 'OPTIONS') {
           res.writeHead(204, corsHeaders);
@@ -2205,7 +2281,49 @@ function createSashimonoWebServer({
     }
   };
 
+  const handleUpgrade = (req, clientSocket, head) => {
+    try {
+      const parsed = new URL(req.url || '/', 'http://localhost');
+      const isWsTunnel = parsed.pathname === '/ws' || parsed.pathname === '/hpws';
+      if (!isWsTunnel || !(resolvedInternalUserPort > 0 && resolvedInternalUserPort <= 65535)) {
+        clientSocket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+        clientSocket.destroy();
+        return;
+      }
+      const upstream = tls.connect({
+        host: '127.0.0.1',
+        port: resolvedInternalUserPort,
+        rejectUnauthorized: false,
+      });
+      const cleanup = () => {
+        if (!clientSocket.destroyed) clientSocket.destroy();
+        if (!upstream.destroyed) upstream.destroy();
+      };
+      upstream.once('secureConnect', () => {
+        const hdrLines = [`GET / HTTP/1.1`];
+        for (let i = 0; i < (req.rawHeaders || []).length; i += 2) {
+          const hk = req.rawHeaders[i];
+          const hv = req.rawHeaders[i + 1];
+          if (!hk || hk.toLowerCase() === 'host') continue;
+          hdrLines.push(`${hk}: ${hv}`);
+        }
+        hdrLines.push(`Host: 127.0.0.1:${resolvedInternalUserPort}`, '', '');
+        upstream.write(hdrLines.join('\r\n'));
+        if (head && head.length > 0) upstream.write(head);
+        clientSocket.pipe(upstream);
+        upstream.pipe(clientSocket);
+      });
+      upstream.on('error', cleanup);
+      upstream.on('close', cleanup);
+      clientSocket.on('error', cleanup);
+      clientSocket.on('close', cleanup);
+    } catch {
+      if (!clientSocket.destroyed) clientSocket.destroy();
+    }
+  };
+
   const httpServer = http.createServer(handleRequest);
+  httpServer.on('upgrade', handleUpgrade);
   const hasTls = Boolean(tlsCertPath && tlsKeyPath && fs.existsSync(tlsCertPath) && fs.existsSync(tlsKeyPath));
   let httpsServer = null;
   if (hasTls) {
@@ -2216,6 +2334,7 @@ function createSashimonoWebServer({
       },
       handleRequest
     );
+    httpsServer.on('upgrade', handleUpgrade);
   }
 
   // Dual HTTPS + HTTP multiplexer on a single TCP port (peeks TLS ClientHello byte 0x16)
@@ -2307,6 +2426,7 @@ async function runDaemonMain() {
     cacheDir: process.env.SUPERDEX_CACHE_DIR || path.join(contractDir, 'cache'),
     tlsCertPath,
     tlsKeyPath,
+    sashiVars,
   });
 
   const info = await daemon.listen(port, host);

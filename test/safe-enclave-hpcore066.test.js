@@ -27,6 +27,7 @@ const {
   openSwarmSealedKey,
   verifySafeEnclaveAttestation,
   escapeSashimonoTagValue,
+  normalizeAndValidateCustomDomain,
   buildSafeEnclaveImageRef,
   loadEnclaveRpcSecrets,
 } = require('../src/crypto/enclave');
@@ -418,6 +419,27 @@ describe('evrpanel Safe Enclave & hpcore-0.6.6 Integration', () => {
     // Reject reserved host env vars & invalid volumes
     assert.throws(() => buildSafeEnclaveImageRef({ env: { INTERNAL_SECURITY_LEVEL: 'none' } }), /Reserved Sashimono host env key/);
     assert.throws(() => buildSafeEnclaveImageRef({ volumes: ['contract'] }), /Invalid Safe Enclave volume/);
+
+    // Custom round-robin --domain-- switch validation (single hyphens preserved literally per user-install.sh DOMAIN_REGEX)
+    assert.equal(normalizeAndValidateCustomDomain('https://Trade.My-Super-Dex.io/'), 'trade.my-super-dex.io');
+    assert.throws(() => normalizeAndValidateCustomDomain('localhost'), /publicly routable/);
+    assert.throws(() => normalizeAndValidateCustomDomain('node.local'), /publicly routable/);
+    assert.throws(() => normalizeAndValidateCustomDomain('1.2.3.4'), /IP literal/);
+    assert.throws(() => normalizeAndValidateCustomDomain('bad--dash.example.com'), /"--"/);
+    assert.throws(() => normalizeAndValidateCustomDomain('*.example.com'), /bare FQDN/);
+    const imgWithDomain = buildSafeEnclaveImageRef({
+      baseImage: 'evernode/sashimono:hp.0.6.5-beta-ubt.20.04-njs.20',
+      secLevel: 'mid',
+      domain: 'my-super-dex.io',
+      extend: 'all',
+      volumes: ['var'],
+      secrets: ['superdex_kek'],
+      numberedSwitches: true,
+    });
+    assert.equal(
+      imgWithDomain,
+      'evernode/sashimono:hp.0.6.5-beta-ubt.20.04-njs.20--seclevel--mid--domain--my-super-dex.io--extend--all--vol1--var--sec1--superdex_kek'
+    );
     assert.throws(() => buildSafeEnclaveImageRef({ secrets: ['high'] }), /Ambiguous legacy secret name/);
 
     // *.local shared host nodes (xahau.local / xrpl.local) prioritize ahead of public WAN endpoints

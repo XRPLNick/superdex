@@ -8,6 +8,7 @@
   "scripts": {
     "up": "node scripts/superdex.js up",
     "operator": "node scripts/superdex.js operator",
+    "operator:token": "node scripts/superdex.js operator-token",
     "check-update": "node scripts/superdex.js check-update",
     "update": "node scripts/superdex.js update",
     "sim:evr-xmr": "node sim/simulate-evr-xmr-live.js",

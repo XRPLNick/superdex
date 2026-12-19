@@ -55,6 +55,9 @@ const {
   probeCandidatePreLeaseTls,
   handlePostLeaseVerificationResult,
   canSelectHostForDiversity,
+  shouldDisplayOperatorTokenInTerminal,
+  verifyCustomDomainTxtAuthorization,
+  syncCloudflareClusterDns,
 } = require('../deploy/mainnet/spinup-evernode');
 const { generateTraderIdentity, signSuperDexAction } = require('../sdk/superdex-client');
 
@@ -962,5 +965,91 @@ describe('Mainnet WAN Bootstrap, Zero-Dep Codecs & Esplora Binary Adapter', () =
       { quorumThreshold: 7, maxPerSubnet: 2, maxPerDomain: 2, maxPerAsn: 2 }
     );
     assert.equal(outageGuard.trusted, true, `Expected trusted Pass-4 cohort, got: ${JSON.stringify(outageGuard.violations)}`);
+  });
+
+  it('controls TTY operator token display, verifies INSTANCE_PUBKEY TXT, and syncs Cloudflare round-robin A + _acme-challenge NS records', async () => {
+    // 1. Interactive TTY / flag / CI suppression rules for operator token display
+    assert.equal(shouldDisplayOperatorTokenInTerminal({ showOperatorToken: false, isTTY: true, env: {} }), true);
+    assert.equal(shouldDisplayOperatorTokenInTerminal({ showOperatorToken: false, isTTY: false, env: {} }), false);
+    assert.equal(shouldDisplayOperatorTokenInTerminal({ showOperatorToken: true, isTTY: false, env: { CI: 'true' } }), true);
+    assert.equal(shouldDisplayOperatorTokenInTerminal({ showOperatorToken: false, isTTY: true, env: { CI: 'true' } }), false);
+    assert.equal(shouldDisplayOperatorTokenInTerminal({ showOperatorToken: false, isTTY: true, env: { SUPERDEX_HIDE_OPERATOR_TOKEN: '1' } }), false);
+
+    // 2. DNS TXT ownership verification
+    const ownerPub = 'ed' + 'ab'.repeat(32);
+    const txtOk = await verifyCustomDomainTxtAuthorization('dex.superdex.org', ownerPub, {
+      resolveTxtFn: async () => [['v=spf1 ~all'], [ownerPub.slice(0, 20), ownerPub.slice(20)]],
+    });
+    assert.equal(txtOk.ok, true);
+    assert.equal(txtOk.domain, 'dex.superdex.org');
+    const txtMissing = await verifyCustomDomainTxtAuthorization('dex.superdex.org', ownerPub, {
+      resolveTxtFn: async () => [['unrelated-txt-record']],
+    });
+    assert.equal(txtMissing.ok, false);
+
+    // 3. End-to-end Cloudflare round-robin DNS sync against local mock Cloudflare API v4
+    const records = [
+      { id: 'rec-a-stale', type: 'A', name: 'dex.superdex.org', content: '203.0.113.99', proxied: false, ttl: 60 },
+      { id: 'rec-a-keep', type: 'A', name: 'dex.superdex.org', content: '51.155.107.33', proxied: false, ttl: 60 },
+      { id: 'rec-ns-stale', type: 'NS', name: '_acme-challenge.dex.superdex.org', content: 'oldhost.example.net', ttl: 60 },
+    ];
+    let nextId = 1;
+    const cfSrv = await startTextServer((req, body) => {
+      assert.equal(req.headers.authorization, 'Bearer cf-test-token');
+      const u = new URL(req.url, 'http://127.0.0.1');
+      if (req.method === 'GET' && u.pathname === '/zones') {
+        assert.equal(u.searchParams.get('name'), 'superdex.org');
+        return { contentType: 'application/json', body: JSON.stringify({ success: true, result: [{ id: 'zone-123', name: 'superdex.org' }] }) };
+      }
+      if (req.method === 'GET' && u.pathname === '/zones/zone-123/dns_records') {
+        const type = u.searchParams.get('type');
+        const name = u.searchParams.get('name');
+        const hits = records.filter((r) => (!type || r.type === type) && (!name || r.name === name));
+        return { contentType: 'application/json', body: JSON.stringify({ success: true, result: hits }) };
+      }
+      if (req.method === 'POST' && u.pathname === '/zones/zone-123/dns_records') {
+        const item = { id: `rec-new-${nextId++}`, ...JSON.parse(body) };
+        records.push(item);
+        return { contentType: 'application/json', body: JSON.stringify({ success: true, result: item }) };
+      }
+      if (req.method === 'DELETE' && u.pathname.startsWith('/zones/zone-123/dns_records/')) {
+        const id = u.pathname.split('/').pop();
+        const idx = records.findIndex((r) => r.id === id);
+        if (idx >= 0) records.splice(idx, 1);
+        return { contentType: 'application/json', body: JSON.stringify({ success: true, result: { id } }) };
+      }
+      return { status: 404, contentType: 'application/json', body: JSON.stringify({ success: false, errors: [{ message: 'not found' }] }) };
+    });
+
+    try {
+      const syncRes = await syncCloudflareClusterDns({
+        domain: 'dex.superdex.org',
+        ownerPublicKeyHex: ownerPub,
+        nodes: [
+          { ip: '51.155.107.33', domain: 'evernode4.zerp.network' },
+          { ip: '74.99.183.180', domain: 'snitznode7.snitzcreek.vip' },
+          { ip: '64.223.131.72', domain: 'node27.evernode.online' },
+        ],
+        apiToken: 'cf-test-token',
+        apiBase: cfSrv.url,
+        logger: () => {},
+      });
+      assert.equal(syncRes.ok, true);
+      assert.equal(syncRes.zoneId, 'zone-123');
+      assert.equal(syncRes.removedA, 1);
+      assert.equal(syncRes.removedNs, 1);
+      assert.deepEqual(
+        records.filter((r) => r.type === 'A').map((r) => r.content).sort(),
+        ['51.155.107.33', '64.223.131.72', '74.99.183.180']
+      );
+      assert.equal(records.filter((r) => r.type === 'A').every((r) => r.proxied === false), true, 'A records must be DNS-only (unproxied)');
+      assert.deepEqual(
+        records.filter((r) => r.type === 'NS').map((r) => r.content).sort(),
+        ['evernode4.zerp.network', 'node27.evernode.online', 'snitznode7.snitzcreek.vip']
+      );
+      assert.equal(records.some((r) => r.type === 'TXT' && r.content === ownerPub), true);
+    } finally {
+      await cfSrv.close();
+    }
   });
 });

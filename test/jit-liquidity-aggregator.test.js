@@ -4791,4 +4791,83 @@ describe('Universal 10-Chain / 16-Asset Zero-Prefund JIT Liquidity Aggregator', 
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('fetchLiveUsdPricesDaemon resolves all 18/18 assets (including EVR, XAH & EURC_SOL) via Kraken EURCUSD, per-symbol Bitrue 24hr, and CoinGecko fallback', async () => {
+    const { fetchLiveUsdPricesDaemon } = require('../deploy/sashimono-web-daemon');
+
+    const krakenPayload = {
+      error: [],
+      result: {
+        XXBTZUSD: { c: ['47220.6'], o: '46000.0', v: ['100', '2500'], p: ['47000', '46900'] },
+        XLTCZUSD: { c: ['43.97'], o: '43.00', v: ['100', '5000'], p: ['43.5', '43.5'] },
+        XXMRZUSD: { c: ['377.01'], o: '360.0', v: ['100', '4000'], p: ['370', '370'] },
+        XZECZUSD: { c: ['680.6'], o: '650.0', v: ['100', '1000'], p: ['670', '670'] },
+        DASHUSD:  { c: ['29.357'], o: '28.5', v: ['100', '3000'], p: ['29', '29'] },
+        SOLUSD:   { c: ['60.20'], o: '58.0', v: ['100', '150000'], p: ['59.5', '59.5'] },
+        ALGOUSD:  { c: ['0.10424'], o: '0.101', v: ['100', '2000000'], p: ['0.103', '0.103'] },
+        NEARUSD:  { c: ['2.3974'], o: '2.31', v: ['100', '500000'], p: ['2.35', '2.35'] },
+        ADAUSD:   { c: ['0.133665'], o: '0.13', v: ['100', '8000000'], p: ['0.132', '0.132'] },
+        XXRPZUSD: { c: ['0.79344'], o: '0.78', v: ['100', '20000000'], p: ['0.79', '0.79'] },
+        XXLMZUSD: { c: ['0.119221'], o: '0.115', v: ['100', '9000000'], p: ['0.118', '0.118'] },
+        EURCUSD:  { c: ['1.06665'], o: '1.06683', v: ['100', '1154667'], p: ['1.0666', '1.06665'] },
+      },
+    };
+
+    // Case 1: Kraken + Bitrue per-symbol 24hr succeed (must NEVER call deprecated parameterless /api/v1/ticker/price!)
+    const mockHttpPrimary = async (url) => {
+      assert.equal(url.includes('/api/v1/ticker/price'), false, 'Must not call deprecated HTTP-412 parameterless Bitrue endpoint');
+      if (url.includes('api.kraken.com/0/public/Ticker')) {
+        assert.ok(url.includes('EURCUSD'), 'Kraken Ticker query must request EURCUSD');
+        return { statusCode: 200, headers: {}, text: JSON.stringify(krakenPayload) };
+      }
+      if (url.includes('ticker/24hr?symbol=EVRUSDT')) {
+        return { statusCode: 200, headers: {}, text: JSON.stringify([{ symbol: 'EVRUSDT', lastPrice: '0.1546', priceChangePercent: '12.60', quoteVolume: '6220.72' }]) };
+      }
+      if (url.includes('ticker/24hr?symbol=XAHUSDT')) {
+        return { statusCode: 200, headers: {}, text: JSON.stringify([{ symbol: 'XAHUSDT', lastPrice: '0.03181', priceChangePercent: '0.82', quoteVolume: '17701.39' }]) };
+      }
+      return { statusCode: 503, headers: {}, text: '{}' };
+    };
+
+    const res1 = await fetchLiveUsdPricesDaemon({ httpClient: mockHttpPrimary });
+    assert.equal(res1.ok, true);
+    const expected18 = [
+      'BTC', 'LTC', 'XMR', 'ZEC', 'DASH', 'SOL', 'ALGO', 'NEAR', 'ADA',
+      'XRP', 'XLM', 'EVR', 'XAH', 'RLUSD', 'USDC_XRP', 'USDC_SOL', 'USDC_XLM', 'USDC_ALGO', 'EURC_SOL',
+    ];
+    for (const sym of expected18) {
+      assert.ok(res1.prices[sym] > 0, `Expected positive live price for ${sym}, got ${res1.prices[sym]}`);
+    }
+    assert.equal(res1.prices.EVR, 0.1546);
+    assert.equal(res1.sources.EVR, 'bitrue');
+    assert.equal(res1.changes24h.EVR, 12.6);
+    assert.equal(res1.prices.XAH, 0.03181);
+    assert.equal(res1.sources.XAH, 'bitrue');
+    assert.equal(res1.prices.EURC_SOL, 1.06665);
+    assert.equal(res1.sources.EURC_SOL, 'kraken');
+
+    // Case 2: Bitrue blocked (412/503) -> CoinGecko backup supplies EVR, XAH & EURC_SOL cleanly!
+    const mockHttpCgBackup = async (url) => {
+      if (url.includes('api.coingecko.com/api/v3/simple/price')) {
+        return {
+          statusCode: 200,
+          headers: {},
+          text: JSON.stringify({
+            evernode: { usd: 0.1545, usd_24h_change: 12.62, usd_24h_vol: 986.23 },
+            xahau: { usd: 0.03179, usd_24h_change: 0.84, usd_24h_vol: 2676.22 },
+            'euro-coin': { usd: 1.067, usd_24h_change: -0.01, usd_24h_vol: 11576406 },
+          }),
+        };
+      }
+      return { statusCode: 412, headers: {}, text: '{}' };
+    };
+    const res2 = await fetchLiveUsdPricesDaemon({ httpClient: mockHttpCgBackup });
+    assert.equal(res2.ok, true);
+    assert.equal(res2.prices.EVR, 0.1545);
+    assert.equal(res2.sources.EVR, 'coingecko');
+    assert.equal(res2.prices.XAH, 0.03179);
+    assert.equal(res2.sources.XAH, 'coingecko');
+    assert.equal(res2.prices.EURC_SOL, 1.067);
+    assert.equal(res2.sources.EURC_SOL, 'coingecko');
+  });
 });

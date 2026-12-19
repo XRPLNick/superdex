@@ -1030,6 +1030,43 @@ function escapeSashimonoTagValue(val) {
     .replace(/ /g, '__');
 }
 
+function normalizeAndValidateCustomDomain(domain) {
+  let clean = String(domain || '').trim().toLowerCase();
+  clean = clean.replace(/^https?:\/\//i, '');
+  clean = clean.replace(/\/+$/, '');
+  clean = clean.replace(/\.+$/, '');
+  if (!clean) {
+    throw new Error('Custom domain cannot be empty');
+  }
+  if (clean.length > 253) {
+    throw new Error(`Custom domain exceeds 253 characters: ${clean}`);
+  }
+  if (clean.includes('--')) {
+    throw new Error(`Custom domain must not contain "--" (reserved Sashimono switch delimiter): ${clean}`);
+  }
+  if (clean.includes('/') || clean.includes(':') || clean.includes('*') || /\s/.test(clean)) {
+    throw new Error(`Custom domain must be a bare FQDN without scheme, port, wildcard, or path: ${domain}`);
+  }
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(clean)) {
+    throw new Error(`Custom domain must be a public FQDN, not an IP literal: ${clean}`);
+  }
+  if (
+    clean === 'localhost' ||
+    clean.endsWith('.localhost') ||
+    clean.endsWith('.local') ||
+    clean.endsWith('.internal') ||
+    clean.endsWith('.lan') ||
+    clean.endsWith('.home.arpa') ||
+    clean.endsWith('.arpa')
+  ) {
+    throw new Error(`Custom domain must be a publicly routable FQDN: ${clean}`);
+  }
+  if (!/^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(clean)) {
+    throw new Error(`Invalid custom domain FQDN: ${domain}`);
+  }
+  return clean;
+}
+
 function buildSafeEnclaveImageRef({
   baseImage = DEFAULT_SAFE_ENCLAVE_IMAGE,
   secLevel = 'high',
@@ -1038,6 +1075,12 @@ function buildSafeEnclaveImageRef({
   extend = 'all',
   readOnly = false,
   securityApi = null,
+  domain = null,
+  subdomain = null,
+  ssl = null,
+  proxySsl = null,
+  dnsMode = null,
+  crowdsec = null,
   env = {},
   numberedSwitches = false,
 } = {}) {
@@ -1074,6 +1117,40 @@ function buildSafeEnclaveImageRef({
 
   if (readOnly) {
     parts.push('--readonly--true');
+  }
+
+  if (domain) {
+    // Upstream user-install.sh validates --domain--<fqdn> literally against DOMAIN_REGEX (single hyphens preserved)
+    const cleanDomain = normalizeAndValidateCustomDomain(domain);
+    parts.push(`--domain--${cleanDomain}`);
+  }
+
+  if (subdomain) {
+    const cleanSub = String(subdomain).trim().toLowerCase();
+    if (!cleanSub || cleanSub.includes('--') || !/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(cleanSub)) {
+      throw new Error(`Invalid custom subdomain label: ${subdomain}`);
+    }
+    parts.push(`--subdomain--${cleanSub}`);
+  }
+
+  if (ssl === false) {
+    parts.push('--ssl--false');
+  }
+
+  if (proxySsl === false) {
+    parts.push('--proxyssl--false');
+  }
+
+  if (dnsMode) {
+    const cleanDns = String(dnsMode).trim().toLowerCase();
+    if (!cleanDns || cleanDns.includes('--') || !/^[a-z0-9_-]{1,32}$/.test(cleanDns)) {
+      throw new Error(`Invalid --dns mode: ${dnsMode}`);
+    }
+    parts.push(`--dns--${cleanDns}`);
+  }
+
+  if (crowdsec === false) {
+    parts.push('--crowdsec--false');
   }
 
   if (extend) {
@@ -1172,6 +1249,7 @@ module.exports = {
   verifySafeEnclaveAttestation,
   inspectPublicEvrPanelTelemetry,
   escapeSashimonoTagValue,
+  normalizeAndValidateCustomDomain,
   buildSafeEnclaveImageRef,
   loadEnclaveRpcSecrets,
 };

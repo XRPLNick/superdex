@@ -25,6 +25,7 @@
  */
 
 const crypto = require('crypto');
+const dns = require('dns');
 const fs = require('fs');
 const https = require('https');
 const net = require('net');
@@ -55,6 +56,7 @@ const { deriveSingleKeyTaprootWallet } = require('../../src/chains/bitcoin-tapro
 const { generateMoneroStandardWallet } = require('../../src/chains/monero');
 const {
   buildSafeEnclaveImageRef,
+  normalizeAndValidateCustomDomain,
   sealKekForValidatorNode,
   inspectPublicEvrPanelTelemetry,
 } = require('../../src/crypto/enclave');
@@ -1043,6 +1045,7 @@ async function ensureAllChainWallets() {
         XRP: generateXrplWallet(),
         XLM: generateStellarWallet(),
       },
+      hpOwner: generateHpOwnerKeypair(),
     };
   } else {
     wallets.trader = wallets.trader || {};
@@ -1060,6 +1063,10 @@ async function ensureAllChainWallets() {
       };
       dirty = true;
     }
+    if (!wallets.hpOwner?.publicKeyHex || !wallets.hpOwner?.privateKeyHex || !wallets.hpOwner?.rawPrivHex) {
+      wallets.hpOwner = generateHpOwnerKeypair();
+      dirty = true;
+    }
   }
 
   if (dirty) {
@@ -1072,6 +1079,7 @@ async function ensureAllChainWallets() {
         mode: 'zero-prefund-evernode-all-in-one',
         note: 'Fund ONLY the single Xahau Mainnet address below (~4 XAH). SuperDex automatically sets its EVR trustline, buys EVR on Xahau Native DEX, spins up your all-in-one Evernode Safe Enclave cluster (Contract + Website Terminal UI + Private /operator Dashboard), and runs the 12-chain Zero-Prefund JIT Liquidity Aggregator Solver.',
         xahauOperatorAddress: wallets.tenant.address,
+        customDomainInstancePubKeyTxt: wallets.hpOwner?.publicKeyHex || null,
         recommendedXah: '4 XAH (covers 2-3 Safe Enclave leases, Xahau vault reserve & automatic EVR DEX top-up)',
         optionalSolverFloatAddresses: {
           XMR: wallets.trader.XMR?.address || null,
@@ -1084,6 +1092,195 @@ async function ensureAllChainWallets() {
     );
   }
   return { wallets, created };
+}
+
+function shouldDisplayOperatorTokenInTerminal({
+  showOperatorToken = false,
+  isTTY = Boolean(process.stdout && process.stdout.isTTY),
+  env = process.env,
+} = {}) {
+  if (showOperatorToken === true) return true;
+  if (!isTTY) return false;
+  if (String(env?.CI || '').trim().toLowerCase() === 'true') return false;
+  if (String(env?.SUPERDEX_HIDE_OPERATOR_TOKEN || '').trim() === '1') return false;
+  return true;
+}
+
+async function verifyCustomDomainTxtAuthorization(
+  domain,
+  ownerPublicKeyHex,
+  { resolveTxtFn = dns.promises.resolveTxt } = {}
+) {
+  const cleanDomain = normalizeAndValidateCustomDomain(domain);
+  const expected = String(ownerPublicKeyHex || '').trim();
+  if (!expected || expected.length < 16) {
+    throw new Error('verifyCustomDomainTxtAuthorization requires ownerPublicKeyHex');
+  }
+  let records = [];
+  try {
+    const raw = await resolveTxtFn(cleanDomain);
+    if (Array.isArray(raw)) {
+      records = raw.map((chunks) => (Array.isArray(chunks) ? chunks.join('') : String(chunks || '')));
+    }
+  } catch {
+    records = [];
+  }
+  const ok = records.some((r) => r.includes(expected));
+  return {
+    ok,
+    domain: cleanDomain,
+    ownerPublicKeyHex: expected,
+    records,
+  };
+}
+
+async function syncCloudflareClusterDns({
+  domain,
+  ownerPublicKeyHex,
+  nodes = [],
+  apiToken,
+  zoneId = null,
+  apiBase = 'https://api.cloudflare.com/client/v4',
+  httpClient = httpRequest,
+  logger = console.log,
+} = {}) {
+  const cleanDomain = normalizeAndValidateCustomDomain(domain);
+  const token = String(apiToken || '').trim();
+  if (!token) throw new Error('syncCloudflareClusterDns requires Cloudflare apiToken');
+  const cleanOwnerPub = String(ownerPublicKeyHex || '').trim();
+  if (!cleanOwnerPub) throw new Error('syncCloudflareClusterDns requires ownerPublicKeyHex');
+
+  const cleanBase = String(apiBase || 'https://api.cloudflare.com/client/v4').replace(/\/+$/, '');
+  const cfApi = async (method, subPath, payload = null) => {
+    const res = await httpClient(`${cleanBase}${subPath}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: payload !== null ? JSON.stringify(payload) : null,
+      timeoutMs: 12000,
+    });
+    let parsed = null;
+    try {
+      parsed = JSON.parse(res.text || '{}');
+    } catch {
+      parsed = null;
+    }
+    if (res.statusCode < 200 || res.statusCode >= 300 || !parsed || parsed.success !== true) {
+      const errMsg = parsed?.errors?.map((e) => e.message).join('; ') || `HTTP ${res.statusCode}`;
+      throw new Error(`Cloudflare DNS API ${method} ${subPath} failed: ${errMsg}`);
+    }
+    return parsed.result;
+  };
+
+  let resolvedZoneId = zoneId ? String(zoneId).trim() : '';
+  if (!resolvedZoneId) {
+    const rootDomain = extractRegistrableDomain(cleanDomain);
+    const zones = await cfApi('GET', `/zones?name=${encodeURIComponent(rootDomain)}`);
+    if (!Array.isArray(zones) || zones.length === 0 || !zones[0]?.id) {
+      throw new Error(`Cloudflare zone not found for "${rootDomain}"`);
+    }
+    resolvedZoneId = String(zones[0].id);
+  }
+
+  const targetIps = [...new Set((nodes || []).map((n) => String(n?.ip || '').trim()).filter((ip) => net.isIPv4(ip)))];
+  const targetDomains = [...new Set(
+    (nodes || [])
+      .map((n) => String(n?.domain || '').trim().toLowerCase().replace(/\.+$/, ''))
+      .filter(Boolean)
+  )];
+  const acmeChallengeName = `_acme-challenge.${cleanDomain}`;
+
+  // 1. Ensure INSTANCE_PUBKEY TXT record exists on cleanDomain
+  const existingTxt = await cfApi(
+    'GET',
+    `/zones/${resolvedZoneId}/dns_records?type=TXT&name=${encodeURIComponent(cleanDomain)}&per_page=100`
+  );
+  const hasTxt = (Array.isArray(existingTxt) ? existingTxt : []).some((r) =>
+    String(r?.content || '').includes(cleanOwnerPub)
+  );
+  if (!hasTxt) {
+    await cfApi('POST', `/zones/${resolvedZoneId}/dns_records`, {
+      type: 'TXT',
+      name: cleanDomain,
+      content: cleanOwnerPub,
+      ttl: 60,
+    });
+  }
+
+  // 2. Sync unproxied round-robin A records on cleanDomain (DNS-only so evrPanel hosts terminate TLS directly)
+  const existingA = await cfApi(
+    'GET',
+    `/zones/${resolvedZoneId}/dns_records?type=A&name=${encodeURIComponent(cleanDomain)}&per_page=100`
+  );
+  const existingAList = Array.isArray(existingA) ? existingA : [];
+  const existingIpSet = new Set(existingAList.map((r) => String(r?.content || '').trim()));
+  const targetIpSet = new Set(targetIps);
+  for (const ip of targetIps) {
+    if (!existingIpSet.has(ip)) {
+      await cfApi('POST', `/zones/${resolvedZoneId}/dns_records`, {
+        type: 'A',
+        name: cleanDomain,
+        content: ip,
+        ttl: 60,
+        proxied: false,
+      });
+    }
+  }
+  let removedA = 0;
+  for (const rec of existingAList) {
+    const recIp = String(rec?.content || '').trim();
+    if (!targetIpSet.has(recIp) && rec?.id) {
+      await cfApi('DELETE', `/zones/${resolvedZoneId}/dns_records/${rec.id}`);
+      removedA += 1;
+    }
+  }
+
+  // 3. Sync _acme-challenge.<cleanDomain> NS delegation records pointing to all leased Evernode hostnames
+  const existingNs = await cfApi(
+    'GET',
+    `/zones/${resolvedZoneId}/dns_records?type=NS&name=${encodeURIComponent(acmeChallengeName)}&per_page=100`
+  );
+  const existingNsList = Array.isArray(existingNs) ? existingNs : [];
+  const existingNsSet = new Set(existingNsList.map((r) => String(r?.content || '').trim().toLowerCase().replace(/\.+$/, '')));
+  const targetNsSet = new Set(targetDomains);
+  for (const hostDom of targetDomains) {
+    if (!existingNsSet.has(hostDom)) {
+      await cfApi('POST', `/zones/${resolvedZoneId}/dns_records`, {
+        type: 'NS',
+        name: acmeChallengeName,
+        content: hostDom,
+        ttl: 60,
+      });
+    }
+  }
+  let removedNs = 0;
+  for (const rec of existingNsList) {
+    const recHost = String(rec?.content || '').trim().toLowerCase().replace(/\.+$/, '');
+    if (!targetNsSet.has(recHost) && rec?.id) {
+      await cfApi('DELETE', `/zones/${resolvedZoneId}/dns_records/${rec.id}`);
+      removedNs += 1;
+    }
+  }
+
+  logger(
+    `  [DNS] Cloudflare round-robin synced for ${cleanDomain}: ` +
+    `TXT(INSTANCE_PUBKEY)=ok, A=${targetIps.length} IP(s) (-${removedA} stale), ` +
+    `NS(${acmeChallengeName})=${targetDomains.length} host(s) (-${removedNs} stale)`
+  );
+
+  return {
+    ok: true,
+    zoneId: resolvedZoneId,
+    domain: cleanDomain,
+    txtAuthorized: true,
+    aRecords: targetIps,
+    nsRecords: targetDomains,
+    removedA,
+    removedNs,
+  };
 }
 
 function loadOrCreateOperatorToken() {
@@ -1754,6 +1951,11 @@ async function spinupEvernode({
   quorumProfile = 'production',
   moments = 2,
   feeBps = 25,
+  domain = null,
+  cloudflareToken = process.env.CLOUDFLARE_API_TOKEN || null,
+  cloudflareZoneId = process.env.CLOUDFLARE_ZONE_ID || null,
+  skipDnsCheck = false,
+  showOperatorToken = false,
   deployOnly = false,
   solverOnly = false,
   teardown = false,
@@ -1783,10 +1985,14 @@ async function spinupEvernode({
   const targetQuorum = resolvedQuorum.quorumThreshold;
   const targetThresholdPct = resolvedQuorum.hpThresholdPct;
   const targetMoments = Math.max(1, Math.min(12, Number(moments || 2)));
+  const customDomain = domain ? normalizeAndValidateCustomDomain(domain) : null;
 
   console.log('========================================================================');
   console.log('  SUPERDEX — All-in-One Evernode Mainnet Spin-Up (Zero-Prefund + UI)');
   console.log(`  Quorum Profile: ${resolvedQuorum.label}`);
+  if (customDomain) {
+    console.log(`  Cluster Domain: https://${customDomain}/ (--domain--${customDomain} round-robin)`);
+  }
   console.log('========================================================================');
   if (resolvedQuorum.profile === 'canary') {
     console.log('  [Security Notice] 2-of-2 canary mode has 0 crash fault tolerance (1 offline host halts consensus).');
@@ -1794,6 +2000,30 @@ async function spinupEvernode({
   }
 
   const { wallets, created } = await ensureAllChainWallets();
+  const ownerKeys = (wallets.hpOwner?.publicKeyHex && wallets.hpOwner?.privateKeyHex && wallets.hpOwner?.rawPrivHex)
+    ? wallets.hpOwner
+    : generateHpOwnerKeypair();
+
+  if (customDomain && !cloudflareToken && !skipDnsCheck) {
+    const txtCheck = await verifyCustomDomainTxtAuthorization(customDomain, ownerKeys.publicKeyHex);
+    if (!txtCheck.ok) {
+      console.log(`\n[DNS Setup Required] Authorize your custom round-robin cluster domain (${customDomain}):`);
+      console.log(`  1. Add a DNS TXT record on "${customDomain}" containing your persistent INSTANCE_PUBKEY:`);
+      console.log(`       Type : TXT`);
+      console.log(`       Name : ${customDomain}`);
+      console.log(`       Value: ${ownerKeys.publicKeyHex}`);
+      console.log('  2. Optional (100% automatic 10-host round-robin A + _acme-challenge NS sync):');
+      console.log('       Export CLOUDFLARE_API_TOKEN=<zone-dns-edit-token> and re-run with --domain ' + customDomain);
+      console.log('     Or after setting the TXT record manually, re-run (or pass --skip-dns-check while propagating):');
+      console.log(`       npm run up -- --mode evernode --domain ${customDomain}\n`);
+      return {
+        needsDnsAuthorization: true,
+        domain: customDomain,
+        instancePubKeyTxt: ownerKeys.publicKeyHex,
+      };
+    }
+    console.log(`[Phase 0] Verified DNS TXT authorization for ${customDomain} (INSTANCE_PUBKEY matched).`);
+  }
   const minRequiredXah = Number((1.0 + 0.2 * (1 + targetClusterSize) + 0.05).toFixed(4));
   const recommendedXah = Math.max(4, Math.ceil(minRequiredXah + 2));
   let xahTenant = await queryXrplAccount(XAHAU_RPC_URL, wallets.tenant.address, { peer: EVR_ISSUER, currency: 'EVR' });
@@ -2220,9 +2450,23 @@ async function spinupEvernode({
 
   const clusterId = `superdex-mainnet-${crypto.randomBytes(3).toString('hex')}`;
   const sharedContractId = crypto.randomUUID();
-  const ownerKeys = generateHpOwnerKeypair();
   const nodes = [];
   let cumulativeEvrSpent = 0;
+
+  if (customDomain && cloudflareToken) {
+    const preStageNodes = queue.slice(0, targetClusterSize);
+    if (preStageNodes.length > 0) {
+      console.log(`  [Phase 1] Pre-staging Cloudflare round-robin DNS (TXT + A + _acme-challenge NS) for ${customDomain}...`);
+      await syncCloudflareClusterDns({
+        domain: customDomain,
+        ownerPublicKeyHex: ownerKeys.publicKeyHex,
+        nodes: preStageNodes,
+        apiToken: cloudflareToken,
+        zoneId: cloudflareZoneId,
+      });
+      await sleep(3000);
+    }
+  }
 
   const saveCluster = (extra = {}) => {
     const doc = {
@@ -2231,6 +2475,7 @@ async function spinupEvernode({
       network: 'mainnet',
       contractId: sharedContractId,
       ownerPublicKey: ownerKeys.publicKeyHex,
+      customDomain: customDomain || null,
       quorumThreshold: targetQuorum,
       quorumSize: targetClusterSize,
       xahauVaultAddress: xahVaultAddr,
@@ -2348,6 +2593,7 @@ async function spinupEvernode({
       const deployImage = buildSafeEnclaveImageRef({
         baseImage: 'evernode/sashimono:hp.0.6.5-beta-ubt.20.04-njs.20',
         secLevel: host.isV31 ? 'mid' : null,
+        domain: customDomain || null,
         extend: 'all',
         volumes: ['var'],
         secrets: ['superdex_kek'],
@@ -2525,6 +2771,27 @@ async function spinupEvernode({
       }
       saveCluster();
     }
+
+    if (customDomain) {
+      if (cloudflareToken) {
+        await syncCloudflareClusterDns({
+          domain: customDomain,
+          ownerPublicKeyHex: ownerKeys.publicKeyHex,
+          nodes,
+          apiToken: cloudflareToken,
+          zoneId: cloudflareZoneId,
+        });
+      } else {
+        console.log(`\n  [DNS] Configure round-robin DNS records for ${customDomain} across your ${nodes.length} validators:`);
+        console.log(`        TXT ${customDomain} -> ${ownerKeys.publicKeyHex}`);
+        for (const n of nodes) {
+          console.log(`        A   ${customDomain} -> ${n.ip}  (DNS-only / unproxied)`);
+        }
+        for (const n of nodes) {
+          console.log(`        NS  _acme-challenge.${customDomain} -> ${n.domain}`);
+        }
+      }
+    }
   } finally {
     await tenant.disconnect().catch(() => {});
     await xrplApi.disconnect().catch(() => {});
@@ -2557,6 +2824,8 @@ async function spinupEvernode({
     mode: 'evernode',
     hostedOnEvernode: true,
     clusterId,
+    customDomain: customDomain || null,
+    publicUrl: customDomain ? `https://${customDomain}/` : `${nodes[0].webUrl}/`,
     quorumThreshold: targetQuorum,
     endpoints: nodes.map((n) => n.wsUrl),
     vaultAddresses: { ...configuredVaultAccounts },
@@ -2802,6 +3071,22 @@ async function spinupEvernode({
     throw new Error(`Evernode-hosted Web Terminal failed CA-trusted HTTPS check on ${nodes[0].webUrl}`);
   }
 
+  let customDomainReady = false;
+  if (customDomain) {
+    try {
+      const [domMeta, domGate] = await Promise.all([
+        strictHttpsGet(`https://${customDomain}/superdex-meta.json`, 8000),
+        strictHttpsGet(`https://${customDomain}/operator`, 8000),
+      ]);
+      if (domMeta.statusCode === 200 && domGate.statusCode === 401) {
+        customDomainReady = true;
+        console.log(`  [OK] Round-Robin Domain HTTPS: https://${customDomain}/  |  Operator Gate: https://${customDomain}/operator (401 verified)`);
+      }
+    } catch {
+      console.log(`  [INFO] Custom domain https://${customDomain}/ TLS/DNS still propagating (evrPanel auto-issues via _acme-challenge NS & syncs across all ${nodes.length} hosts).`);
+    }
+  }
+
   const savedCluster = saveCluster({
     codeHash: bundle.codeHash,
     clusterLocked: true,
@@ -2812,24 +3097,39 @@ async function spinupEvernode({
     webHosting: {
       hostedOnEvernode: true,
       tlsTrustedByPublicCa: true,
+      customDomain: customDomain || null,
+      customDomainReady,
+      publicUrl: customDomain ? `https://${customDomain}/` : `${nodes[0].webUrl}/`,
+      operatorUrl: customDomain ? `https://${customDomain}/operator` : `${nodes[0].webUrl}/operator`,
       urls: nodes.map((n) => `${n.webUrl}/`),
       operatorUrls: nodes.map((n) => `${n.webUrl}/operator`),
     },
   });
 
+  const displayTokenInTerminal = shouldDisplayOperatorTokenInTerminal({ showOperatorToken });
   console.log('\n========================================================================');
   console.log('  SUPERDEX IS LIVE ON EVERNODE MAINNET (ALL-IN-ONE)');
   console.log('========================================================================');
+  if (customDomain) {
+    console.log(`  Cluster Round-Robin Trading UI : https://${customDomain}/  (round-robins across ${nodes.length} validators)`);
+    console.log(`  Cluster Round-Robin Operator UI: https://${customDomain}/operator`);
+  }
   for (const n of nodes) {
     console.log(`  Validator #${n.index} Public Trading UI  : ${n.webUrl}/`);
     console.log(`  Validator #${n.index} Private Operator UI: ${n.webUrl}/operator`);
   }
   console.log(`  Operator Token (0600 file)     : ${OPERATOR_TOKEN_FILE}`);
+  if (displayTokenInTerminal) {
+    console.log(`  Operator Login Token (PRIVATE) : ${operatorToken}`);
+    console.log('                                   [LOCAL TTY ONLY — REDACT BEFORE SHARING LOGS]');
+  } else {
+    console.log('  Operator Login Token           : (hidden in non-TTY output — run `npm run operator:token` to view)');
+  }
   console.log(`  Quorum Security Posture        : ${resolvedQuorum.label}`);
   console.log(`  Vault Custody Verification     : 10/10 zero-operator-custody (retired=[${Object.keys(vaultCustody.retiredProofs).join(', ')}], masterlessFrost=all remaining)`);
   console.log(`  Zero-Prefund Vaults            : ALL 12 chains / 18 assets ($0 vault pre-funding)`);
   console.log(`  Safe Enclave Keys Sealed       : ${finalStatuses.reduce((a, s) => a + Number(s.safeEnclave?.filesSealed || 0), 0)}/${finalStatuses.reduce((a, s) => a + Number(s.safeEnclave?.filesTotal || 0), 0)} AES-256-GCM`);
-  console.log(`  [WEB_TERMINAL_READY] ${nodes[0].webUrl}/`);
+  console.log(`  [WEB_TERMINAL_READY] ${customDomain ? `https://${customDomain}/` : `${nodes[0].webUrl}/`}`);
 
   if (deployOnly) {
     return savedCluster;
@@ -2846,6 +3146,11 @@ if (require.main === module) {
     quorumProfile: 'production',
     moments: 2,
     feeBps: 25,
+    domain: null,
+    cloudflareToken: process.env.CLOUDFLARE_API_TOKEN || null,
+    cloudflareZoneId: process.env.CLOUDFLARE_ZONE_ID || null,
+    skipDnsCheck: argv.includes('--skip-dns-check'),
+    showOperatorToken: argv.includes('--show-operator-token'),
     federationPeers: [],
     deployOnly: argv.includes('--deploy-only'),
     solverOnly: argv.includes('--solver-only'),
@@ -2856,6 +3161,9 @@ if (require.main === module) {
     else if (argv[i] === '--quorum-profile' && argv[i + 1]) opts.quorumProfile = String(argv[++i]).trim().toLowerCase();
     else if (argv[i] === '--moments' && argv[i + 1]) opts.moments = Number(argv[++i]);
     else if (argv[i] === '--fee-bps' && argv[i + 1]) opts.feeBps = Number(argv[++i]);
+    else if (argv[i] === '--domain' && argv[i + 1]) opts.domain = String(argv[++i]).trim();
+    else if (argv[i] === '--cloudflare-token' && argv[i + 1]) opts.cloudflareToken = String(argv[++i]).trim();
+    else if (argv[i] === '--cloudflare-zone-id' && argv[i + 1]) opts.cloudflareZoneId = String(argv[++i]).trim();
     else if (argv[i] === '--federation-peers' && argv[i + 1]) {
       opts.federationPeers = String(argv[++i]).split(',').map((s) => s.trim()).filter(Boolean);
     }
@@ -2887,5 +3195,8 @@ module.exports = {
   teardownActiveCluster,
   ensureAllChainWallets,
   loadOrCreateOperatorToken,
+  shouldDisplayOperatorTokenInTerminal,
+  verifyCustomDomainTxtAuthorization,
+  syncCloudflareClusterDns,
   buildAllVenuesRouter,
 };

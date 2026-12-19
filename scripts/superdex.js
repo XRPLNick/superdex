@@ -54,9 +54,11 @@ function printHelp() {
     'Usage:',
     '  node scripts/superdex.js up [--mode sandbox|local|evernode] [--port 8420] [--host 127.0.0.1]',
     '                              [--quorum-profile production|sovereign|compact|standard|canary] [--replicas 2..15]',
+    '                              [--domain <fqdn>] [--cloudflare-token <tok>] [--cloudflare-zone-id <id>] [--skip-dns-check]',
     '                              [--moments 2] [--fee-bps 25] [--federation-peers URL1,URL2,...]',
-    '                              [--deploy-only] [--teardown] [--assets ALL|BTC,XMR,EVR,...]',
+    '                              [--show-operator-token] [--deploy-only] [--teardown] [--assets ALL|BTC,XMR,EVR,...]',
     '  node scripts/superdex.js operator [--port 8420] [--host 127.0.0.1]',
+    '  node scripts/superdex.js operator-token [--json]',
     '  node scripts/superdex.js check-update [--repo XRPLNick/superdex] [--branch main]',
     '                                        [--webhook <URL>] [--watch-sec <N>] [--json]',
     '  node scripts/superdex.js update [--dry-run]',
@@ -65,8 +67,10 @@ function printHelp() {
     '  npm run up                             Start self-hosted web terminal immediately (< 2s)',
     '  npm run up -- --mode local             Launch 5-node local BFT HotPocket cluster + web UI (~15s)',
     '  npm run up -- --mode evernode          All-in-one Evernode Mainnet deploy (Contract + Web UI + /operator + JIT Solver)',
+    '  npm run up -- --mode evernode --domain dex.example.com  Deploy with single round-robin cluster domain (port 443)',
     '  npm run up -- --mode evernode --teardown Terminate active Evernode Mainnet leases & reclaim XAH reserves',
     '  npm run operator                       Launch Private Operator Dashboard (/operator) with 256-bit token',
+    '  npm run operator:token                 Display your Operator Dashboard login token & active /operator URLs',
     '  npm run check-update                   Check if XRPLNick/superdex has new commits or releases',
     '  npm run update                         Fast-forward pull & rebuild sealed contract + web bundle',
   ].join('\n'));
@@ -88,6 +92,11 @@ function parseSuperdexCli(argv) {
     quorumProfile: 'production',
     federationPeers: [],
     moments: 2,
+    domain: null,
+    cloudflareToken: process.env.CLOUDFLARE_API_TOKEN || null,
+    cloudflareZoneId: process.env.CLOUDFLARE_ZONE_ID || null,
+    skipDnsCheck: false,
+    showOperatorToken: false,
     deployOnly: false,
     solverOnly: false,
     teardown: false,
@@ -113,6 +122,11 @@ function parseSuperdexCli(argv) {
       opts.federationPeers = String(args[++i]).split(',').map((s) => s.trim()).filter(Boolean);
     }
     else if (a === '--moments' && args[i + 1]) opts.moments = Number(args[++i]);
+    else if (a === '--domain' && args[i + 1]) opts.domain = String(args[++i]).trim();
+    else if (a === '--cloudflare-token' && args[i + 1]) opts.cloudflareToken = String(args[++i]).trim();
+    else if (a === '--cloudflare-zone-id' && args[i + 1]) opts.cloudflareZoneId = String(args[++i]).trim();
+    else if (a === '--skip-dns-check') opts.skipDnsCheck = true;
+    else if (a === '--show-operator-token') opts.showOperatorToken = true;
     else if (a === '--deploy-only') opts.deployOnly = true;
     else if (a === '--solver-only') opts.solverOnly = true;
     else if (a === '--teardown') opts.teardown = true;
@@ -337,6 +351,11 @@ async function runUp(opts) {
       quorumProfile: opts.quorumProfile,
       moments: opts.moments,
       feeBps: opts.feeBps,
+      domain: opts.domain,
+      cloudflareToken: opts.cloudflareToken,
+      cloudflareZoneId: opts.cloudflareZoneId,
+      skipDnsCheck: opts.skipDnsCheck,
+      showOperatorToken: opts.showOperatorToken,
       federationPeers: opts.federationPeers,
       deployOnly: opts.deployOnly,
       solverOnly: opts.solverOnly,
@@ -441,6 +460,61 @@ async function runOperator(opts) {
   console.log('  Press Ctrl+C to stop.');
 }
 
+function runOperatorToken(opts) {
+  const tokenFile = path.join(ROOT, '.superdex-operator-token');
+  let token = '';
+  if (fs.existsSync(tokenFile)) {
+    token = fs.readFileSync(tokenFile, 'utf8').trim();
+  }
+  if (!token || token.length < 32) {
+    token = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(tokenFile, `${token}\n`, { mode: 0o600 });
+    fs.chmodSync(tokenFile, 0o600);
+  }
+  const clusterFile = path.join(ROOT, 'deploy', 'mainnet', 'out', 'cluster.mainnet.json');
+  const walletsFile = path.join(ROOT, 'deploy', 'mainnet', 'out', 'wallets.mainnet.json');
+  let clusterData = null;
+  let walletsData = null;
+  if (fs.existsSync(clusterFile)) {
+    try { clusterData = JSON.parse(fs.readFileSync(clusterFile, 'utf8')); } catch {}
+  }
+  if (fs.existsSync(walletsFile)) {
+    try { walletsData = JSON.parse(fs.readFileSync(walletsFile, 'utf8')); } catch {}
+  }
+  const customDomain = clusterData?.customDomain || clusterData?.webHosting?.customDomain || null;
+  const validatorOperatorUrls = (clusterData?.nodes || [])
+    .map((n) => (n?.webUrl ? `${n.webUrl}/operator` : null))
+    .filter(Boolean);
+  const out = {
+    tokenFile,
+    operatorToken: token,
+    customDomain,
+    roundRobinOperatorUrl: customDomain ? `https://${customDomain}/operator` : null,
+    validatorOperatorUrls,
+    instancePubKeyTxt: walletsData?.hpOwner?.publicKeyHex || clusterData?.ownerPublicKey || null,
+  };
+  if (opts.json) {
+    console.log(JSON.stringify(out, null, 2));
+    return out;
+  }
+  console.log('========================================================================');
+  console.log('  SUPERDEX — Private Operator Dashboard Token');
+  console.log('========================================================================');
+  console.log(`  Operator Login Token (PRIVATE) : ${token}`);
+  console.log(`  Token File (0600)              : ${tokenFile}`);
+  if (out.roundRobinOperatorUrl) {
+    console.log(`  Cluster Round-Robin /operator  : ${out.roundRobinOperatorUrl}`);
+  }
+  if (validatorOperatorUrls.length > 0) {
+    console.log(`  Primary Validator /operator    : ${validatorOperatorUrls[0]}`);
+  }
+  if (out.instancePubKeyTxt) {
+    console.log(`  Custom Domain DNS TXT Key      : ${out.instancePubKeyTxt}`);
+  }
+  console.log('  Note: Keep this token private; redact it before sharing terminal logs.');
+  return out;
+}
+
 async function runCheckUpdate(opts) {
   const execOnce = async () => {
     const report = await checkGithubUpdate({
@@ -519,6 +593,8 @@ async function main() {
     await runUpdate(opts);
   } else if (opts.cmd === 'operator') {
     await runOperator(opts);
+  } else if (opts.cmd === 'operator-token' || opts.cmd === 'token') {
+    runOperatorToken(opts);
   } else {
     await runUp(opts);
   }
