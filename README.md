@@ -112,21 +112,24 @@ npm install
 npm run up -- --mode evernode
 ```
 
-1. **First run**: Automatically generates encrypted `0o600` operator wallets and prints **one single Xahau Mainnet funding address** (`~6 XAH` recommended for the default `7-of-10` quorum — no separate `EVR`, `XMR`, `BTC`, or `SOL` vault pre-funding required).
+1. **First run**: Automatically generates encrypted `0o600` operator wallets and prints **one single Xahau Mainnet funding address** (`~22 XAH` recommended upfront for the full **14-day / `336`-moment** default lease across `7-of-10` validators, or `>= 3.25 XAH` to launch immediately with adaptive lease runway and extend in-place anytime via `npm run lease:extend` — no separate `EVR`, `XMR`, `BTC`, or `SOL` vault pre-funding required).
 2. **Second run (`npm run up -- --mode evernode`)**:
    - Auto-sets your `EVR` trustline, auto-activates your Xahau entry vault, and automatically buys required `EVR` on the Xahau Mainnet Native DEX.
-   - Leases **10 BGP-ASN-diverse PKI-verified `evrPanel` Safe Enclave hosts (`7-of-10` production BFT quorum by default with `f = 3` fault tolerance, `--quorum-profile sovereign` for `5-of-7`, `--quorum-profile compact` for `4-of-5`, `--quorum-profile standard` for `3-of-4`, or `--quorum-profile canary` for `2-of-2`)**, verifies CA-trusted TLS and `gp_tcp_port`, uploads the all-in-one bundle, seals per-validator 32-byte KEKs directly into kernel `tmpfs` (`/dev/shm`), and locks private BFT quorum.
-   - Serves the full **Public Trading UI** (`https://<evernode-host>:<gp_tcp_port>/`) with offline SVG QR codes & atomic Xahau `Remit` (`XLS-55d`) wallet onboarding, plus your SHA-256 token-gated **Railway-style Private Operator Dashboard** (`https://<evernode-host>:<gp_tcp_port>/operator` — interactive Architecture topology canvas, Service Inspector drawer, Observability metrics, live Logs, and `⌘K` Command Palette).
-   - Starts the built-in **Zero-Prefund JIT Liquidity Aggregator & Shared Solver Federation Mesh** (`SuperDexJitSolver` / `FederatedSolverMesh`) exposing `/api/federation/rfqs` & Ed25519-verified `/api/federation/announce` so external solvers can competitively bid (`lock_rfq_intent` / `bid_rfq_intent`) and settle cross-chain swaps across Xahau DEX, XRPL DEX, NEAR Intents 1Click, THORChain, Solana Jupiter, and Kraken/Bitrue Spot (including native Monero RingCT v2 & atomic Xahau `XLS-55d Remit`).
+   - Leases **10 BGP-ASN-diverse PKI-verified `evrPanel` Safe Enclave hosts (`7-of-10` production BFT quorum by default with `f = 3` fault tolerance, 14-day / `336`-moment default lease with automatic background lease renewal, `--days <N>` up to `180` days, `--quorum-profile sovereign` for `5-of-7`, `--quorum-profile compact` for `4-of-5`, `--quorum-profile standard` for `3-of-4`, or `--quorum-profile canary` for `2-of-2`)**, verifies CA-trusted TLS and `gp_tcp_port`, uploads the all-in-one bundle, seals per-validator 32-byte KEKs directly into kernel `tmpfs` (`/dev/shm`), and locks private BFT quorum.
+   - Serves the full **Public Trading UI** (`https://<evernode-host>:<gp_tcp_port>/`) with out-of-the-box **Direct `$0`-Float Pass-Through Execution** (Xahau DEX, XRPL DEX, Solana Jupiter, Stellar SDEX, NEAR Intents 1Click & THORChain), offline SVG QR codes & atomic Xahau `Remit` (`XLS-55d`) wallet onboarding, plus your SHA-256 token-gated **Railway-style Private Operator Dashboard** (`https://<evernode-host>:<gp_tcp_port>/operator` — live **Lease Shutoff Countdown**, **EVR Fuel Runway**, automatic **Shutoff & Low-EVR Webhook / Browser Alerts**, Architecture topology canvas, Service Inspector drawer, Observability metrics, live Logs, and `⌘K` Command Palette).
+   - Publishes a signed **Xahau On-Chain Cluster Discovery Beacon** so external solvers running `npm run solver` automatically discover and quote your cluster with zero manual peer setup, and runs the built-in **Zero-Prefund JIT Liquidity Aggregator & Shared Solver Federation Mesh** (`SuperDexJitSolver` / `FederatedSolverMesh`) exposing `/api/federation/rfqs` & Ed25519-verified `/api/federation/announce`.
 
 ```bash
 # Optional flags & operator commands
-npm run up -- --mode evernode                                     # Default 7-of-10 production BFT quorum (f=3 fault tolerance)
+npm run up -- --mode evernode                                     # Default 7-of-10 BFT quorum + 14-day (336-moment) lease
+npm run up -- --mode evernode --days 30                           # Launch with 30-day (720-moment) validator leases
 npm run up -- --mode evernode --quorum-profile sovereign          # 5-of-7 BFT quorum (f=2 fault tolerance)
 npm run up -- --mode evernode --quorum-profile compact            # 4-of-5 BFT quorum (f=1 fault tolerance)
 npm run up -- --mode evernode --quorum-profile canary             # 2-of-2 low-reserve dev canary
 npm run up -- --mode evernode --federation-peers https://peer1:30333,https://peer2:34231
 npm run up -- --mode evernode --teardown                          # Terminate leases & reclaim XAH reserves
+npm run lease:extend                                              # Extend all active Evernode validator leases (+14 days default)
+npm run solver                                                    # Join Federated Solver Mesh (auto-discovers clusters on Xahau)
 npm run up                                                        # Instant local sandbox terminal (< 2s)
 npm run operator                                                  # Local Private Operator Dashboard (/operator)
 npm run check-update                                              # Check XRPLNick/superdex for GitHub updates

@@ -55,10 +55,12 @@ function printHelp() {
     '  node scripts/superdex.js up [--mode sandbox|local|evernode] [--port 8420] [--host 127.0.0.1]',
     '                              [--quorum-profile production|sovereign|compact|standard|canary] [--replicas 2..15]',
     '                              [--domain <fqdn>] [--cloudflare-token <tok>] [--cloudflare-zone-id <id>] [--skip-dns-check]',
-    '                              [--moments 2] [--fee-bps 25] [--federation-peers URL1,URL2,...]',
-    '                              [--show-operator-token] [--deploy-only] [--teardown] [--assets ALL|BTC,XMR,EVR,...]',
+    '                              [--days 14 | --moments 336] [--fee-bps 25] [--federation-peers URL1,URL2,...]',
+    '                              [--show-operator-token] [--no-auto-renew] [--deploy-only] [--teardown] [--assets ALL|BTC,XMR,EVR,...]',
+    '  node scripts/superdex.js extend-lease [--days 14 | --moments 336]',
     '  node scripts/superdex.js operator [--port 8420] [--host 127.0.0.1]',
     '  node scripts/superdex.js operator-token [--json]',
+    '  node scripts/superdex.js solver [--peers URL1,URL2,...] [--no-xahau-discovery] [--min-edge-bps 15] [--min-quorum 3]',
     '  node scripts/superdex.js check-update [--repo XRPLNick/superdex] [--branch main]',
     '                                        [--webhook <URL>] [--watch-sec <N>] [--json]',
     '  node scripts/superdex.js update [--dry-run]',
@@ -66,9 +68,11 @@ function printHelp() {
     'Quick npm shortcuts:',
     '  npm run up                             Start self-hosted web terminal immediately (< 2s)',
     '  npm run up -- --mode local             Launch 5-node local BFT HotPocket cluster + web UI (~15s)',
-    '  npm run up -- --mode evernode          All-in-one Evernode Mainnet deploy (Contract + Web UI + /operator + JIT Solver)',
+    '  npm run up -- --mode evernode          All-in-one Evernode Mainnet deploy (14-day default lease + Web UI + /operator)',
     '  npm run up -- --mode evernode --domain dex.example.com  Deploy with single round-robin cluster domain (port 443)',
     '  npm run up -- --mode evernode --teardown Terminate active Evernode Mainnet leases & reclaim XAH reserves',
+    '  npm run lease:extend                   Extend all active Evernode validator leases in-place (+14 days default)',
+    '  npm run solver                         Join the global Federated Solver Network (auto-discovers clusters via Xahau)',
     '  npm run operator                       Launch Private Operator Dashboard (/operator) with 256-bit token',
     '  npm run operator:token                 Display your Operator Dashboard login token & active /operator URLs',
     '  npm run check-update                   Check if XRPLNick/superdex has new commits or releases',
@@ -91,12 +95,22 @@ function parseSuperdexCli(argv) {
     replicas: null,
     quorumProfile: 'production',
     federationPeers: [],
-    moments: 2,
+    moments: 336,
+    momentsExplicit: false,
+    days: null,
+    autoRenew: true,
     domain: null,
     cloudflareToken: process.env.CLOUDFLARE_API_TOKEN || null,
     cloudflareZoneId: process.env.CLOUDFLARE_ZONE_ID || null,
     skipDnsCheck: false,
     showOperatorToken: false,
+    privateCluster: process.env.SUPERDEX_PRIVATE_CLUSTER === '1',
+    forceLocalSolver: false,
+    soloSolver: false,
+    enableXahauDiscovery: true,
+    minEdgeBps: 15,
+    minQuorum: 3,
+    intervalMs: 10000,
     deployOnly: false,
     solverOnly: false,
     teardown: false,
@@ -118,10 +132,22 @@ function parseSuperdexCli(argv) {
     else if (a === '--fee-bps' && args[i + 1]) opts.feeBps = Number(args[++i]);
     else if (a === '--replicas' && args[i + 1]) opts.replicas = Number(args[++i]);
     else if (a === '--quorum-profile' && args[i + 1]) opts.quorumProfile = String(args[++i]).trim().toLowerCase();
-    else if (a === '--federation-peers' && args[i + 1]) {
+    else if ((a === '--federation-peers' || a === '--peers') && args[i + 1]) {
       opts.federationPeers = String(args[++i]).split(',').map((s) => s.trim()).filter(Boolean);
     }
-    else if (a === '--moments' && args[i + 1]) opts.moments = Number(args[++i]);
+    else if (a === '--no-xahau-discovery') opts.enableXahauDiscovery = false;
+    else if (a === '--private-cluster') opts.privateCluster = true;
+    else if (a === '--force-local-solver') opts.forceLocalSolver = true;
+    else if (a === '--solo-solver') opts.soloSolver = true;
+    else if (a === '--min-edge-bps' && args[i + 1]) opts.minEdgeBps = Math.max(0, Number(args[++i]));
+    else if (a === '--min-quorum' && args[i + 1]) opts.minQuorum = Math.max(1, Number(args[++i]));
+    else if (a === '--interval-ms' && args[i + 1]) opts.intervalMs = Math.max(3000, Number(args[++i]));
+    else if (a === '--days' && args[i + 1]) opts.days = Number(args[++i]);
+    else if (a === '--moments' && args[i + 1]) {
+      opts.moments = Number(args[++i]);
+      opts.momentsExplicit = true;
+    }
+    else if (a === '--no-auto-renew') opts.autoRenew = false;
     else if (a === '--domain' && args[i + 1]) opts.domain = String(args[++i]).trim();
     else if (a === '--cloudflare-token' && args[i + 1]) opts.cloudflareToken = String(args[++i]).trim();
     else if (a === '--cloudflare-zone-id' && args[i + 1]) opts.cloudflareZoneId = String(args[++i]).trim();
@@ -137,6 +163,9 @@ function parseSuperdexCli(argv) {
     else if (a === '--watch-sec' && args[i + 1]) opts.watchSec = Math.max(0, Number(args[++i]));
     else if (a === '--json') opts.json = true;
     else if (a === '--dry-run') opts.dryRun = true;
+  }
+  if (!opts.momentsExplicit && Number.isFinite(opts.days) && opts.days > 0) {
+    opts.moments = Math.max(1, Math.min(4320, Math.round(opts.days * 24)));
   }
   return opts;
 }
@@ -350,12 +379,17 @@ async function runUp(opts) {
       replicas: opts.replicas,
       quorumProfile: opts.quorumProfile,
       moments: opts.moments,
+      days: opts.days,
+      autoRenew: opts.autoRenew,
       feeBps: opts.feeBps,
       domain: opts.domain,
       cloudflareToken: opts.cloudflareToken,
       cloudflareZoneId: opts.cloudflareZoneId,
       skipDnsCheck: opts.skipDnsCheck,
       showOperatorToken: opts.showOperatorToken,
+      privateCluster: opts.privateCluster,
+      forceLocalSolver: opts.forceLocalSolver,
+      soloSolver: opts.soloSolver,
       federationPeers: opts.federationPeers,
       deployOnly: opts.deployOnly,
       solverOnly: opts.solverOnly,
@@ -433,9 +467,13 @@ async function runOperator(opts) {
       endpoints,
     }),
     clusterId: clusterData?.clusterId || 'superdex-local',
+    operatorAddress: clusterData?.operatorAddress || null,
     quorumThreshold: clusterData?.quorumThreshold || Math.max(1, endpoints.length),
     nodes: (clusterData?.nodes || []).map((n) => ({
       index: n.index,
+      hostAddress: n.hostAddress || null,
+      uriTokenId: n.uriTokenId || null,
+      leaseAmountEvr: n.leaseAmountEvr ?? 0.001,
       domain: n.domain,
       asn: n.asn,
       country: n.country,
@@ -443,6 +481,7 @@ async function runOperator(opts) {
       wsUrl: n.wsUrl,
       webUrl: n.webUrl,
       expiryMoment: n.expiryMoment,
+      expiryTimestampMs: n.expiryTimestampMs || null,
     })),
   };
   const srv = createSashimonoWebServer({
@@ -595,6 +634,21 @@ async function main() {
     await runOperator(opts);
   } else if (opts.cmd === 'operator-token' || opts.cmd === 'token') {
     runOperatorToken(opts);
+  } else if (opts.cmd === 'extend-lease' || opts.cmd === 'lease-extend') {
+    const { extendActiveClusterLeases } = require('../deploy/mainnet/spinup-evernode');
+    await extendActiveClusterLeases({
+      days: opts.days ?? 14,
+      moments: opts.momentsExplicit ? opts.moments : null,
+    });
+  } else if (opts.cmd === 'solver') {
+    const { runStandaloneFederatedSolver } = require('../deploy/mainnet/spinup-evernode');
+    await runStandaloneFederatedSolver({
+      peerUrls: opts.federationPeers,
+      enableXahauDiscovery: opts.enableXahauDiscovery,
+      minEdgeBps: opts.minEdgeBps,
+      minRemoteQuorumThreshold: opts.minQuorum,
+      solverIntervalMs: opts.intervalMs,
+    });
   } else {
     await runUp(opts);
   }

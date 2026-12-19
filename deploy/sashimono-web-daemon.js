@@ -30,6 +30,7 @@ const path = require('path');
 const tls = require('tls');
 
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+const VALID_EXECUTION_MODES = new Set(['rfq_vault', 'native_l1_dex', 'passthrough_upstream']);
 const FEDERATION_SOLVER_TTL_MS = 10 * 60 * 1000;
 const MAX_FEDERATION_SOLVERS = 64;
 const MAX_FEDERATION_PEERS = 64;
@@ -38,12 +39,24 @@ const QUOTE_REQ_TTL_MS = 6000;
 const LIVE_PRICES_CACHE_TTL_MS = 10_000;
 const MAX_EVENT_LOGS = 120;
 const MAX_METRICS_HISTORY = 60;
+const EVERNODE_MOMENT_BASE_IDX = 1702531862;
+const EVERNODE_MOMENT_SIZE_SEC = 3600;
+const EVN_EXTEND_SUCCESS_HEX = Buffer.from('evnExtendSuccess', 'utf8').toString('hex').toUpperCase();
+const LEASE_TELEMETRY_CACHE_TTL_MS = 30_000;
+const LEASE_WATCHDOG_INTERVAL_MS = 5 * 60 * 1000;
+const DEFAULT_LEASE_WARN_HOURS = [72, 24, 6, 2];
 
 const EVR_ISSUER = 'rEvernodee8dJLaFsujS6q1EiXvZYmHXr8';
 const RLUSD_ISSUER = 'rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De';
 const USDC_XRP_ISSUER = 'rGm7WCVp9gb4jZHWTEtGUr4dd74z2XuWhE';
+const XLM_USDC_ISSUER = 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN';
 const XAHAU_RPC_URLS = ['https://xahau.network', 'https://xahau.org'];
 const XRPL_RPC_URLS = ['https://xrplcluster.com', 'https://s1.ripple.com:51234'];
+const SOLANA_RPC_URLS = ['https://api.mainnet-beta.solana.com'];
+const STELLAR_HORIZON_URLS = ['https://horizon.stellar.org'];
+const NEAR_1CLICK_BASE_URL = 'https://1click.chaindefuser.com';
+const THORNODE_BASE_URL = 'https://gateway.liquify.com/chain/thorchain_api';
+const JUPITER_BASE_URL = 'https://lite-api.jup.ag/swap/v1';
 const XMR_RPC_URLS = [
   'http://node.sethforprivacy.com:18089',
   'http://nodes.hashvault.pro:18081',
@@ -68,8 +81,73 @@ const ASSET_DECIMALS = {
   RLUSD: 6,
   USDC_XRP: 6,
   USDC_SOL: 6,
+  EURC_SOL: 6,
   USDC_XLM: 7,
   USDC_ALGO: 6,
+};
+
+const ASSET_CHAIN_MAP = {
+  BTC: 'BTC',
+  LTC: 'LTC',
+  XMR: 'XMR',
+  ZEC: 'ZEC',
+  DASH: 'DASH',
+  SOL: 'SOL',
+  ALGO: 'ALGO',
+  NEAR: 'NEAR',
+  ADA: 'ADA',
+  XRP: 'XRP',
+  XAH: 'XAH',
+  XLM: 'XLM',
+  EVR: 'XAH',
+  RLUSD: 'XRP',
+  USDC_XRP: 'XRP',
+  USDC_SOL: 'SOL',
+  EURC_SOL: 'SOL',
+  USDC_XLM: 'XLM',
+  USDC_ALGO: 'ALGO',
+};
+
+const DAEMON_NEAR_1CLICK_ASSETS = {
+  BTC: 'nep141:btc.omft.near',
+  LTC: 'nep141:ltc.omft.near',
+  ZEC: 'nep141:zec.omft.near',
+  DASH: 'nep141:dash.omft.near',
+  SOL: 'nep141:sol.omft.near',
+  USDC_SOL: 'nep141:sol-5ce3bf3a31af18be40ba30f721101b4341690186.omft.near',
+  NEAR: 'nep141:wrap.near',
+  ADA: 'nep141:cardano.omft.near',
+  XRP: 'nep141:xrp.omft.near',
+  XLM: 'nep245:v2_1.omni.hot.tg:1100_111bzQBB5v7AhLyPMDwS8uJgQV24KaAPXtwyVWu2KXbbfQU6NXRCz',
+  USDC_XLM: 'nep245:v2_1.omni.hot.tg:1100_111bzQBB65GxAPAVoxqmMcgYo5oS3txhqs1Uh1cgahKQUeTUq1TJu',
+};
+
+const DAEMON_THOR_ASSETS = {
+  BTC: 'BTC.BTC',
+  LTC: 'LTC.LTC',
+  XRP: 'XRP.XRP',
+  SOL: 'SOL.SOL',
+  ZEC: 'ZEC.ZEC',
+};
+
+const DAEMON_JUPITER_MINTS = {
+  SOL: 'So11111111111111111111111111111111111111112',
+  USDC_SOL: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+  EURC_SOL: 'HzwqbKZw8HxMN6bF2yFZNrht3c2iXXzpKcFu7uBEDKtr',
+};
+
+const DAEMON_PROBE_ADDRESSES = {
+  BTC: 'bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh',
+  LTC: 'ltc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjh0a2z9',
+  ZEC: 't1Rv4exT7bqhZqi2j7xz8bUHDMxwosrjADU',
+  DASH: 'XekiLaxnqpFb2m4NQAEcsKutZcZgcyfo6W',
+  SOL: 'So11111111111111111111111111111111111111112',
+  NEAR: 'superdex-solver.near',
+  ADA: 'addr1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh2kgdygjrsqtzq2n0yrf2493p83ks2x6f',
+  XRP: 'rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh',
+  XAH: 'rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh',
+  XLM: 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN',
+  ALGO: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAY5HFKQ',
 };
 
 const STABLE_ASSETS = new Set(['RLUSD', 'USDC_XRP', 'USDC_SOL', 'USDC_XLM', 'USDC_ALGO']);
@@ -590,6 +668,39 @@ function verifyEd25519Announcement(
   }
 }
 
+function isValidChainAddressDaemon(chain, address) {
+  const c = String(chain || '').trim().toUpperCase();
+  const s = String(address || '').trim();
+  if (!c || !s || s.length < 2 || s.length > 140) return false;
+  if (c === 'XRP' || c === 'XAH') return /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(s);
+  if (c === 'BTC') {
+    return /^(bc1|tb1|bcrt1)[02-9ac-hj-np-z]{25,87}$/i.test(s) || /^[13mn2][1-9A-HJ-NP-Za-km-z]{25,34}$/.test(s);
+  }
+  if (c === 'LTC') {
+    return /^(ltc1|tltc1|rltc1)[02-9ac-hj-np-z]{25,87}$/i.test(s) || /^[LM3][1-9A-HJ-NP-Za-km-z]{25,34}$/.test(s);
+  }
+  if (c === 'ZEC') {
+    return /^(t1|t3)[1-9A-HJ-NP-Za-km-z]{33}$/.test(s) || /^(u1|zs1)[02-9ac-hj-np-z]{40,130}$/i.test(s);
+  }
+  if (c === 'DASH') return /^[X7y][1-9A-HJ-NP-Za-km-z]{33}$/.test(s);
+  if (c === 'SOL') return /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s);
+  if (c === 'ADA') return /^(addr1|addr_test1)[02-9ac-hj-np-z]{40,120}$/i.test(s);
+  if (c === 'XLM') return /^G[A-Z2-7]{55}$/.test(s);
+  if (c === 'ALGO') return /^[A-Z2-7]{58}$/.test(s);
+  if (c === 'NEAR') {
+    return /^[0-9a-f]{64}$/.test(s) || /^(?=.{2,64}$)[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?)*$/.test(s);
+  }
+  if (c === 'XMR') return /^[48579B][1-9A-HJ-NP-Za-km-z]{94,105}$/.test(s);
+  return false;
+}
+
+function scaleDecimalsBigIntDaemon(amountBig, fromDec, toDec) {
+  const amt = BigInt(amountBig);
+  if (fromDec === toDec) return amt;
+  if (toDec > fromDec) return amt * (10n ** BigInt(toDec - fromDec));
+  return amt / (10n ** BigInt(fromDec - toDec));
+}
+
 function verifyEd25519ExecutableQuote(
   signedPayload,
   {
@@ -598,6 +709,8 @@ function verifyEd25519ExecutableQuote(
     expectedOutputAsset = null,
     expectedAmountInAtomic = null,
     expectedActivateXahAccount = null,
+    expectedDestAddr = null,
+    requireDepositAddress = false,
     minRemainingTtlMs = 0,
     maxQuoteTtlMs = 300_000,
     maxFutureSkewMs = 30_000,
@@ -671,6 +784,22 @@ function verifyEd25519ExecutableQuote(
       }
     }
 
+    const executionMode = signedPayload.executionMode ? String(signedPayload.executionMode).trim() : 'rfq_vault';
+    if (!VALID_EXECUTION_MODES.has(executionMode)) {
+      return { ok: false, error: 'invalid_execution_mode' };
+    }
+    if (expectedDestAddr && signedPayload.boundDestAddr) {
+      if (String(signedPayload.boundDestAddr).trim() !== String(expectedDestAddr).trim()) {
+        return { ok: false, error: 'dest_addr_mismatch' };
+      }
+    }
+    if (requireDepositAddress && executionMode === 'passthrough_upstream') {
+      const inChain = ASSET_CHAIN_MAP[String(signedPayload.inputAsset || '').toUpperCase()] || '';
+      if (!signedPayload.depositAddress || !isValidChainAddressDaemon(inChain, signedPayload.depositAddress)) {
+        return { ok: false, error: 'invalid_passthrough_deposit_address' };
+      }
+    }
+
     const { signatureHex: _dropSig, ...unsigned } = signedPayload;
     const msgBuf = Buffer.from(canonicalStringifyDaemon(unsigned), 'utf8');
     const pubKeyObj = crypto.createPublicKey({
@@ -686,11 +815,16 @@ function verifyEd25519ExecutableQuote(
       quoteId,
       solverId: expectedId,
       publicKeyHex: pubHex,
+      executionMode,
       guaranteedOutAtomic: guaranteedOutBig.toString(),
       venue: String(signedPayload.venue || 'direct_l1_solver').slice(0, 64),
       route: Array.isArray(signedPayload.route)
         ? signedPayload.route.map((s) => String(s || '').trim().toUpperCase()).filter(Boolean)
         : [String(signedPayload.inputAsset || '').toUpperCase(), String(signedPayload.outputAsset || '').toUpperCase()],
+      depositAddress: signedPayload.depositAddress || null,
+      depositMemo: signedPayload.depositMemo ?? null,
+      boundDestAddr: signedPayload.boundDestAddr || null,
+      boundRefundAddr: signedPayload.boundRefundAddr || null,
       expiresAtMs,
     };
   } catch (err) {
@@ -1228,6 +1362,346 @@ async function quoteLiveOrderbooksFromDaemon({
   };
 }
 
+/**
+ * Pure-Node (zero external dependencies) Direct $0-Float Pass-Through Quote Engine.
+ * Queries ONLY decentralized self-settling rails that require $0 operator/solver float:
+ *   - Atomic Same-Ledger Native L1 DEXs (`executionMode: 'native_l1_dex'`):
+ *       * Xahau Native DEX (`EVR <-> XAH`)
+ *       * XRPL Native DEX (`XRP <-> RLUSD`, `XRP <-> USDC_XRP`)
+ *       * Solana Jupiter v1 (`SOL <-> USDC_SOL <-> EURC_SOL`)
+ *       * Stellar Native SDEX (`XLM <-> USDC_XLM`)
+ *   - Decentralized Cross-Chain Intent/AMM Networks (`executionMode: 'passthrough_upstream'`):
+ *       * NEAR Intents 1Click (`BTC, LTC, ZEC, DASH, SOL, USDC_SOL, NEAR, ADA, XRP, XLM, USDC_XLM`)
+ *       * THORChain v3 (`BTC, LTC, SOL, XRP, ZEC`)
+ * Strictly NEVER fabricates executable quotes from CEX orderbooks (`kraken_l2` / `bitrue_l2`).
+ */
+async function quoteDirectPassthroughFromDaemon({
+  inputAsset,
+  outputAsset,
+  amountInAtomic,
+  slippageBps = 100,
+  activateXahAccount = false,
+  dry = true,
+  destAddr = null,
+  refundAddr = null,
+  httpClient = httpReq,
+  xahauRpcUrls = XAHAU_RPC_URLS,
+  xrplRpcUrls = XRPL_RPC_URLS,
+  stellarHorizonUrls = STELLAR_HORIZON_URLS,
+  near1ClickBaseUrl = NEAR_1CLICK_BASE_URL,
+  thornodeBaseUrl = THORNODE_BASE_URL,
+  jupiterBaseUrl = JUPITER_BASE_URL,
+  timeoutMs = 4500,
+} = {}) {
+  const inUp = String(inputAsset || '').trim().toUpperCase();
+  const outUp = String(outputAsset || '').trim().toUpperCase();
+  if (!ASSET_DECIMALS[inUp] || !ASSET_DECIMALS[outUp] || inUp === outUp) {
+    return { ok: false, error: 'unsupported_pair' };
+  }
+  if (activateXahAccount && outUp === 'EVR') {
+    return { ok: false, error: 'xah_activation_requires_rfq_solver' };
+  }
+  let amtInBig;
+  try {
+    amtInBig = BigInt(amountInAtomic);
+  } catch {
+    return { ok: false, error: 'invalid_amount_in' };
+  }
+  if (amtInBig <= 0n) return { ok: false, error: 'non_positive_amount_in' };
+
+  const inChain = ASSET_CHAIN_MAP[inUp] || inUp;
+  const outChain = ASSET_CHAIN_MAP[outUp] || outUp;
+  const inFloat = daemonAtomicToFloat(amtInBig, inUp);
+  const slip = Math.max(10, Math.min(2000, Number(slippageBps || 100)));
+  const isDry = Boolean(dry);
+  const cleanDest = destAddr ? String(destAddr).trim() : null;
+  const cleanRefund = refundAddr ? String(refundAddr).trim() : null;
+
+  const jobs = [];
+  let missingRefundError = false;
+
+  // 1. Xahau Native DEX (EVR <-> XAH) — atomic OfferCreate
+  if ((inUp === 'EVR' && outUp === 'XAH') || (inUp === 'XAH' && outUp === 'EVR')) {
+    jobs.push(
+      (async () => {
+        const book = await rpcJsonWithClient(
+          xahauRpcUrls,
+          'book_offers',
+          { taker_gets: formatXrplBookSpec(outUp), taker_pays: formatXrplBookSpec(inUp), limit: 20 },
+          httpClient,
+          timeoutMs
+        );
+        const walked = walkXrplBookOffers(book?.offers || [], inFloat);
+        if (walked.outFloat > 0 && walked.filledRatio >= 0.999) {
+          const outAtomic = daemonFloatToAtomic(walked.outFloat, outUp);
+          if (outAtomic > 0n) {
+            return {
+              executionMode: 'native_l1_dex',
+              venue: 'xahau_dex',
+              venueLabel: 'Xahau Native L1 DEX (Atomic)',
+              route: [inUp, outUp],
+              guaranteedOutAtomic: outAtomic,
+            };
+          }
+        }
+        return null;
+      })()
+    );
+  }
+
+  // 2. XRPL Native DEX (XRP <-> RLUSD / USDC_XRP) — atomic OfferCreate
+  if (
+    (inUp === 'XRP' && (outUp === 'RLUSD' || outUp === 'USDC_XRP')) ||
+    (outUp === 'XRP' && (inUp === 'RLUSD' || inUp === 'USDC_XRP'))
+  ) {
+    jobs.push(
+      (async () => {
+        const book = await rpcJsonWithClient(
+          xrplRpcUrls,
+          'book_offers',
+          { taker_gets: formatXrplBookSpec(outUp), taker_pays: formatXrplBookSpec(inUp), limit: 20 },
+          httpClient,
+          timeoutMs
+        );
+        const walked = walkXrplBookOffers(book?.offers || [], inFloat);
+        if (walked.outFloat > 0 && walked.filledRatio >= 0.999) {
+          const outAtomic = daemonFloatToAtomic(walked.outFloat, outUp);
+          if (outAtomic > 0n) {
+            return {
+              executionMode: 'native_l1_dex',
+              venue: 'xrpl_dex',
+              venueLabel: 'XRPL Native L1 DEX (Atomic)',
+              route: [inUp, outUp],
+              guaranteedOutAtomic: outAtomic,
+            };
+          }
+        }
+        return null;
+      })()
+    );
+  }
+
+  // 3. Solana Jupiter v1 (SOL <-> USDC_SOL <-> EURC_SOL) — atomic Solana swap tx
+  if (DAEMON_JUPITER_MINTS[inUp] && DAEMON_JUPITER_MINTS[outUp]) {
+    jobs.push(
+      (async () => {
+        const base = String(jupiterBaseUrl || JUPITER_BASE_URL).replace(/\/+$/, '');
+        const qs = new URLSearchParams({
+          inputMint: DAEMON_JUPITER_MINTS[inUp],
+          outputMint: DAEMON_JUPITER_MINTS[outUp],
+          amount: amtInBig.toString(),
+          slippageBps: String(slip),
+        });
+        const res = await httpClient(`${base}/quote?${qs.toString()}`, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+          timeoutMs,
+        });
+        if (res.statusCode < 200 || res.statusCode >= 300) return null;
+        const parsed = JSON.parse(res.text || '{}');
+        const rawOut = parsed?.outAmount;
+        if (!rawOut || !/^\d+$/.test(String(rawOut))) return null;
+        const outAtomic = BigInt(rawOut);
+        if (outAtomic <= 0n) return null;
+        return {
+          executionMode: 'native_l1_dex',
+          venue: 'solana_jupiter',
+          venueLabel: 'Solana Jupiter Aggregator (Atomic)',
+          route: [inUp, outUp],
+          guaranteedOutAtomic: outAtomic,
+          jupiterQuote: parsed,
+        };
+      })()
+    );
+  }
+
+  // 4. Stellar Native SDEX (XLM <-> USDC_XLM) — atomic path payment
+  if ((inUp === 'XLM' && outUp === 'USDC_XLM') || (inUp === 'USDC_XLM' && outUp === 'XLM')) {
+    jobs.push(
+      (async () => {
+        const base = String((Array.isArray(stellarHorizonUrls) ? stellarHorizonUrls[0] : stellarHorizonUrls) || STELLAR_HORIZON_URLS[0]).replace(/\/+$/, '');
+        const qs = new URLSearchParams({
+          source_amount: inFloat.toFixed(7),
+        });
+        if (inUp === 'XLM') {
+          qs.set('source_asset_type', 'native');
+          qs.set('destination_assets', `USDC:${XLM_USDC_ISSUER}`);
+        } else {
+          qs.set('source_asset_type', 'credit_alphanum4');
+          qs.set('source_asset_code', 'USDC');
+          qs.set('source_asset_issuer', XLM_USDC_ISSUER);
+          qs.set('destination_assets', 'native');
+        }
+        const res = await httpClient(`${base}/paths/strict-send?${qs.toString()}`, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+          timeoutMs,
+        });
+        if (res.statusCode < 200 || res.statusCode >= 300) return null;
+        const parsed = JSON.parse(res.text || '{}');
+        const recs = parsed?._embedded?.records || [];
+        let bestFloat = 0;
+        for (const r of recs) {
+          const val = Number(r?.destination_amount || 0);
+          if (Number.isFinite(val) && val > bestFloat) bestFloat = val;
+        }
+        if (!(bestFloat > 0)) return null;
+        const outAtomic = daemonFloatToAtomic(bestFloat, outUp);
+        if (outAtomic <= 0n) return null;
+        return {
+          executionMode: 'native_l1_dex',
+          venue: 'stellar_sdex',
+          venueLabel: 'Stellar Native SDEX (Atomic)',
+          route: [inUp, outUp],
+          guaranteedOutAtomic: outAtomic,
+        };
+      })()
+    );
+  }
+
+  // 5. NEAR Intents 1Click ($0-float decentralized cross-chain intent network)
+  if (DAEMON_NEAR_1CLICK_ASSETS[inUp] && DAEMON_NEAR_1CLICK_ASSETS[outUp] && inChain !== outChain) {
+    const canCall1Click = isDry
+      ? true
+      : Boolean(cleanDest && isValidChainAddressDaemon(outChain, cleanDest) && cleanRefund && isValidChainAddressDaemon(inChain, cleanRefund));
+    if (!isDry && (!cleanRefund || !isValidChainAddressDaemon(inChain, cleanRefund))) {
+      missingRefundError = true;
+    }
+    if (canCall1Click) {
+      jobs.push(
+        (async () => {
+          const base = String(near1ClickBaseUrl || NEAR_1CLICK_BASE_URL).replace(/\/+$/, '');
+          const wireIn = inUp === 'NEAR' ? scaleDecimalsBigIntDaemon(amtInBig, daemonDecOf('NEAR'), 24) : amtInBig;
+          const payload = {
+            dry: isDry,
+            swapType: 'EXACT_INPUT',
+            slippageTolerance: slip,
+            originAsset: DAEMON_NEAR_1CLICK_ASSETS[inUp],
+            depositType: 'ORIGIN_CHAIN',
+            destinationAsset: DAEMON_NEAR_1CLICK_ASSETS[outUp],
+            amount: wireIn.toString(),
+            refundTo: isDry ? (cleanRefund || DAEMON_PROBE_ADDRESSES[inChain]) : cleanRefund,
+            refundType: 'ORIGIN_CHAIN',
+            recipient: isDry ? (cleanDest || DAEMON_PROBE_ADDRESSES[outChain]) : cleanDest,
+            recipientType: 'DESTINATION_CHAIN',
+            deadline: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+          };
+          const res = await httpClient(`${base}/v0/quote`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body: JSON.stringify(payload),
+            timeoutMs,
+          });
+          if (res.statusCode < 200 || res.statusCode >= 300) return null;
+          const parsed = JSON.parse(res.text || '{}');
+          const q = parsed?.quote || parsed;
+          const rawOut = q?.minAmountOut ?? q?.amountOut;
+          if (!rawOut || !/^\d+$/.test(String(rawOut))) return null;
+          let outAtomic = BigInt(rawOut);
+          if (outUp === 'NEAR') {
+            outAtomic = scaleDecimalsBigIntDaemon(outAtomic, 24, daemonDecOf('NEAR'));
+          }
+          if (outAtomic <= 0n) return null;
+          const depAddr = q?.depositAddress ? String(q.depositAddress).trim() : null;
+          const depMemo = q?.depositMemo ? String(q.depositMemo).trim() : null;
+          if (!isDry) {
+            if (!depAddr || !isValidChainAddressDaemon(inChain, depAddr)) return null;
+          }
+          return {
+            executionMode: 'passthrough_upstream',
+            venue: 'near_intents_1click',
+            venueLabel: 'NEAR Intents 1Click (0-Float Direct)',
+            route: [inUp, outUp],
+            guaranteedOutAtomic: outAtomic,
+            ...(depAddr ? { depositAddress: depAddr } : {}),
+            ...(depMemo ? { depositMemo: depMemo } : {}),
+            ...(!isDry ? { boundDestAddr: cleanDest, boundRefundAddr: cleanRefund } : {}),
+          };
+        })()
+      );
+    }
+  }
+
+  // 6. THORChain v3 ($0-float decentralized cross-chain AMM)
+  if (DAEMON_THOR_ASSETS[inUp] && DAEMON_THOR_ASSETS[outUp] && inChain !== outChain) {
+    const canCallThor = isDry ? true : Boolean(cleanDest && isValidChainAddressDaemon(outChain, cleanDest));
+    if (canCallThor) {
+      jobs.push(
+        (async () => {
+          const base = String(thornodeBaseUrl || THORNODE_BASE_URL).replace(/\/+$/, '');
+          const amount1e8 = scaleDecimalsBigIntDaemon(amtInBig, daemonDecOf(inUp), 8);
+          if (amount1e8 <= 0n) return null;
+          const qs = new URLSearchParams({
+            from_asset: DAEMON_THOR_ASSETS[inUp],
+            to_asset: DAEMON_THOR_ASSETS[outUp],
+            amount: amount1e8.toString(),
+          });
+          if (!isDry && cleanDest) qs.set('destination', cleanDest);
+          const res = await httpClient(`${base}/thorchain/quote/swap?${qs.toString()}`, {
+            method: 'GET',
+            headers: { Accept: 'application/json' },
+            timeoutMs,
+          });
+          if (res.statusCode < 200 || res.statusCode >= 300) return null;
+          const parsed = JSON.parse(res.text || '{}');
+          if (parsed?.error || !parsed?.expected_amount_out || !/^\d+$/.test(String(parsed.expected_amount_out))) {
+            return null;
+          }
+          if (parsed.dust_threshold !== undefined && parsed.dust_threshold !== null) {
+            if (amount1e8 <= BigInt(parsed.dust_threshold)) return null;
+          }
+          if (parsed.expiry !== undefined && parsed.expiry !== null) {
+            const expMs = Number(parsed.expiry) * 1000;
+            if (!Number.isFinite(expMs) || expMs <= Date.now() + 15_000) return null;
+          }
+          const outAtomic = scaleDecimalsBigIntDaemon(BigInt(parsed.expected_amount_out), 8, daemonDecOf(outUp));
+          if (outAtomic <= 0n) return null;
+          const depAddr = parsed.inbound_address ? String(parsed.inbound_address).trim() : null;
+          const depMemo = parsed.memo ? String(parsed.memo).trim() : null;
+          if (!isDry) {
+            if (!depAddr || !isValidChainAddressDaemon(inChain, depAddr) || !depMemo) return null;
+          }
+          return {
+            executionMode: 'passthrough_upstream',
+            venue: 'thorchain_maya',
+            venueLabel: 'THORChain Decentralized AMM (0-Float Direct)',
+            route: [inUp, outUp],
+            guaranteedOutAtomic: outAtomic,
+            ...(depAddr ? { depositAddress: depAddr } : {}),
+            ...(depMemo ? { depositMemo: depMemo } : {}),
+            ...(!isDry ? { boundDestAddr: cleanDest } : {}),
+          };
+        })()
+      );
+    }
+  }
+
+  if (jobs.length === 0) {
+    return {
+      ok: false,
+      error: missingRefundError ? 'refund_address_required' : 'no_direct_passthrough_venue',
+    };
+  }
+
+  const settled = await Promise.allSettled(jobs);
+  const candidates = settled
+    .filter((r) => r.status === 'fulfilled' && r.value && BigInt(r.value.guaranteedOutAtomic || 0n) > 0n)
+    .map((r) => r.value)
+    .sort((a, b) => {
+      const ba = BigInt(a.guaranteedOutAtomic);
+      const bb = BigInt(b.guaranteedOutAtomic);
+      return bb > ba ? 1 : bb < ba ? -1 : 0;
+    });
+
+  if (candidates.length === 0) {
+    return {
+      ok: false,
+      error: missingRefundError ? 'refund_address_required' : 'passthrough_venues_unavailable',
+    };
+  }
+  return { ok: true, best: candidates[0], candidates };
+}
+
 function computeDaemonQuorumSecurity({ quorumSize = 1, quorumThreshold = 1, nodes = [] } = {}) {
   const list = Array.isArray(nodes) ? nodes : [];
   const n = Math.max(1, Number(quorumSize || list.length || 1));
@@ -1257,6 +1731,216 @@ function computeDaemonQuorumSecurity({ quorumSize = 1, quorumThreshold = 1, node
     tier,
     productionGrade,
     recommendation,
+  };
+}
+
+function momentToUnixTimestampMsDaemon(momentIdx) {
+  const m = Number(momentIdx);
+  if (!Number.isFinite(m) || m <= 0) return null;
+  return (EVERNODE_MOMENT_BASE_IDX + Math.floor(m) * EVERNODE_MOMENT_SIZE_SEC) * 1000;
+}
+
+function currentEvernodeMomentDaemon(nowMs = Date.now()) {
+  const nowSec = Math.floor(Number(nowMs || Date.now()) / 1000);
+  return Math.floor((nowSec - EVERNODE_MOMENT_BASE_IDX) / EVERNODE_MOMENT_SIZE_SEC);
+}
+
+function parseXahauExtendSuccessMemos(transactions = [], operatorAddress = null) {
+  const extendedByHost = {};
+  if (!Array.isArray(transactions)) return extendedByHost;
+  for (const item of transactions) {
+    const txObj = item?.tx || item?.tx_json || item;
+    const metaObj = item?.meta || item?.metaData || null;
+    if (!txObj || typeof txObj !== 'object') continue;
+    if (metaObj && metaObj.TransactionResult && metaObj.TransactionResult !== 'tesSUCCESS') continue;
+    const hostAddr = typeof txObj.Account === 'string' ? txObj.Account.trim() : '';
+    if (!/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(hostAddr)) continue;
+    if (operatorAddress && txObj.Destination && String(txObj.Destination).trim() !== operatorAddress) continue;
+    const memos = Array.isArray(txObj.Memos) ? txObj.Memos : [];
+    for (const mw of memos) {
+      const memo = mw?.Memo || mw;
+      if (!memo || typeof memo !== 'object') continue;
+      const mType = String(memo.MemoType || '').trim().toUpperCase();
+      const mData = String(memo.MemoData || '').trim().toUpperCase();
+      if (mType !== EVN_EXTEND_SUCCESS_HEX || !/^[0-9A-F]{8}$/.test(mData)) continue;
+      const newExpiryMoment = Buffer.from(mData, 'hex').readUInt32BE(0);
+      if (newExpiryMoment > 0) {
+        extendedByHost[hostAddr] = Math.max(Number(extendedByHost[hostAddr] || 0), newExpiryMoment);
+      }
+    }
+  }
+  return extendedByHost;
+}
+
+function computeClusterLeaseTelemetry({
+  clusterWebMeta = {},
+  liveOperator = null,
+  liveExtendedMomentsByHost = {},
+  evrXahRate = null,
+  nowMs = Date.now(),
+} = {}) {
+  const now = Number(nowMs || Date.now());
+  const curMoment = currentEvernodeMomentDaemon(now);
+  const rawNodes = Array.isArray(clusterWebMeta.nodes) ? clusterWebMeta.nodes : [];
+  const quorumSize = Math.max(1, Number(clusterWebMeta.quorumSize || rawNodes.length || 1));
+  const quorumThreshold = Math.max(1, Math.min(quorumSize, Number(clusterWebMeta.quorumThreshold || quorumSize)));
+  const targetLeaseMoments = Number(clusterWebMeta.targetLeaseMoments || 336);
+  const operatorAddress =
+    typeof clusterWebMeta.operatorAddress === 'string' && /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(clusterWebMeta.operatorAddress.trim())
+      ? clusterWebMeta.operatorAddress.trim()
+      : null;
+
+  let exactBurnCount = 0;
+  let sumBurnEvr = 0;
+  const nodeLeases = rawNodes.map((nd, idx) => {
+    const hostAddress = typeof nd?.hostAddress === 'string' ? nd.hostAddress.trim() : null;
+    const staticExp = Number(nd?.expiryMoment || 0);
+    const liveExt = hostAddress ? Number(liveExtendedMomentsByHost?.[hostAddress] || 0) : 0;
+    const effectiveExpiryMoment = Math.max(staticExp || 0, liveExt || 0) || null;
+    const expiryTimestampMs = effectiveExpiryMoment
+      ? momentToUnixTimestampMsDaemon(effectiveExpiryMoment)
+      : (Number(nd?.expiryTimestampMs || 0) > 0 ? Number(nd.expiryTimestampMs) : null);
+    const remainingMs = expiryTimestampMs !== null ? Math.max(0, expiryTimestampMs - now) : null;
+    const remainingHours = remainingMs !== null ? Number((remainingMs / 3_600_000).toFixed(2)) : null;
+    const leaseAmountEvr = Number(nd?.leaseAmountEvr || 0) > 0 ? Number(nd.leaseAmountEvr) : null;
+    if (leaseAmountEvr !== null) {
+      exactBurnCount += 1;
+      sumBurnEvr += leaseAmountEvr;
+    } else if (expiryTimestampMs !== null) {
+      sumBurnEvr += 0.001;
+    }
+    return {
+      index: idx,
+      domain: nd?.domain || nd?.host || `validator-${idx + 1}`,
+      hostAddress,
+      uriTokenId: nd?.uriTokenId || null,
+      leaseAmountEvr,
+      expiryMoment: effectiveExpiryMoment,
+      extendedLive: Boolean(liveExt > 0 && liveExt > (staticExp || 0)),
+      expiryTimestampMs,
+      expiryIso: expiryTimestampMs ? new Date(expiryTimestampMs).toISOString() : null,
+      remainingMs,
+      remainingHours,
+    };
+  });
+
+  const trackedNodes = nodeLeases.filter((n) => n.expiryTimestampMs !== null);
+  if (trackedNodes.length === 0) {
+    return {
+      tracked: false,
+      status: 'local',
+      currentMoment: curMoment,
+      targetLeaseMoments,
+      operatorAddress,
+      nodes: nodeLeases,
+      extendCommand14d: 'npm run lease:extend',
+      extendCommand30d: 'npm run lease:extend -- --days 30',
+    };
+  }
+
+  const sortedExpiryMs = trackedNodes.map((n) => n.expiryTimestampMs).sort((a, b) => a - b);
+  const validMoments = trackedNodes.map((n) => n.expiryMoment).filter((m) => Number.isFinite(m) && m > 0);
+  const minExpiryMoment = validMoments.length > 0 ? Math.min(...validMoments) : null;
+  const maxExpiryMoment = validMoments.length > 0 ? Math.max(...validMoments) : null;
+  const shutoffTimestampMs = sortedExpiryMs[0];
+  const quorumLossIdx = Math.min(sortedExpiryMs.length - 1, Math.max(0, quorumSize - quorumThreshold));
+  const quorumLossTimestampMs = sortedExpiryMs[quorumLossIdx];
+  const remainingMs = Math.max(0, shutoffTimestampMs - now);
+  const remainingHours = Number((remainingMs / 3_600_000).toFixed(2));
+  const remainingDays = Number((remainingMs / 86_400_000).toFixed(2));
+  const quorumRemainingMs = Math.max(0, quorumLossTimestampMs - now);
+  const quorumRemainingHours = Number((quorumRemainingMs / 3_600_000).toFixed(2));
+
+  let status = 'healthy';
+  if (remainingMs <= 0) status = 'expired';
+  else if (remainingHours <= 12) status = 'critical';
+  else if (remainingHours <= 72) status = 'warning';
+
+  const evrBurnPerHour = Number(sumBurnEvr.toFixed(6));
+  const evrBurnPerDay = Number((evrBurnPerHour * 24).toFixed(6));
+  const evrNeeded7d = Number((evrBurnPerHour * 168).toFixed(6));
+  const evrNeeded14d = Number((evrBurnPerHour * 336).toFixed(6));
+  const evrNeeded30d = Number((evrBurnPerHour * 720).toFixed(6));
+
+  const liveQueried = Boolean(liveOperator && liveOperator.ok);
+  const operatorEvrBalance = liveQueried ? Number(Number(liveOperator.evrBalance || 0).toFixed(6)) : null;
+  const operatorXahBalance = liveQueried ? Number(Number(liveOperator.xahBalance || 0).toFixed(6)) : null;
+  const operatorOwnerCount = liveQueried ? Number(liveOperator.ownerCount || 0) : null;
+  const reserveXah = operatorOwnerCount !== null ? 1.0 + 0.2 * operatorOwnerCount + 0.25 : null;
+  const operatorFreeXah = liveQueried
+    ? Number(Math.max(0, operatorXahBalance - reserveXah).toFixed(6))
+    : null;
+  const effectiveEvrXahRate =
+    Number.isFinite(Number(evrXahRate)) && Number(evrXahRate) > 0 ? Number(evrXahRate) : 5.0;
+  const purchasableEvrFromFreeXah = operatorFreeXah !== null
+    ? Number((operatorFreeXah / effectiveEvrXahRate).toFixed(6))
+    : null;
+  const totalEvrFuelAvailable = operatorEvrBalance !== null
+    ? Number((operatorEvrBalance + (purchasableEvrFromFreeXah || 0)).toFixed(6))
+    : null;
+  const walletExtraHours =
+    totalEvrFuelAvailable !== null && evrBurnPerHour > 0
+      ? Math.floor(totalEvrFuelAvailable / evrBurnPerHour)
+      : null;
+  const walletExtraDays = walletExtraHours !== null ? Number((walletExtraHours / 24).toFixed(2)) : null;
+  const evrShortfallFor14d = totalEvrFuelAvailable !== null
+    ? Number(Math.max(0, evrNeeded14d - totalEvrFuelAvailable).toFixed(6))
+    : null;
+  const xahEquivalentFor14dShortfall = evrShortfallFor14d !== null
+    ? Number((evrShortfallFor14d * effectiveEvrXahRate * 1.1).toFixed(4))
+    : null;
+  const needsMoreEvr = Boolean(totalEvrFuelAvailable !== null && totalEvrFuelAvailable < evrNeeded14d);
+  const nextExtendRecommendedByMs = Math.max(now, shutoffTimestampMs - 24 * 3_600_000);
+  const topUpRecommendedByMs = needsMoreEvr
+    ? nextExtendRecommendedByMs
+    : (walletExtraHours !== null
+        ? Math.max(now, shutoffTimestampMs + walletExtraHours * 3_600_000 - 24 * 3_600_000)
+        : nextExtendRecommendedByMs);
+
+  return {
+    tracked: true,
+    status,
+    currentMoment: curMoment,
+    targetLeaseMoments,
+    minExpiryMoment,
+    maxExpiryMoment,
+    shutoffTimestampMs,
+    shutoffIso: new Date(shutoffTimestampMs).toISOString(),
+    quorumLossTimestampMs,
+    quorumLossIso: new Date(quorumLossTimestampMs).toISOString(),
+    remainingMs,
+    remainingHours,
+    remainingDays,
+    quorumRemainingMs,
+    quorumRemainingHours,
+    evrBurnPerHour,
+    evrBurnPerDay,
+    burnRateEstimated: exactBurnCount < trackedNodes.length,
+    evrNeeded7d,
+    evrNeeded14d,
+    evrNeeded30d,
+    operatorAddress,
+    liveWalletQueried: liveQueried,
+    operatorEvrBalance,
+    operatorXahBalance,
+    operatorOwnerCount,
+    operatorFreeXah,
+    evrXahRate: Number(effectiveEvrXahRate.toFixed(4)),
+    purchasableEvrFromFreeXah,
+    totalEvrFuelAvailable,
+    walletExtraHours,
+    walletExtraDays,
+    evrShortfallFor14d,
+    xahEquivalentFor14dShortfall,
+    needsMoreEvr,
+    nextExtendRecommendedByMs,
+    nextExtendRecommendedByIso: new Date(nextExtendRecommendedByMs).toISOString(),
+    topUpRecommendedByMs,
+    topUpRecommendedByIso: new Date(topUpRecommendedByMs).toISOString(),
+    extendedLiveCount: trackedNodes.filter((n) => n.extendedLive).length,
+    nodes: nodeLeases,
+    extendCommand14d: 'npm run lease:extend',
+    extendCommand30d: 'npm run lease:extend -- --days 30',
   };
 }
 
@@ -1383,7 +2067,14 @@ function createSashimonoWebServer({
   sashiVars = {},
   internalUserPort = null,
   xahauRpcUrls = XAHAU_RPC_URLS,
+  xrplRpcUrls = XRPL_RPC_URLS,
+  solanaRpcUrls = SOLANA_RPC_URLS,
+  stellarHorizonUrls = STELLAR_HORIZON_URLS,
   moneroRpcUrls = XMR_RPC_URLS,
+  near1ClickBaseUrl = NEAR_1CLICK_BASE_URL,
+  thornodeBaseUrl = THORNODE_BASE_URL,
+  jupiterBaseUrl = JUPITER_BASE_URL,
+  enableDirectPassthrough = true,
   githubApiBase = 'https://api.github.com',
   httpClient = httpReq,
 } = {}) {
@@ -1399,6 +2090,53 @@ function createSashimonoWebServer({
     operatorTokenSha256 || clusterWebMeta.operatorTokenSha256 || process.env.SUPERDEX_OPERATOR_TOKEN_SHA256 || ''
   ).trim().toLowerCase();
 
+  // Ephemeral RAM-only Ed25519 keypair for signing verified direct $0-float pass-through quotes
+  const passthroughKeyPair = crypto.generateKeyPairSync('ed25519');
+  const passthroughPubDer = passthroughKeyPair.publicKey.export({ type: 'spki', format: 'der' });
+  const passthroughPublicKeyHex = passthroughPubDer.subarray(passthroughPubDer.length - 32).toString('hex');
+  const passthroughAttesterId = `sdex_${passthroughPublicKeyHex.slice(0, 16)}`;
+
+  const signDaemonExecutableQuote = (fields = {}) => {
+    const nowMs = Math.floor(Number(fields.issuedAtMs || Date.now()));
+    const ttlMs = Math.max(5_000, Math.min(300_000, Number(fields.ttlMs || 45_000)));
+    const expiresAtMs = Math.floor(Number(fields.expiresAtMs || (nowMs + ttlMs)));
+    const inputAsset = String(fields.inputAsset || '').trim().toUpperCase();
+    const outputAsset = String(fields.outputAsset || '').trim().toUpperCase();
+    const route = Array.isArray(fields.route) && fields.route.length >= 2
+      ? fields.route.map((s) => String(s || '').trim().toUpperCase()).filter(Boolean)
+      : [inputAsset, outputAsset];
+    const unsigned = {
+      action: 'executable_solver_quote',
+      quoteId: String(fields.quoteId || `sq_${nowMs.toString(36)}_${crypto.randomBytes(8).toString('hex')}`).slice(0, 96),
+      clusterId: fields.clusterId ? String(fields.clusterId).trim().slice(0, 96) : null,
+      solverId: passthroughAttesterId,
+      trader: passthroughAttesterId,
+      publicKeyHex: passthroughPublicKeyHex,
+      inputAsset,
+      outputAsset,
+      amountInAtomic: BigInt(fields.amountInAtomic).toString(),
+      guaranteedOutAtomic: BigInt(fields.guaranteedOutAtomic).toString(),
+      activateXahAccount: Boolean(fields.activateXahAccount),
+      venue: String(fields.venue || 'direct_passthrough').trim().slice(0, 64),
+      route,
+      issuedAtMs: nowMs,
+      expiresAtMs,
+    };
+    if (fields.executionMode && VALID_EXECUTION_MODES.has(String(fields.executionMode))) {
+      unsigned.executionMode = String(fields.executionMode);
+    }
+    if (fields.depositAddress) unsigned.depositAddress = String(fields.depositAddress).trim().slice(0, 160);
+    if (fields.depositMemo) unsigned.depositMemo = String(fields.depositMemo).trim().slice(0, 256);
+    if (fields.boundDestAddr) unsigned.boundDestAddr = String(fields.boundDestAddr).trim().slice(0, 160);
+    if (fields.boundRefundAddr) unsigned.boundRefundAddr = String(fields.boundRefundAddr).trim().slice(0, 160);
+    if (fields.jupiterQuote && typeof fields.jupiterQuote === 'object' && !Array.isArray(fields.jupiterQuote)) {
+      unsigned.jupiterQuote = fields.jupiterQuote;
+    }
+    const msgBuf = Buffer.from(canonicalStringifyDaemon(unsigned), 'utf8');
+    const sigHex = crypto.sign(null, msgBuf, passthroughKeyPair.privateKey).toString('hex');
+    return { ...unsigned, signatureHex: sigHex };
+  };
+
   const federationEnabled = clusterWebMeta?.federationEnabled !== false;
   const federatedSolvers = new Map();
   const knownFederationPeers = new Set(
@@ -1409,6 +2147,34 @@ function createSashimonoWebServer({
   const pendingQuoteRequests = new Map();
   const quotePollWaiters = new Set();
   let livePricesCache = { fetchedAtMs: 0, payload: null };
+  let liveLeaseStateCache = {
+    fetchedAtMs: 0,
+    liveOperator: null,
+    liveExtendedMomentsByHost: {},
+    evrXahRate: null,
+  };
+  const leaseAlertFilePath = cacheDir ? path.join(cacheDir, 'lease-alerts.json') : null;
+  const savedLeaseAlertCfg = readJsonSafe(leaseAlertFilePath, null);
+  const leaseAlertConfig = {
+    webhookUrl:
+      typeof savedLeaseAlertCfg?.webhookUrl === 'string' && savedLeaseAlertCfg.webhookUrl.trim()
+        ? savedLeaseAlertCfg.webhookUrl.trim()
+        : null,
+    warnHours:
+      Array.isArray(savedLeaseAlertCfg?.warnHours) && savedLeaseAlertCfg.warnHours.length > 0
+        ? savedLeaseAlertCfg.warnHours
+            .map((h) => Number(h))
+            .filter((h) => Number.isFinite(h) && h > 0 && h <= 720)
+            .sort((a, b) => b - a)
+        : [...DEFAULT_LEASE_WARN_HOURS],
+    updatedAtMs: savedLeaseAlertCfg?.updatedAtMs || null,
+  };
+  if (leaseAlertConfig.warnHours.length === 0) {
+    leaseAlertConfig.warnHours = [...DEFAULT_LEASE_WARN_HOURS];
+  }
+  const dispatchedLeaseAlerts = new Set();
+  let lastAlertDispatchedAtMs = null;
+  let lastAlertSummary = null;
   const eventLogs = [];
   let nextLogSeq = 1;
   const metricsHistory = [];
@@ -1484,11 +2250,172 @@ function createSashimonoWebServer({
   const metricsTimer = setInterval(recordMetricSample, 15_000);
   if (typeof metricsTimer.unref === 'function') metricsTimer.unref();
 
+  const fetchLiveOperatorLeaseState = async (forceRefresh = false) => {
+    const now = Date.now();
+    const opAddr =
+      typeof clusterWebMeta?.operatorAddress === 'string' &&
+      /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(clusterWebMeta.operatorAddress.trim())
+        ? clusterWebMeta.operatorAddress.trim()
+        : null;
+    if (!opAddr) {
+      return { liveOperator: null, liveExtendedMomentsByHost: {}, evrXahRate: null };
+    }
+    if (!forceRefresh && liveLeaseStateCache.fetchedAtMs > 0 && now - liveLeaseStateCache.fetchedAtMs < LEASE_TELEMETRY_CACHE_TTL_MS) {
+      return liveLeaseStateCache;
+    }
+
+    const [infoRes, linesRes, txRes] = await Promise.allSettled([
+      rpcJsonWithClient(xahauRpcUrls, 'account_info', { account: opAddr, ledger_index: 'validated' }, httpClient, 6000),
+      rpcJsonWithClient(xahauRpcUrls, 'account_lines', { account: opAddr, peer: EVR_ISSUER, ledger_index: 'validated' }, httpClient, 6000),
+      rpcJsonWithClient(xahauRpcUrls, 'account_tx', { account: opAddr, limit: 40, forward: false }, httpClient, 6000),
+    ]);
+
+    let liveOperator = null;
+    if (infoRes.status === 'fulfilled' && infoRes.value?.account_data) {
+      const acct = infoRes.value.account_data;
+      const lines = linesRes.status === 'fulfilled' ? (linesRes.value?.lines || []) : [];
+      const evrLine = lines.find((l) => String(l?.currency || '').toUpperCase() === 'EVR');
+      liveOperator = {
+        ok: true,
+        address: opAddr,
+        xahBalance: Number(acct.Balance || 0) / 1e6,
+        ownerCount: Number(acct.OwnerCount || 0),
+        evrBalance: evrLine ? Number(evrLine.balance || 0) : 0,
+      };
+    }
+
+    const liveExtendedMomentsByHost =
+      txRes.status === 'fulfilled' && Array.isArray(txRes.value?.transactions)
+        ? parseXahauExtendSuccessMemos(txRes.value.transactions, opAddr)
+        : (liveLeaseStateCache.liveExtendedMomentsByHost || {});
+
+    let evrXahRate = null;
+    const cachedPx = livePricesCache.payload?.prices;
+    if (cachedPx && Number(cachedPx.EVR) > 0 && Number(cachedPx.XAH) > 0) {
+      evrXahRate = Number(cachedPx.EVR) / Number(cachedPx.XAH);
+    }
+
+    liveLeaseStateCache = {
+      fetchedAtMs: now,
+      liveOperator: liveOperator || liveLeaseStateCache.liveOperator,
+      liveExtendedMomentsByHost,
+      evrXahRate,
+    };
+    return liveLeaseStateCache;
+  };
+
+  const getLeaseTelemetry = async (forceRefresh = false) => {
+    const liveState = await fetchLiveOperatorLeaseState(forceRefresh).catch(() => ({
+      liveOperator: null,
+      liveExtendedMomentsByHost: {},
+      evrXahRate: null,
+    }));
+    return computeClusterLeaseTelemetry({
+      clusterWebMeta,
+      liveOperator: liveState.liveOperator,
+      liveExtendedMomentsByHost: liveState.liveExtendedMomentsByHost,
+      evrXahRate: liveState.evrXahRate,
+      nowMs: Date.now(),
+    });
+  };
+
+  const checkAndDispatchLeaseAlerts = async (telemetryOverride = null) => {
+    const telemetry = telemetryOverride || (await getLeaseTelemetry(false));
+    if (!telemetry || !telemetry.tracked) {
+      return { checked: true, alertsFired: 0 };
+    }
+    const sortedAsc = [...leaseAlertConfig.warnHours].sort((a, b) => a - b);
+    let urgentThreshold = null;
+    if (telemetry.status === 'expired' || telemetry.remainingMs <= 0) {
+      urgentThreshold = 0;
+    } else {
+      for (const h of sortedAsc) {
+        if (telemetry.remainingHours <= h) {
+          urgentThreshold = h;
+          break;
+        }
+      }
+    }
+    if (urgentThreshold === null) {
+      return { checked: true, alertsFired: 0 };
+    }
+    const epochKey = `${telemetry.minExpiryMoment || 'ts'}:${urgentThreshold}`;
+    if (dispatchedLeaseAlerts.has(epochKey)) {
+      return { checked: true, alertsFired: 0, alreadyDispatched: true };
+    }
+    dispatchedLeaseAlerts.add(epochKey);
+    // Also mark less-urgent thresholds for this same lease expiry epoch so we never double-alert
+    for (const h of sortedAsc) {
+      if (h > urgentThreshold) {
+        dispatchedLeaseAlerts.add(`${telemetry.minExpiryMoment || 'ts'}:${h}`);
+      }
+    }
+
+    const clusterId = clusterWebMeta?.clusterId || 'superdex';
+    const sevLabel = urgentThreshold === 0 ? 'EXPIRED' : (urgentThreshold <= 12 ? 'CRITICAL' : 'WARNING');
+    const evrNote = telemetry.needsMoreEvr && telemetry.evrShortfallFor14d > 0
+      ? ` Fund operator wallet ${telemetry.operatorAddress || '(check CLI)'} with +${telemetry.evrShortfallFor14d} EVR (~${telemetry.xahEquivalentFor14dShortfall} XAH) for 14 more days.`
+      : '';
+    const summary = `[SuperDex Lease ${sevLabel}] Cluster ${clusterId} shuts off in ${telemetry.remainingHours}h (${telemetry.shutoffIso}).${evrNote} Run: npm run lease:extend`;
+    pushLog(urgentThreshold <= 12 ? 'error' : 'warn', 'lease-watchdog', summary);
+    lastAlertSummary = summary;
+
+    let webhookSent = false;
+    let webhookStatusCode = null;
+    if (leaseAlertConfig.webhookUrl) {
+      try {
+        const whRes = await httpClient(leaseAlertConfig.webhookUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            content: summary,
+            text: summary,
+            event: 'superdex_lease_alert',
+            severity: sevLabel.toLowerCase(),
+            thresholdHours: urgentThreshold,
+            clusterId,
+            status: telemetry.status,
+            remainingHours: telemetry.remainingHours,
+            shutoffIso: telemetry.shutoffIso,
+            minExpiryMoment: telemetry.minExpiryMoment,
+            operatorAddress: telemetry.operatorAddress,
+            needsMoreEvr: telemetry.needsMoreEvr,
+            evrShortfallFor14d: telemetry.evrShortfallFor14d,
+            xahEquivalentFor14dShortfall: telemetry.xahEquivalentFor14dShortfall,
+            extendCommand: telemetry.extendCommand14d,
+          }),
+          timeoutMs: 8000,
+        });
+        webhookStatusCode = whRes.statusCode;
+        webhookSent = whRes.statusCode >= 200 && whRes.statusCode < 300;
+        if (webhookSent) {
+          lastAlertDispatchedAtMs = Date.now();
+        }
+      } catch (err) {
+        pushLog('warn', 'lease-watchdog', `Webhook delivery failed: ${err?.message || err}`);
+      }
+    }
+    return {
+      checked: true,
+      alertsFired: 1,
+      thresholdHours: urgentThreshold,
+      webhookSent,
+      webhookStatusCode,
+      summary,
+    };
+  };
+
+  const leaseWatchdogTimer = setInterval(() => {
+    checkAndDispatchLeaseAlerts().catch(() => {});
+  }, LEASE_WATCHDOG_INTERVAL_MS);
+  if (typeof leaseWatchdogTimer.unref === 'function') leaseWatchdogTimer.unref();
+
   const buildPublicMeta = () => {
     const liveState = readJsonSafe(stateFile, null);
     const {
       operatorTokenSha256: _drop1,
       operatorToken: _drop2,
+      operatorAddress: _drop3,
       ...safeClusterMeta
     } = clusterWebMeta || {};
     const mergedVaults = {
@@ -1525,6 +2452,9 @@ function createSashimonoWebServer({
       clusterLocked: Boolean(liveState?.clusterLocked),
       hostedOnEvernode: Boolean(safeClusterMeta.hostedOnEvernode !== false && safeClusterMeta.mode === 'evernode'),
       federationEnabled,
+      directPassthroughEnabled: Boolean(enableDirectPassthrough),
+      passthroughAttesterId,
+      passthroughAttesterPublicKeyHex: passthroughPublicKeyHex,
     };
   };
 
@@ -1771,7 +2701,95 @@ function createSashimonoWebServer({
             return;
           }
           const activateXahAccount = Boolean(body?.activateXahAccount && outputAsset === 'EVR');
+          const isDry = body?.dry !== false;
+          const destAddr = body?.destAddr ? String(body.destAddr).trim() : null;
+          const refundAddr = body?.refundAddr ? String(body.refundAddr).trim() : null;
+          const slippageBps = Math.max(10, Math.min(2000, Number(body?.slippageBps || 100)));
+          const preferredExecutionMode = body?.preferredExecutionMode ? String(body.preferredExecutionMode).trim() : null;
           const pubMeta = buildPublicMeta();
+          const requestId = `qreq_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`;
+
+          // Fast path: Live dry=false pass-through deposit allocation (skips RFQ poll)
+          if (!isDry && preferredExecutionMode === 'passthrough_upstream') {
+            if (!enableDirectPassthrough) {
+              sendJson(res, 200, {
+                ok: true,
+                requestId,
+                executable: false,
+                bestSolverQuote: null,
+                allSolverQuotes: [],
+                solverQuotesCount: 0,
+                activeSolversCount: 0,
+                liveMarketQuote: null,
+                reason: 'direct_passthrough_disabled',
+              }, corsHeaders);
+              return;
+            }
+            const ptLive = await quoteDirectPassthroughFromDaemon({
+              inputAsset,
+              outputAsset,
+              amountInAtomic: amtInBig.toString(),
+              slippageBps,
+              activateXahAccount,
+              dry: false,
+              destAddr,
+              refundAddr,
+              httpClient,
+              xahauRpcUrls,
+              xrplRpcUrls,
+              stellarHorizonUrls,
+              near1ClickBaseUrl,
+              thornodeBaseUrl,
+              jupiterBaseUrl,
+              timeoutMs: Math.min(8000, Math.max(2500, Number(body?.timeoutMs || 6000))),
+            }).catch((err) => ({ ok: false, error: err?.message || 'passthrough_live_failed' }));
+
+            if (!ptLive?.ok || !ptLive.best) {
+              sendJson(res, 200, {
+                ok: true,
+                requestId,
+                executable: false,
+                bestSolverQuote: null,
+                allSolverQuotes: [],
+                solverQuotesCount: 0,
+                activeSolversCount: 0,
+                liveMarketQuote: null,
+                reason: ptLive?.error || 'passthrough_quote_unavailable',
+              }, corsHeaders);
+              return;
+            }
+            const signedPt = signDaemonExecutableQuote({
+              clusterId: pubMeta.clusterId || null,
+              inputAsset,
+              outputAsset,
+              amountInAtomic: amtInBig.toString(),
+              guaranteedOutAtomic: ptLive.best.guaranteedOutAtomic.toString(),
+              activateXahAccount,
+              venue: ptLive.best.venue,
+              route: ptLive.best.route,
+              executionMode: ptLive.best.executionMode,
+              depositAddress: ptLive.best.depositAddress || null,
+              depositMemo: ptLive.best.depositMemo || null,
+              boundDestAddr: ptLive.best.boundDestAddr || null,
+              boundRefundAddr: ptLive.best.boundRefundAddr || null,
+              jupiterQuote: ptLive.best.jupiterQuote || null,
+              ttlMs: 90_000,
+            });
+            sendJson(res, 200, {
+              ok: true,
+              requestId,
+              executable: true,
+              executionMode: signedPt.executionMode,
+              bestSolverQuote: signedPt,
+              allSolverQuotes: [signedPt],
+              solverQuotesCount: 1,
+              activeSolversCount: 0,
+              liveMarketQuote: null,
+              reason: null,
+            }, corsHeaders);
+            return;
+          }
+
           const activeSolvers = pruneActiveSolvers().filter((s) => {
             if (!Array.isArray(s.supportedAssets) || s.supportedAssets.length === 0) return true;
             return s.supportedAssets.includes(inputAsset) && s.supportedAssets.includes(outputAsset);
@@ -1790,7 +2808,6 @@ function createSashimonoWebServer({
             else break;
           }
 
-          const requestId = `qreq_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`;
           let earlyResolveFn = null;
           const waitPromise = new Promise((resolve) => {
             let resolved = false;
@@ -1830,37 +2847,175 @@ function createSashimonoWebServer({
             activateXahAccount,
             httpClient,
             xahauRpcUrls,
+            xrplRpcUrls,
           }).catch(() => null);
+
+          const passthroughPromise = enableDirectPassthrough
+            ? quoteDirectPassthroughFromDaemon({
+                inputAsset,
+                outputAsset,
+                amountInAtomic: amtInBig.toString(),
+                slippageBps,
+                activateXahAccount,
+                dry: isDry,
+                destAddr,
+                refundAddr,
+                httpClient,
+                xahauRpcUrls,
+                xrplRpcUrls,
+                stellarHorizonUrls,
+                near1ClickBaseUrl,
+                thornodeBaseUrl,
+                jupiterBaseUrl,
+                timeoutMs: Math.min(4500, Math.max(1200, Number(body?.timeoutMs || 3000))),
+              }).catch(() => null)
+            : Promise.resolve(null);
 
           await waitPromise;
           rec.closed = true;
           pendingQuoteRequests.delete(requestId);
-          const liveMarketQuote = await Promise.race([
-            liveMarketPromise,
-            new Promise((r) => {
-              const t = setTimeout(() => r(null), 900);
-              if (typeof t.unref === 'function') t.unref();
-            }),
+
+          const rfqQuotes = [...rec.responses.values()];
+          const ptWaitMs = rfqQuotes.length > 0 ? 250 : Math.min(2200, Math.max(400, Number(body?.timeoutMs || 1800)));
+          const [liveMarketQuote, passthroughRes] = await Promise.all([
+            Promise.race([
+              liveMarketPromise,
+              new Promise((r) => {
+                const t = setTimeout(() => r(null), 900);
+                if (typeof t.unref === 'function') t.unref();
+              }),
+            ]),
+            Promise.race([
+              passthroughPromise,
+              new Promise((r) => {
+                const t = setTimeout(() => r(null), ptWaitMs);
+                if (typeof t.unref === 'function') t.unref();
+              }),
+            ]),
           ]);
 
-          const validSolverQuotes = [...rec.responses.values()].sort((a, b) => {
+          const combinedQuotes = [...rfqQuotes];
+          if (passthroughRes?.ok && passthroughRes.best && BigInt(passthroughRes.best.guaranteedOutAtomic || 0n) > 0n) {
+            const signedPt = signDaemonExecutableQuote({
+              clusterId: pubMeta.clusterId || null,
+              inputAsset,
+              outputAsset,
+              amountInAtomic: amtInBig.toString(),
+              guaranteedOutAtomic: passthroughRes.best.guaranteedOutAtomic.toString(),
+              activateXahAccount,
+              venue: passthroughRes.best.venue,
+              route: passthroughRes.best.route,
+              executionMode: passthroughRes.best.executionMode,
+              depositAddress: passthroughRes.best.depositAddress || null,
+              depositMemo: passthroughRes.best.depositMemo || null,
+              boundDestAddr: passthroughRes.best.boundDestAddr || null,
+              boundRefundAddr: passthroughRes.best.boundRefundAddr || null,
+              jupiterQuote: passthroughRes.best.jupiterQuote || null,
+              ttlMs: 45_000,
+            });
+            combinedQuotes.push(signedPt);
+          }
+
+          combinedQuotes.sort((a, b) => {
             const ba = BigInt(a.guaranteedOutAtomic);
             const bb = BigInt(b.guaranteedOutAtomic);
-            return bb > ba ? 1 : bb < ba ? -1 : 0;
+            if (bb !== ba) return bb > ba ? 1 : -1;
+            const aRfq = !a.executionMode || a.executionMode === 'rfq_vault' ? 1 : 0;
+            const bRfq = !b.executionMode || b.executionMode === 'rfq_vault' ? 1 : 0;
+            return bRfq - aRfq;
           });
-          const bestSolverQuote = validSolverQuotes[0] || null;
+          const bestSolverQuote = combinedQuotes[0] || null;
 
           sendJson(res, 200, {
             ok: true,
             requestId,
             executable: Boolean(bestSolverQuote),
+            executionMode: bestSolverQuote ? (bestSolverQuote.executionMode || 'rfq_vault') : null,
             bestSolverQuote,
-            allSolverQuotes: validSolverQuotes,
-            solverQuotesCount: validSolverQuotes.length,
+            allSolverQuotes: combinedQuotes,
+            solverQuotesCount: combinedQuotes.length,
             activeSolversCount: Math.max(activeSolvers.length, pollingSolverIds.size),
             liveMarketQuote: liveMarketQuote && liveMarketQuote.ok ? liveMarketQuote : null,
             reason: bestSolverQuote ? null : 'no_active_solver_quote',
           }, corsHeaders);
+          return;
+        }
+        if (req.method === 'GET' && pathname === '/api/federation/passthrough-status') {
+          const venue = String(parsedUrl.searchParams.get('venue') || '').trim().toLowerCase();
+          const depositAddress = String(parsedUrl.searchParams.get('depositAddress') || '').trim();
+          const txid = String(parsedUrl.searchParams.get('txid') || '').trim();
+          if (venue === 'near_intents_1click') {
+            if (!depositAddress) {
+              sendJson(res, 400, { ok: false, error: 'missing_deposit_address' }, corsHeaders);
+              return;
+            }
+            const base = String(near1ClickBaseUrl || NEAR_1CLICK_BASE_URL).replace(/\/+$/, '');
+            const stRes = await httpClient(
+              `${base}/v0/status?depositAddress=${encodeURIComponent(depositAddress)}`,
+              { method: 'GET', headers: { Accept: 'application/json' }, timeoutMs: 8000 }
+            );
+            if (stRes.statusCode < 200 || stRes.statusCode >= 300) {
+              sendJson(res, 502, { ok: false, error: `1click_status_http_${stRes.statusCode}` }, corsHeaders);
+              return;
+            }
+            const parsed = JSON.parse(stRes.text || '{}');
+            sendJson(res, 200, {
+              ok: true,
+              venue,
+              status: String(parsed?.status || 'PENDING_DEPOSIT').toUpperCase(),
+              destinationTxHashes: Array.isArray(parsed?.swapDetails?.destinationChainTxHashes)
+                ? parsed.swapDetails.destinationChainTxHashes
+                : [],
+              raw: parsed,
+            }, corsHeaders);
+            return;
+          }
+          if (venue === 'thorchain_maya') {
+            if (!txid) {
+              sendJson(res, 400, { ok: false, error: 'missing_txid' }, corsHeaders);
+              return;
+            }
+            const base = String(thornodeBaseUrl || THORNODE_BASE_URL).replace(/\/+$/, '');
+            const stRes = await httpClient(
+              `${base}/thorchain/tx/status/${encodeURIComponent(txid)}`,
+              { method: 'GET', headers: { Accept: 'application/json' }, timeoutMs: 8000 }
+            );
+            if (stRes.statusCode < 200 || stRes.statusCode >= 300) {
+              sendJson(res, 200, { ok: true, venue, status: 'PENDING_DEPOSIT', destinationTxHashes: [] }, corsHeaders);
+              return;
+            }
+            const parsed = JSON.parse(stRes.text || '{}');
+            const outDone = parsed?.stages?.outbound_signed?.completed === true;
+            const outTx = parsed?.out_txs?.[0]?.id || parsed?.planned_out_txs?.[0]?.tx_id || null;
+            sendJson(res, 200, {
+              ok: true,
+              venue,
+              status: outDone ? 'SUCCESS' : (parsed?.stages?.inbound_observed?.completed ? 'PROCESSING' : 'PENDING_DEPOSIT'),
+              destinationTxHashes: outTx ? [outTx] : [],
+              raw: parsed,
+            }, corsHeaders);
+            return;
+          }
+          sendJson(res, 400, { ok: false, error: 'unsupported_passthrough_venue' }, corsHeaders);
+          return;
+        }
+        if (req.method === 'POST' && pathname === '/api/federation/passthrough-notify') {
+          const body = await readJsonBody(req);
+          const venue = String(body?.venue || 'near_intents_1click').trim().toLowerCase();
+          const txHash = String(body?.txHash || '').trim();
+          const depositAddress = String(body?.depositAddress || '').trim();
+          if (venue === 'near_intents_1click' && txHash && depositAddress) {
+            const base = String(near1ClickBaseUrl || NEAR_1CLICK_BASE_URL).replace(/\/+$/, '');
+            const subRes = await httpClient(`${base}/v0/deposit/submit`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+              body: JSON.stringify({ txHash, depositAddress }),
+              timeoutMs: 8000,
+            }).catch(() => ({ statusCode: 0 }));
+            sendJson(res, 200, { ok: subRes.statusCode >= 200 && subRes.statusCode < 300, statusCode: subRes.statusCode }, corsHeaders);
+            return;
+          }
+          sendJson(res, 200, { ok: true, skipped: true }, corsHeaders);
           return;
         }
         sendJson(res, 404, { ok: false, error: 'unknown_federation_endpoint' }, corsHeaders);
@@ -2011,6 +3166,184 @@ function createSashimonoWebServer({
         return;
       }
 
+      if (req.method === 'GET' && pathname === '/api/l1/xrpl-account') {
+        const address = String(parsedUrl.searchParams.get('address') || '').trim();
+        if (!/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(address)) {
+          sendJson(res, 400, { ok: false, error: 'invalid_xrpl_address' });
+          return;
+        }
+        const info = await rpcJsonWithClient(xrplRpcUrls, 'account_info', { account: address, ledger_index: 'validated' }, httpClient, 10000);
+        if (info.status === 'error' || !info.account_data) {
+          sendJson(res, 200, {
+            ok: true,
+            exists: false,
+            address,
+            balanceXrp: '0',
+            drops: '0',
+            sequence: 0,
+            ownerCount: 0,
+            hasRlusdTrustline: false,
+            rlusdBalance: '0',
+            ledgerIndex: Number(info.ledger_index || 0),
+          });
+          return;
+        }
+        const rlusdHex = encodeXrplHexCurrency('RLUSD');
+        const lines = await rpcJsonWithClient(
+          xrplRpcUrls,
+          'account_lines',
+          { account: address, peer: RLUSD_ISSUER, ledger_index: 'validated' },
+          httpClient,
+          10000
+        ).catch(() => ({ lines: [] }));
+        const feeInfo = await rpcJsonWithClient(xrplRpcUrls, 'fee', {}, httpClient, 8000).catch(() => null);
+        const rlusdLine = (lines.lines || []).find((l) => {
+          const cur = String(l.currency || '').toUpperCase();
+          return cur === 'RLUSD' || cur === rlusdHex;
+        });
+        const drops = BigInt(info.account_data.Balance || '0');
+        const openFee = Number(feeInfo?.drops?.open_ledger_fee || 0);
+        const recommendedFeeDrops = String(Math.max(15, Number.isFinite(openFee) ? Math.min(2000, openFee * 2) : 20));
+        sendJson(res, 200, {
+          ok: true,
+          exists: true,
+          address,
+          balanceXrp: (Number(drops) / 1e6).toFixed(6),
+          drops: drops.toString(),
+          sequence: Number(info.account_data.Sequence || 1),
+          ownerCount: Number(info.account_data.OwnerCount || 0),
+          hasRlusdTrustline: Boolean(rlusdLine),
+          rlusdBalance: rlusdLine ? String(rlusdLine.balance || '0') : '0',
+          recommendedFeeDrops,
+          ledgerIndex: Number(info.ledger_index || 0),
+        });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/l1/xrpl-broadcast') {
+        const body = await readJsonBody(req);
+        const txBlobHex = String(body.txBlobHex || '').trim().toUpperCase();
+        if (!/^[0-9A-F]{40,}$/.test(txBlobHex)) {
+          sendJson(res, 400, { ok: false, error: 'invalid_tx_blob_hex' });
+          return;
+        }
+        const sub = await rpcJsonWithClient(xrplRpcUrls, 'submit', { tx_blob: txBlobHex }, httpClient, 15000);
+        const eng = String(sub.engine_result || sub.status || '');
+        const txHash = String(body.txHash || sub.tx_json?.hash || '').toUpperCase();
+        if (!['tesSUCCESS', 'terQUEUED', 'tefALREADY'].includes(eng) && !eng.startsWith('tes')) {
+          sendJson(res, 400, {
+            ok: false,
+            engineResult: eng,
+            txHash,
+            error: sub.engine_result_message || eng || 'xrpl_submit_failed',
+          });
+          return;
+        }
+        let validated = false;
+        let ledgerIndex = 0;
+        let finalResult = eng;
+        if (txHash && /^[0-9A-F]{64}$/.test(txHash)) {
+          const deadline = Date.now() + 30000;
+          while (Date.now() < deadline) {
+            const txRes = await rpcJsonWithClient(xrplRpcUrls, 'tx', { transaction: txHash }, httpClient, 8000).catch(() => null);
+            if (txRes && txRes.validated === true && txRes.meta) {
+              validated = true;
+              ledgerIndex = Number(txRes.ledger_index || 0);
+              finalResult = String(txRes.meta.TransactionResult || eng);
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 1500));
+          }
+        }
+        sendJson(res, 200, {
+          ok: !validated || finalResult === 'tesSUCCESS',
+          engineResult: finalResult,
+          txHash,
+          ledgerIndex,
+          validated,
+        });
+        pushLog('info', 'l1-gateway', `XRPL L1 broadcast ${txHash ? txHash.slice(0, 12) + '...' : 'tx'} -> ${finalResult}${ledgerIndex ? ` (ledger #${ledgerIndex})` : ''}`);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/l1/jupiter-swap-tx') {
+        const body = await readJsonBody(req);
+        const quoteResponse = body?.quoteResponse;
+        const userPublicKey = String(body?.userPublicKey || '').trim();
+        if (!quoteResponse || typeof quoteResponse !== 'object' || !isValidChainAddressDaemon('SOL', userPublicKey)) {
+          sendJson(res, 400, { ok: false, error: 'invalid_jupiter_swap_params' });
+          return;
+        }
+        const base = String(jupiterBaseUrl || JUPITER_BASE_URL).replace(/\/+$/, '');
+        const jRes = await httpClient(`${base}/swap`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({
+            quoteResponse,
+            userPublicKey,
+            wrapAndUnwrapSol: true,
+            dynamicComputeUnitLimit: true,
+          }),
+          timeoutMs: 12000,
+        });
+        if (jRes.statusCode < 200 || jRes.statusCode >= 300) {
+          sendJson(res, 502, { ok: false, error: `jupiter_swap_http_${jRes.statusCode}` });
+          return;
+        }
+        const parsed = JSON.parse(jRes.text || '{}');
+        if (!parsed?.swapTransaction) {
+          sendJson(res, 502, { ok: false, error: 'missing_jupiter_swap_transaction' });
+          return;
+        }
+        sendJson(res, 200, {
+          ok: true,
+          swapTransaction: parsed.swapTransaction,
+          lastValidBlockHeight: parsed.lastValidBlockHeight || null,
+        });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/l1/solana-broadcast') {
+        const body = await readJsonBody(req);
+        const signedTxBase64 = String(body?.signedTxBase64 || '').trim();
+        if (!signedTxBase64 || signedTxBase64.length < 40) {
+          sendJson(res, 400, { ok: false, error: 'invalid_solana_tx_base64' });
+          return;
+        }
+        let sig = null;
+        let lastErr = null;
+        for (const rpcUrl of solanaRpcUrls) {
+          try {
+            const rpcRes = await httpClient(rpcUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                jsonrpc: '2.0',
+                id: 1,
+                method: 'sendTransaction',
+                params: [signedTxBase64, { encoding: 'base64', skipPreflight: false, preflightCommitment: 'confirmed' }],
+              }),
+              timeoutMs: 15000,
+            });
+            const parsed = JSON.parse(rpcRes.text || '{}');
+            if (parsed?.result && typeof parsed.result === 'string') {
+              sig = parsed.result;
+              break;
+            }
+            lastErr = parsed?.error?.message || `HTTP ${rpcRes.statusCode}`;
+          } catch (err) {
+            lastErr = err?.message || String(err);
+          }
+        }
+        if (!sig) {
+          sendJson(res, 400, { ok: false, error: lastErr || 'solana_broadcast_failed' });
+          return;
+        }
+        pushLog('info', 'l1-gateway', `Solana L1 broadcast ${sig.slice(0, 14)}...`);
+        sendJson(res, 200, { ok: true, txHash: sig, signature: sig });
+        return;
+      }
+
       // 3. Private Operator Dashboard Auth & Endpoints
       if (pathname === '/operator/logout') {
         res.writeHead(302, {
@@ -2097,10 +3430,20 @@ function createSashimonoWebServer({
             quorumThreshold: pubMeta.quorumThreshold,
             nodes: pubMeta.nodes,
           });
+          const leaseTelemetry = await getLeaseTelemetry(parsedUrl.searchParams.get('refresh') === '1');
           const solverRegistry = Object.values(liveState?.solverRegistry || {}).filter(Boolean);
           sendJson(res, 200, {
             ok: true,
             ...pubMeta,
+            operatorAddress: leaseTelemetry.operatorAddress || null,
+            leaseTelemetry,
+            leaseAlertConfig: {
+              webhookUrl: leaseAlertConfig.webhookUrl,
+              warnHours: [...leaseAlertConfig.warnHours],
+              updatedAtMs: leaseAlertConfig.updatedAtMs,
+              lastAlertDispatchedAtMs,
+              lastAlertSummary,
+            },
             safeEnclave: enclave,
             quorumSecurity,
             runtimeMetrics,
@@ -2120,6 +3463,79 @@ function createSashimonoWebServer({
             rfqSummary,
             rpcDiagnostics: diag,
             timestampMs: Date.now(),
+          });
+          return;
+        }
+
+        if (req.method === 'POST' && pathname === '/api/operator/lease-alerts') {
+          const body = await readJsonBody(req);
+          const rawWebhook = body?.webhookUrl !== undefined && body?.webhookUrl !== null
+            ? String(body.webhookUrl).trim()
+            : '';
+          if (rawWebhook) {
+            let parsedWh;
+            try {
+              parsedWh = new URL(rawWebhook);
+            } catch {
+              sendJson(res, 400, { ok: false, error: 'invalid_webhook_url' });
+              return;
+            }
+            const allowedProtocol =
+              parsedWh.protocol === 'https:' ||
+              (parsedWh.protocol === 'http:' && (parsedWh.hostname === '127.0.0.1' || parsedWh.hostname === 'localhost'));
+            if (!allowedProtocol) {
+              sendJson(res, 400, { ok: false, error: 'webhook_must_be_https' });
+              return;
+            }
+            leaseAlertConfig.webhookUrl = rawWebhook;
+          } else {
+            leaseAlertConfig.webhookUrl = null;
+          }
+          if (Array.isArray(body?.warnHours)) {
+            const cleanHours = [...new Set(
+              body.warnHours
+                .map((h) => Number(h))
+                .filter((h) => Number.isFinite(h) && h > 0 && h <= 720)
+            )].sort((a, b) => b - a);
+            if (cleanHours.length > 0) {
+              leaseAlertConfig.warnHours = cleanHours;
+            }
+          }
+          leaseAlertConfig.updatedAtMs = Date.now();
+          dispatchedLeaseAlerts.clear();
+
+          if (leaseAlertFilePath) {
+            try {
+              fs.mkdirSync(path.dirname(leaseAlertFilePath), { recursive: true });
+              fs.writeFileSync(
+                leaseAlertFilePath,
+                JSON.stringify(leaseAlertConfig, null, 2),
+                { mode: 0o600 }
+              );
+            } catch {
+              // RAM-only persistence when container cache dir is read-only
+            }
+          }
+
+          pushLog(
+            'info',
+            'lease-watchdog',
+            `Updated shutoff & EVR alerts (webhook=${leaseAlertConfig.webhookUrl ? 'configured' : 'cleared'}, warnHours=[${leaseAlertConfig.warnHours.join(', ')}])`
+          );
+          const checkResult = await checkAndDispatchLeaseAlerts().catch((err) => ({
+            checked: false,
+            error: err?.message || String(err),
+          }));
+          sendJson(res, 200, {
+            ok: true,
+            leaseAlertConfig: {
+              webhookUrl: leaseAlertConfig.webhookUrl,
+              warnHours: [...leaseAlertConfig.warnHours],
+              updatedAtMs: leaseAlertConfig.updatedAtMs,
+              lastAlertDispatchedAtMs,
+              lastAlertSummary,
+            },
+            checkResult,
           });
           return;
         }
@@ -2373,6 +3789,7 @@ function createSashimonoWebServer({
     },
     close() {
       clearInterval(metricsTimer);
+      clearInterval(leaseWatchdogTimer);
       for (const w of [...quotePollWaiters]) {
         if (typeof w.abort === 'function') w.abort();
         else if (typeof w.wake === 'function') w.wake();
@@ -2447,10 +3864,18 @@ module.exports = {
   sha256Hex,
   constantTimeHexEqual,
   canonicalStringifyDaemon,
+  isValidChainAddressDaemon,
   verifyEd25519Announcement,
   verifyEd25519ExecutableQuote,
   fetchLiveUsdPricesDaemon,
   quoteLiveOrderbooksFromDaemon,
+  quoteDirectPassthroughFromDaemon,
   computeDaemonQuorumSecurity,
+  EVERNODE_MOMENT_BASE_IDX,
+  EVERNODE_MOMENT_SIZE_SEC,
+  EVN_EXTEND_SUCCESS_HEX,
+  momentToUnixTimestampMsDaemon,
+  parseXahauExtendSuccessMemos,
+  computeClusterLeaseTelemetry,
   createSashimonoWebServer,
 };

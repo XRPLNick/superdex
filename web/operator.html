@@ -830,6 +830,30 @@
     }
     .rw-alert-banner.warn { background: rgba(245, 158, 11, 0.09); border-color: var(--rw-amber-border); }
     .rw-alert-banner.ok { background: rgba(34, 197, 94, 0.08); border-color: var(--rw-green-border); }
+    .rw-alert-banner.err { background: rgba(239, 68, 68, 0.11); border-color: var(--rw-red-border); }
+
+    .rw-global-alert {
+      display: none;
+      flex: 0 0 auto;
+      padding: 8px 16px;
+      border-bottom: 1px solid var(--rw-amber-border);
+      background: rgba(245, 158, 11, 0.11);
+      color: var(--rw-text);
+      font-size: 12px;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      z-index: 35;
+    }
+    .rw-global-alert.show { display: flex; }
+    .rw-global-alert.err {
+      border-bottom-color: var(--rw-red-border);
+      background: rgba(239, 68, 68, 0.14);
+    }
+    .rw-btn-lease-ok { border-color: var(--rw-green-border); }
+    .rw-btn-lease-warn { border-color: var(--rw-amber-border); background: rgba(245, 158, 11, 0.12); }
+    .rw-btn-lease-err { border-color: var(--rw-red-border); background: rgba(239, 68, 68, 0.14); }
 
     /* File Chips */
     .rw-chips { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -984,6 +1008,10 @@
         <span>Jump to...</span>
         <span class="rw-kbd">Ctrl K</span>
       </button>
+      <button type="button" class="rw-btn" id="top-lease-btn" title="Evernode Lease Shutoff Countdown &amp; EVR Runway">
+        <span class="rw-dot" id="top-lease-dot"></span>
+        <span class="mono" id="top-lease-label">Lease: —</span>
+      </button>
       <button type="button" class="rw-btn" id="btn-top-gh-sync">
         <span class="rw-dot purple" id="top-gh-dot"></span>
         <span id="top-gh-label">Sync GitHub</span>
@@ -996,6 +1024,18 @@
       <a href="/operator/logout" class="rw-btn rw-btn-subtle" title="Sign Out">Sign Out</a>
     </div>
   </header>
+
+  <!-- ======================== GLOBAL LEASE SHUTOFF / LOW-EVR BANNER ======================== -->
+  <div class="rw-global-alert" id="global-lease-alert" role="alert">
+    <div style="display:flex;align-items:center;gap:9px;min-width:0;flex:1;">
+      <span class="rw-dot warn" id="global-lease-dot"></span>
+      <span id="global-lease-text">Checking Evernode lease runway...</span>
+    </div>
+    <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+      <button type="button" class="rw-btn mono" data-copy="npm run lease:extend">Copy npm run lease:extend</button>
+      <button type="button" class="rw-btn rw-btn-purple" id="btn-global-open-runway">EVR Runway</button>
+    </div>
+  </div>
 
   <!-- ======================== MAIN WORKSPACE ======================== -->
   <main class="rw-main" aria-label="SuperDex Private Operator Dashboard">
@@ -1080,6 +1120,56 @@
               </div>
             </div>
             <span class="rw-badge mono" id="obs-quorum-tier-pill">—</span>
+          </div>
+
+          <!-- Evernode Lease Shutoff Countdown & EVR Fuel Runway -->
+          <div class="rw-panel" id="obs-lease-panel">
+            <div class="rw-panel-head">
+              <h3 class="rw-panel-title">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#4ADE80" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>
+                Evernode Lease Shutoff Countdown &amp; EVR Fuel Runway
+              </h3>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <span class="rw-badge mono" id="obs-lease-status-pill">CHECKING</span>
+                <button type="button" class="rw-copy-btn" id="btn-refresh-lease-live">Refresh Xahau</button>
+              </div>
+            </div>
+            <div class="rw-alert-banner" id="obs-lease-callout">
+              <div style="display:flex;align-items:center;gap:9px;">
+                <span class="rw-dot" id="obs-lease-callout-dot"></span>
+                <div style="font-size:12px;" id="obs-lease-callout-text">Reading Evernode validator expiry moments and live Xahau operator wallet fuel...</div>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <button type="button" class="rw-btn mono" data-copy="npm run lease:extend">Extend +14d</button>
+                <button type="button" class="rw-btn mono" data-copy="npm run lease:extend -- --days 30">Extend +30d</button>
+              </div>
+            </div>
+            <div class="rw-grid-4">
+              <div class="rw-stat-box">
+                <span class="rw-stat-lbl">Shutoff Countdown</span>
+                <span class="rw-stat-val mono" id="obs-lease-countdown">—</span>
+                <span class="rw-stat-sub" id="obs-lease-shutoff-at">Shuts off: —</span>
+                <span class="rw-stat-sub mono" id="obs-lease-quorum-loss">Quorum loss: —</span>
+              </div>
+              <div class="rw-stat-box">
+                <span class="rw-stat-lbl">Cluster EVR Burn Rate</span>
+                <span class="rw-stat-val mono" id="obs-lease-burn-day">— EVR / day</span>
+                <span class="rw-stat-sub mono" id="obs-lease-burn-hr">— EVR / hr</span>
+                <span class="rw-stat-sub mono" id="obs-lease-burn-windows">14d: — · 30d: —</span>
+              </div>
+              <div class="rw-stat-box">
+                <span class="rw-stat-lbl">Operator Wallet Fuel</span>
+                <span class="rw-stat-val mono" id="obs-lease-wallet-evr">— EVR</span>
+                <span class="rw-stat-sub mono" id="obs-lease-wallet-xah">— XAH (free: —)</span>
+                <span class="rw-stat-sub mono" id="obs-lease-wallet-addr">Wallet: —</span>
+              </div>
+              <div class="rw-stat-box">
+                <span class="rw-stat-lbl">More EVR Needed</span>
+                <span class="rw-stat-val mono" id="obs-lease-evr-action">—</span>
+                <span class="rw-stat-sub" id="obs-lease-topup-by">Top-up deadline: —</span>
+                <span class="rw-stat-sub mono" id="obs-lease-extend-by">Extend before: —</span>
+              </div>
+            </div>
           </div>
 
           <div class="rw-grid-4">
@@ -1224,6 +1314,12 @@
                 <input type="url" class="rw-input mono" id="set-webhook-url" placeholder="https://discord.com/api/webhooks/... or Slack URL" />
                 <button type="button" class="rw-btn" id="btn-set-test-webhook">Test Webhook</button>
               </div>
+              <div class="rw-log-bar" style="margin-top:2px;">
+                <input type="text" class="rw-input mono" id="set-lease-warn-hours" value="72, 24, 6, 2" placeholder="Warn hours before shutoff (e.g. 72, 24, 6, 2)" style="max-width:210px;" title="Hours before shutoff to send automatic webhook alerts" />
+                <button type="button" class="rw-btn rw-btn-purple" id="btn-set-save-lease-alerts">Save Shutoff &amp; EVR Alerts</button>
+                <button type="button" class="rw-btn" id="btn-enable-browser-alerts">Enable Browser Alerts</button>
+              </div>
+              <div style="font-size:11.5px;color:var(--rw-muted);" id="set-lease-alerts-status">Automatic 5-minute lease watchdog monitors shutoff countdown and operator EVR fuel.</div>
               <div style="font-size:11.5px;color:var(--rw-muted);" id="set-webhook-msg"></div>
             </div>
 
@@ -1361,6 +1457,8 @@
         panY: 58,
         initialFitDone: false,
         cmdkIdx: 0,
+        leaseAlertsHydrated: false,
+        notifiedLeaseKeys: {},
       };
 
       function esc(s) {
@@ -1388,6 +1486,47 @@
         if (h > 0) return h + 'h ' + m + 'm';
         if (m > 0) return m + 'm ' + r + 's';
         return r + 's';
+      }
+
+      function fmtCountdownMs(ms, includeSeconds) {
+        var rem = Math.max(0, Math.floor(Number(ms || 0) / 1000));
+        if (rem <= 0) return 'EXPIRED';
+        var d = Math.floor(rem / 86400);
+        var h = Math.floor((rem % 86400) / 3600);
+        var m = Math.floor((rem % 3600) / 60);
+        var s = rem % 60;
+        if (d > 0) return d + 'd ' + h + 'h ' + m + 'm' + (includeSeconds ? (' ' + s + 's') : '');
+        if (h > 0) return h + 'h ' + m + 'm' + (includeSeconds ? (' ' + s + 's') : '');
+        return m + 'm ' + s + 's';
+      }
+
+      function fmtLocalDateTime(tsMs) {
+        var n = Number(tsMs || 0);
+        if (!Number.isFinite(n) || n <= 0) return '—';
+        try {
+          return new Date(n).toLocaleString(undefined, {
+            month: 'short',
+            day: 'numeric',
+            year: 'numeric',
+            hour: 'numeric',
+            minute: '2-digit',
+          });
+        } catch (e) {
+          return new Date(n).toISOString();
+        }
+      }
+
+      function findNodeLease(d, node, idx) {
+        var list = (d && d.leaseTelemetry && Array.isArray(d.leaseTelemetry.nodes)) ? d.leaseTelemetry.nodes : [];
+        if (node && node.hostAddress) {
+          var byAddr = list.find(function (x) { return x.hostAddress === node.hostAddress; });
+          if (byAddr) return byAddr;
+        }
+        if (node && node.domain) {
+          var byDom = list.find(function (x) { return x.domain === node.domain; });
+          if (byDom) return byDom;
+        }
+        return list[idx] || null;
       }
 
       function showToast(msg) {
@@ -1564,10 +1703,18 @@
           var bodyHtml = '';
           if (svc.kind === 'validator') {
             var n = svc.node;
+            var nLease = findNodeLease(d, n, (n.index || 1) - 1);
+            var effMom = (nLease && nLease.expiryMoment) || n.expiryMoment || '—';
+            var leaseLeftTxt = nLease && nLease.expiryTimestampMs
+              ? fmtCountdownMs(nLease.expiryTimestampMs - Date.now(), false) + ' · M#' + effMom
+              : ('Moment ' + effMom);
+            var leaseLeftStyle = (nLease && nLease.remainingHours != null && nLease.remainingHours <= 12)
+              ? 'color:#FCA5A5;'
+              : ((nLease && nLease.remainingHours != null && nLease.remainingHours <= 72) ? 'color:#FBBF24;' : '');
             bodyHtml =
               '<div class="rw-node-status-line">' +
                 '<span class="rw-status-tag"><span class="rw-dot"></span>Active · ' + esc(n.evrPanelVersion || 'evrPanel') + '</span>' +
-                '<span class="mono" style="font-size:11px;">Moment ' + esc(n.expiryMoment || '—') + '</span>' +
+                '<span class="mono" style="font-size:11px;' + leaseLeftStyle + '">' + esc(leaseLeftTxt) + '</span>' +
               '</div>' +
               '<div class="rw-node-meta-row">' +
                 '<span class="rw-mini-tag mono">' + esc(n.asn || 'ASN') + ' · ' + esc(n.country || '--') + '</span>' +
@@ -1811,6 +1958,14 @@
           var nodeSection = '';
           if (svc.kind === 'validator' && svc.node) {
             var nd = svc.node;
+            var ndLease = findNodeLease(d, nd, (nd.index || 1) - 1);
+            var effMoment = (ndLease && ndLease.expiryMoment) || nd.expiryMoment || '—';
+            var shutoffStr = ndLease && ndLease.expiryTimestampMs ? fmtLocalDateTime(ndLease.expiryTimestampMs) : '—';
+            var remStr = ndLease && ndLease.expiryTimestampMs
+              ? fmtCountdownMs(ndLease.expiryTimestampMs - Date.now(), false) + (ndLease.extendedLive ? ' (Live Extended)' : '')
+              : '—';
+            var burnStr = (ndLease && ndLease.leaseAmountEvr) ? (Number(ndLease.leaseAmountEvr).toFixed(5) + ' EVR/hr') : '—';
+            var uriTok = (ndLease && ndLease.uriTokenId) || nd.uriTokenId || '';
             nodeSection =
               '<div class="rw-panel" style="padding:12px;">' +
                 '<div class="rw-panel-head"><h4 class="rw-panel-title">Validator Networking &amp; Lease</h4></div>' +
@@ -1818,7 +1973,10 @@
                   '<div class="rw-kv-row"><span class="rw-kv-key">Public HTTPS</span><span class="rw-kv-val mono"><a class="rw-link" href="' + esc(nd.webUrl || '#') + '" target="_blank" rel="noopener">' + esc(nd.webUrl || '—') + '</a></span></div>' +
                   '<div class="rw-kv-row"><span class="rw-kv-key">HotPocket WSS</span><span class="rw-kv-val mono">' + esc(nd.wsUrl || '—') + '</span></div>' +
                   '<div class="rw-kv-row"><span class="rw-kv-key">BGP ASN / Country</span><span class="rw-kv-val mono">' + esc((nd.asn || '—') + ' / ' + (nd.country || '--')) + '</span></div>' +
-                  '<div class="rw-kv-row"><span class="rw-kv-key">Lease Expiry Moment</span><span class="rw-kv-val mono">' + esc(nd.expiryMoment || '—') + '</span></div>' +
+                  '<div class="rw-kv-row"><span class="rw-kv-key">Shutoff Date / Time</span><span class="rw-kv-val mono">' + esc(shutoffStr) + '</span></div>' +
+                  '<div class="rw-kv-row"><span class="rw-kv-key">Remaining Lease</span><span class="rw-kv-val mono">' + esc(remStr) + ' (M#' + esc(effMoment) + ')</span></div>' +
+                  '<div class="rw-kv-row"><span class="rw-kv-key">Host Burn Rate</span><span class="rw-kv-val mono">' + esc(burnStr) + '</span></div>' +
+                  (uriTok ? '<div class="rw-kv-row"><span class="rw-kv-key">Lease URIToken</span><span class="rw-kv-val mono"><span>' + esc(shortHex(uriTok, 18)) + '</span><button type="button" class="rw-copy-btn" data-copy="' + esc(uriTok) + '">Copy</button></span></div>' : '') +
                 '</div>' +
               '</div>';
           }
@@ -1860,9 +2018,160 @@
         }).join('');
       }
 
+      function renderLeaseRunway(tickOnly) {
+        var d = state.overview;
+        var lt = d && d.leaseTelemetry ? d.leaseTelemetry : null;
+        var topBtn = document.getElementById('top-lease-btn');
+        var topDot = document.getElementById('top-lease-dot');
+        var topLbl = document.getElementById('top-lease-label');
+        var globalAlert = document.getElementById('global-lease-alert');
+        var globalDot = document.getElementById('global-lease-dot');
+        var globalText = document.getElementById('global-lease-text');
+
+        if (!lt || !lt.tracked) {
+          topLbl.textContent = 'Lease: Local';
+          topDot.className = 'rw-dot purple';
+          topBtn.className = 'rw-btn';
+          globalAlert.className = 'rw-global-alert';
+          if (!tickOnly) {
+            document.getElementById('obs-lease-status-pill').textContent = 'LOCAL MODE';
+            document.getElementById('obs-lease-status-pill').className = 'rw-badge purple mono';
+            document.getElementById('obs-lease-callout').className = 'rw-alert-banner';
+            document.getElementById('obs-lease-callout-dot').className = 'rw-dot purple';
+            document.getElementById('obs-lease-callout-text').textContent =
+              'Local / non-Evernode instance — no Evernode lease expiry countdown applies. Spin up on Evernode Mainnet with npm run up -- --mode evernode (14-day default lease).';
+            document.getElementById('obs-lease-countdown').textContent = 'No Expiry';
+            document.getElementById('obs-lease-shutoff-at').textContent = 'Local runtime';
+            document.getElementById('obs-lease-quorum-loss').textContent = 'Current Moment #' + (lt ? lt.currentMoment : '—');
+            document.getElementById('obs-lease-burn-day').textContent = '0 EVR / day';
+            document.getElementById('obs-lease-burn-hr').textContent = '0 EVR / hr';
+            document.getElementById('obs-lease-burn-windows').textContent = 'Default Evernode: 14d (336h)';
+            document.getElementById('obs-lease-wallet-evr').textContent = '—';
+            document.getElementById('obs-lease-wallet-xah').textContent = 'Connect Evernode cluster';
+            document.getElementById('obs-lease-wallet-addr').textContent = 'Wallet: —';
+            document.getElementById('obs-lease-evr-action').textContent = '—';
+            document.getElementById('obs-lease-topup-by').textContent = 'Top-up deadline: —';
+            document.getElementById('obs-lease-extend-by').textContent = 'Extend before: —';
+          }
+          return;
+        }
+
+        var now = Date.now();
+        var liveRemMs = Math.max(0, Number(lt.shutoffTimestampMs || 0) - now);
+        var liveRemHours = liveRemMs / 3600000;
+        var liveStatus = liveRemMs <= 0 ? 'expired' : (liveRemHours <= 12 ? 'critical' : (liveRemHours <= 72 ? 'warning' : 'healthy'));
+        var isCrit = liveStatus === 'critical' || liveStatus === 'expired';
+        var isWarn = liveStatus === 'warning' || Boolean(lt.needsMoreEvr);
+
+        topLbl.textContent = liveRemMs <= 0 ? 'Lease: EXPIRED' : ('Lease: ' + fmtCountdownMs(liveRemMs, liveRemHours < 24));
+        topDot.className = 'rw-dot ' + (isCrit ? 'err' : (isWarn ? 'warn' : ''));
+        topBtn.className = 'rw-btn ' + (isCrit ? 'rw-btn-lease-err' : (isWarn ? 'rw-btn-lease-warn' : 'rw-btn-lease-ok'));
+
+        var cdEl = document.getElementById('obs-lease-countdown');
+        if (cdEl) cdEl.textContent = fmtCountdownMs(liveRemMs, true);
+
+        if (isCrit || isWarn) {
+          globalAlert.className = 'rw-global-alert show' + (isCrit ? ' err' : '');
+          globalDot.className = 'rw-dot ' + (isCrit ? 'err' : 'warn');
+          var evrHint = lt.needsMoreEvr && lt.evrShortfallFor14d > 0
+            ? (' · Operator wallet needs +' + lt.evrShortfallFor14d.toFixed(4) + ' EVR (~' + lt.xahEquivalentFor14dShortfall + ' XAH) before ' + fmtLocalDateTime(lt.topUpRecommendedByMs) + ' to renew 14d.')
+            : '';
+          globalText.textContent = (liveRemMs <= 0
+            ? 'SuperDex Evernode cluster lease has expired! '
+            : ('SuperDex shuts off in ' + fmtCountdownMs(liveRemMs, liveRemHours < 24) + ' (' + fmtLocalDateTime(lt.shutoffTimestampMs) + ').')) + evrHint;
+        } else {
+          globalAlert.className = 'rw-global-alert';
+        }
+
+        // Fire browser desktop notification once per (minExpiryMoment, status) when permitted
+        if ((liveStatus === 'warning' || liveStatus === 'critical' || liveStatus === 'expired') && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+          var notifKey = String(lt.minExpiryMoment || 'ts') + ':' + liveStatus;
+          if (!state.notifiedLeaseKeys[notifKey]) {
+            state.notifiedLeaseKeys[notifKey] = true;
+            try {
+              new Notification('SuperDex Lease ' + liveStatus.toUpperCase(), {
+                body: 'Cluster shuts off in ' + fmtCountdownMs(liveRemMs, false) + ' (' + fmtLocalDateTime(lt.shutoffTimestampMs) + '). Run npm run lease:extend.',
+              });
+            } catch (e) {}
+          }
+        }
+
+        if (tickOnly) return;
+
+        var pill = document.getElementById('obs-lease-status-pill');
+        pill.textContent = liveStatus === 'expired'
+          ? 'EXPIRED'
+          : (liveStatus === 'critical'
+            ? 'CRITICAL (<12h)'
+            : (liveStatus === 'warning'
+              ? 'RENEW SOON (<72h)'
+              : (lt.needsMoreEvr ? 'TOP UP EVR FOR NEXT 14D' : 'HEALTHY RUNWAY')));
+        pill.className = 'rw-badge mono ' + (isCrit ? 'err' : (isWarn ? 'warn' : 'ok'));
+
+        var callout = document.getElementById('obs-lease-callout');
+        callout.className = 'rw-alert-banner ' + (isCrit ? 'err' : (isWarn ? 'warn' : 'ok'));
+        document.getElementById('obs-lease-callout-dot').className = 'rw-dot ' + (isCrit ? 'err' : (isWarn ? 'warn' : ''));
+        var calloutMsg = liveRemMs <= 0
+          ? 'Validator leases reached expiry moment #' + lt.minExpiryMoment + '. Re-run npm run up -- --mode evernode or extend leases.'
+          : ('Earliest validator shuts off ' + fmtLocalDateTime(lt.shutoffTimestampMs) + ' (Moment #' + lt.minExpiryMoment + '). ');
+        if (lt.liveWalletQueried) {
+          if (lt.needsMoreEvr && lt.evrShortfallFor14d > 0) {
+            calloutMsg += 'Send +' + lt.evrShortfallFor14d.toFixed(4) + ' EVR (or ~' + lt.xahEquivalentFor14dShortfall + ' XAH) to ' + shortHex(lt.operatorAddress, 18) + ' before ' + fmtLocalDateTime(lt.topUpRecommendedByMs) + ' to renew another 14 days.';
+          } else {
+            calloutMsg += 'Operator wallet already has enough EVR/XAH fuel for +' + lt.walletExtraDays + ' extra days (top up before ' + fmtLocalDateTime(lt.topUpRecommendedByMs) + ').';
+          }
+        } else {
+          calloutMsg += 'Run npm run lease:extend before ' + fmtLocalDateTime(lt.nextExtendRecommendedByMs) + ' to add +14 days (~' + lt.evrNeeded14d.toFixed(4) + ' EVR).';
+        }
+        document.getElementById('obs-lease-callout-text').textContent = calloutMsg;
+
+        document.getElementById('obs-lease-shutoff-at').textContent = 'Shuts off: ' + fmtLocalDateTime(lt.shutoffTimestampMs);
+        document.getElementById('obs-lease-quorum-loss').textContent =
+          'Quorum lost: ' + fmtLocalDateTime(lt.quorumLossTimestampMs) + ' · M#' + lt.minExpiryMoment + (lt.extendedLiveCount > 0 ? (' (+' + lt.extendedLiveCount + ' live)') : '');
+
+        document.getElementById('obs-lease-burn-day').textContent = Number(lt.evrBurnPerDay || 0).toFixed(4) + ' EVR / day';
+        document.getElementById('obs-lease-burn-hr').textContent =
+          Number(lt.evrBurnPerHour || 0).toFixed(5) + ' EVR / hr' + (lt.burnRateEstimated ? ' (est.)' : '');
+        document.getElementById('obs-lease-burn-windows').textContent =
+          '7d: ' + Number(lt.evrNeeded7d || 0).toFixed(3) + ' · 14d: ' + Number(lt.evrNeeded14d || 0).toFixed(3) + ' · 30d: ' + Number(lt.evrNeeded30d || 0).toFixed(3) + ' EVR';
+
+        if (lt.liveWalletQueried) {
+          document.getElementById('obs-lease-wallet-evr').textContent = Number(lt.operatorEvrBalance || 0).toFixed(4) + ' EVR';
+          document.getElementById('obs-lease-wallet-xah').textContent =
+            Number(lt.operatorXahBalance || 0).toFixed(3) + ' XAH (free ' + Number(lt.operatorFreeXah || 0).toFixed(2) + ' -> ~' + Number(lt.purchasableEvrFromFreeXah || 0).toFixed(3) + ' EVR)';
+        } else {
+          document.getElementById('obs-lease-wallet-evr').textContent = lt.operatorAddress ? 'RPC Pending' : 'Not Linked';
+          document.getElementById('obs-lease-wallet-xah').textContent = 'Need ~' + Number(lt.evrNeeded14d || 0).toFixed(3) + ' EVR per 14d';
+        }
+        var addrEl = document.getElementById('obs-lease-wallet-addr');
+        if (lt.operatorAddress) {
+          addrEl.innerHTML = '<span>' + esc(shortHex(lt.operatorAddress, 18)) + '</span> <button type="button" class="rw-copy-btn" data-copy-op="' + esc(lt.operatorAddress) + '">Copy</button>';
+          var cbtn = addrEl.querySelector('[data-copy-op]');
+          if (cbtn) cbtn.addEventListener('click', function () { copyText(lt.operatorAddress, 'operator address'); });
+        } else {
+          addrEl.textContent = 'Wallet: —';
+        }
+
+        if (lt.liveWalletQueried && lt.needsMoreEvr && lt.evrShortfallFor14d > 0) {
+          document.getElementById('obs-lease-evr-action').textContent = '+' + Number(lt.evrShortfallFor14d).toFixed(4) + ' EVR';
+          document.getElementById('obs-lease-evr-action').style.color = '#FBBF24';
+          document.getElementById('obs-lease-topup-by').textContent = 'Or ~' + lt.xahEquivalentFor14dShortfall + ' XAH by ' + fmtLocalDateTime(lt.topUpRecommendedByMs);
+        } else if (lt.liveWalletQueried) {
+          document.getElementById('obs-lease-evr-action').textContent = 'Covered (+' + lt.walletExtraDays + 'd)';
+          document.getElementById('obs-lease-evr-action').style.color = '#4ADE80';
+          document.getElementById('obs-lease-topup-by').textContent = 'Next top-up: ' + fmtLocalDateTime(lt.topUpRecommendedByMs);
+        } else {
+          document.getElementById('obs-lease-evr-action').textContent = Number(lt.evrNeeded14d || 0).toFixed(3) + ' EVR / 14d';
+          document.getElementById('obs-lease-evr-action').style.color = '';
+          document.getElementById('obs-lease-topup-by').textContent = 'Top-up before: ' + fmtLocalDateTime(lt.topUpRecommendedByMs);
+        }
+        document.getElementById('obs-lease-extend-by').textContent = 'Extend before: ' + fmtLocalDateTime(lt.nextExtendRecommendedByMs);
+      }
+
       function renderObservabilityView() {
         var d = state.overview;
         if (!d) return;
+        renderLeaseRunway(false);
         var qs = d.quorumSecurity || { quorumSize: 1, quorumThreshold: 1, crashFaultTolerance: 0, byzantineFaultTolerance: 0, uniqueAsns: 0, tier: 'canary', productionGrade: false, recommendation: '' };
         var rm = d.runtimeMetrics || {};
         var se = d.safeEnclave || {};
@@ -1995,6 +2304,29 @@
           gp.textContent = state.ghCheck.upToDate ? 'UP TO DATE' : 'UPDATE AVAILABLE';
           gp.className = 'rw-badge mono ' + (state.ghCheck.upToDate ? 'ok' : 'warn');
         }
+        var cfg = d.leaseAlertConfig || null;
+        if (cfg && !state.leaseAlertsHydrated) {
+          state.leaseAlertsHydrated = true;
+          var whInp = document.getElementById('set-webhook-url');
+          if (whInp && !whInp.value && cfg.webhookUrl) whInp.value = cfg.webhookUrl;
+          var hrsInp = document.getElementById('set-lease-warn-hours');
+          if (hrsInp && Array.isArray(cfg.warnHours) && cfg.warnHours.length > 0) {
+            hrsInp.value = cfg.warnHours.join(', ');
+          }
+        }
+        var alertSt = document.getElementById('set-lease-alerts-status');
+        if (alertSt) {
+          var notifPerm = typeof Notification !== 'undefined' ? Notification.permission : 'unsupported';
+          var whSummary = cfg && cfg.webhookUrl
+            ? ('Webhook ACTIVE (alerts at ' + (cfg.warnHours || [72, 24, 6, 2]).join('h, ') + 'h before shutoff)')
+            : 'No webhook saved yet — paste a Discord/Slack HTTPS URL above and click Save Shutoff & EVR Alerts';
+          var lastTxt = cfg && cfg.lastAlertSummary ? (' · Last alert: ' + cfg.lastAlertSummary) : '';
+          alertSt.textContent = whSummary + ' · Browser notifications: ' + notifPerm + lastTxt;
+        }
+        var browserBtn = document.getElementById('btn-enable-browser-alerts');
+        if (browserBtn && typeof Notification !== 'undefined') {
+          browserBtn.textContent = Notification.permission === 'granted' ? 'Browser Alerts: ON' : 'Enable Browser Alerts';
+        }
         var peers = (d.federation && Array.isArray(d.federation.knownPeers)) ? d.federation.knownPeers : [];
         document.getElementById('set-peers-pill').textContent = peers.length + ' Peers';
         var plist = document.getElementById('set-peers-list');
@@ -2042,9 +2374,10 @@
         renderSettingsView();
       }
 
-      async function loadOverview() {
+      async function loadOverview(forceRefresh) {
         try {
-          var res = await fetch('/api/operator/overview', { cache: 'no-store' });
+          var url = '/api/operator/overview' + (forceRefresh ? '?refresh=1' : '');
+          var res = await fetch(url, { cache: 'no-store' });
           if (res.status === 401) {
             window.location.reload();
             return;
@@ -2119,6 +2452,50 @@
         }
       }
 
+      async function saveLeaseAlerts() {
+        var url = (document.getElementById('set-webhook-url').value || '').trim();
+        var rawHours = (document.getElementById('set-lease-warn-hours').value || '').trim();
+        var msg = document.getElementById('set-webhook-msg');
+        var warnHours = rawHours
+          .split(/[\s,]+/)
+          .map(function (v) { return Number(v); })
+          .filter(function (n) { return Number.isFinite(n) && n > 0 && n <= 720; });
+        msg.textContent = 'Saving shutoff & EVR alert policy...';
+        try {
+          var res = await fetch('/api/operator/lease-alerts', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ webhookUrl: url, warnHours: warnHours.length ? warnHours : [72, 24, 6, 2] }),
+          });
+          var d = await res.json();
+          if (!d.ok) throw new Error(d.error || 'save_failed');
+          msg.textContent = d.leaseAlertConfig && d.leaseAlertConfig.webhookUrl
+            ? ('Shutoff & EVR webhook alerts saved (thresholds: ' + d.leaseAlertConfig.warnHours.join('h, ') + 'h).')
+            : 'Webhook cleared (local watchdog logs remain active).';
+          showToast('Lease alert policy updated');
+          await loadOverview(false);
+        } catch (err) {
+          msg.textContent = 'Save error: ' + err.message;
+        }
+      }
+
+      function enableBrowserAlerts() {
+        if (typeof Notification === 'undefined') {
+          showToast('Browser notifications are not supported in this browser');
+          return;
+        }
+        Notification.requestPermission().then(function (perm) {
+          showToast(perm === 'granted' ? 'Browser shutoff alerts enabled' : ('Notification permission: ' + perm));
+          renderSettingsView();
+        }).catch(function () {});
+      }
+
+      function jumpToLeaseRunway() {
+        setActiveTab('observability');
+        var panel = document.getElementById('obs-lease-panel');
+        if (panel && panel.scrollIntoView) panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+
       function setActiveTab(tab) {
         state.activeTab = tab;
         document.querySelectorAll('.rw-nav-tab').forEach(function (b) {
@@ -2140,6 +2517,9 @@
           { label: 'Go to Settings & Webhooks', hint: 'Tab', run: function () { setActiveTab('settings'); } },
           { label: 'Check Upstream GitHub Updates', hint: 'Action', run: checkGithubUpdates },
           { label: 'Connect Federation Peer Cluster', hint: 'Federation', run: openPeerModal },
+          { label: 'View Lease Shutoff & EVR Fuel Runway', hint: 'Lease', run: jumpToLeaseRunway },
+          { label: 'Copy Extend Lease Command (+14 days)', hint: 'CLI', run: function () { copyText('npm run lease:extend', 'npm run lease:extend'); } },
+          { label: 'Copy Extend Lease Command (+30 days)', hint: 'CLI', run: function () { copyText('npm run lease:extend -- --days 30', 'npm run lease:extend -- --days 30'); } },
           { label: 'Copy Upgrade Command (npm run update)', hint: 'CLI', run: function () { copyText('npm run update', 'npm run update'); } },
           { label: 'Open Public SuperDex Trading Terminal', hint: 'Link', run: function () { window.location.href = '/'; } },
         ];
@@ -2204,12 +2584,17 @@
         });
       });
       document.getElementById('btn-close-drawer').addEventListener('click', closeServiceDrawer);
-      document.getElementById('btn-refresh-canvas').addEventListener('click', loadOverview);
-      document.getElementById('btn-refresh-obs').addEventListener('click', loadOverview);
-      document.getElementById('btn-refresh-logs').addEventListener('click', loadOverview);
+      document.getElementById('btn-refresh-canvas').addEventListener('click', function () { loadOverview(true); });
+      document.getElementById('btn-refresh-obs').addEventListener('click', function () { loadOverview(true); });
+      document.getElementById('btn-refresh-lease-live').addEventListener('click', function () { loadOverview(true); });
+      document.getElementById('btn-refresh-logs').addEventListener('click', function () { loadOverview(false); });
+      document.getElementById('top-lease-btn').addEventListener('click', jumpToLeaseRunway);
+      document.getElementById('btn-global-open-runway').addEventListener('click', jumpToLeaseRunway);
       document.getElementById('btn-top-gh-sync').addEventListener('click', checkGithubUpdates);
       document.getElementById('btn-set-check-gh').addEventListener('click', checkGithubUpdates);
       document.getElementById('btn-set-test-webhook').addEventListener('click', testWebhook);
+      document.getElementById('btn-set-save-lease-alerts').addEventListener('click', saveLeaseAlerts);
+      document.getElementById('btn-enable-browser-alerts').addEventListener('click', enableBrowserAlerts);
       document.getElementById('btn-open-cmdk').addEventListener('click', openCmdk);
       document.getElementById('btn-open-peer-modal').addEventListener('click', openPeerModal);
       document.getElementById('btn-close-peer-modal').addEventListener('click', closePeerModal);
@@ -2312,8 +2697,9 @@
         }
       });
 
-      loadOverview();
-      setInterval(function () { if (state.autoRefresh) loadOverview(); }, 15000);
+      loadOverview(false);
+      setInterval(function () { if (state.autoRefresh) loadOverview(false); }, 15000);
+      setInterval(function () { if (state.overview) renderLeaseRunway(true); }, 1000);
     })();
   </script>
 </body>

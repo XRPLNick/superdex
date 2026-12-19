@@ -1243,20 +1243,35 @@ const DEFAULT_NEAR_INTENTS_ASSETS = {
   BTC: 'nep141:btc.omft.near',
   LTC: 'nep141:ltc.omft.near',
   ZEC: 'nep141:zec.omft.near',
+  DASH: 'nep141:dash.omft.near',
   SOL: 'nep141:sol.omft.near',
   USDC_SOL: 'nep141:sol-5ce3bf3a31af18be40ba30f721101b4341690186.omft.near',
   NEAR: 'nep141:wrap.near',
   ADA: 'nep141:cardano.omft.near',
   XRP: 'nep141:xrp.omft.near',
-  XLM: 'nep141:xlm.omft.near',
-  USDC_XLM: 'nep141:xlm-usdc.omft.near',
+  XLM: 'nep245:v2_1.omni.hot.tg:1100_111bzQBB5v7AhLyPMDwS8uJgQV24KaAPXtwyVWu2KXbbfQU6NXRCz',
+  USDC_XLM: 'nep245:v2_1.omni.hot.tg:1100_111bzQBB65GxAPAVoxqmMcgYo5oS3txhqs1Uh1cgahKQUeTUq1TJu',
   ALGO: 'nep141:algo.omft.near',
   USDC_ALGO: 'nep141:algo-usdc.omft.near',
 };
 
+const DEFAULT_CHAIN_PROBE_ADDRESSES = {
+  BTC: 'bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh',
+  LTC: 'ltc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjh0a2z9',
+  ZEC: 't1Rv4exT7bqhZqi2j7xz8bUHDMxwosrjADU',
+  DASH: 'XekiLaxnqpFb2m4NQAEcsKutZcZgcyfo6W',
+  SOL: 'So11111111111111111111111111111111111111112',
+  NEAR: 'superdex-solver.near',
+  ADA: 'addr1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh2kgdygjrsqtzq2n0yrf2493p83ks2x6f',
+  XRP: 'rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh',
+  XAH: 'rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh',
+  XLM: 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN',
+  ALGO: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAY5HFKQ',
+};
+
 /**
  * Decentralized NEAR Intents 1Click Cross-Chain Solver Aggregator Venue
- * Covers BTC, LTC, SOL, USDC_SOL, NEAR, ADA, XRP, XLM, USDC_XLM, ALGO, USDC_ALGO.
+ * Covers BTC, LTC, ZEC, DASH, SOL, USDC_SOL, NEAR, ADA, XRP, XLM, USDC_XLM, ALGO, USDC_ALGO.
  */
 class NearIntents1ClickVenue {
   constructor({
@@ -1282,6 +1297,11 @@ class NearIntents1ClickVenue {
     return inputAsset !== outputAsset && Boolean(this.assetMap[inputAsset]) && Boolean(this.assetMap[outputAsset]);
   }
 
+  _probeAddressForAsset(asset, fallback) {
+    const chain = String(this.config?.assets?.[asset]?.chain || asset.replace(/^USDC_|^EURC_/, '')).toUpperCase();
+    return DEFAULT_CHAIN_PROBE_ADDRESSES[chain] || fallback;
+  }
+
   async quoteAssetPair({
     inputAsset,
     outputAsset,
@@ -1297,21 +1317,26 @@ class NearIntents1ClickVenue {
     const amtIn = toBigInt(amountInAtomic, 'amountInAtomic');
     if (amtIn <= 0n) return { ok: false, venue: this.name, reason: 'zero_amount' };
 
+    const isDry = Boolean(dry);
+    if (!isDry && (!refundTo || !recipient)) {
+      return { ok: false, venue: this.name, reason: 'refund_and_recipient_required_for_live_quote' };
+    }
+
     const wireIn = inputAsset === 'NEAR'
       ? scaleDecimalsBigInt(amtIn, getAssetDecimals(this.config, 'NEAR'), 24)
       : amtIn;
 
     const payload = {
-      dry: Boolean(dry),
+      dry: isDry,
       swapType: 'EXACT_INPUT',
       slippageTolerance: Number(slippageBps),
       originAsset: this.assetMap[inputAsset],
       depositType: 'ORIGIN_CHAIN',
       destinationAsset: this.assetMap[outputAsset],
       amount: wireIn.toString(),
-      refundTo: refundTo || this.defaultRefundAddr,
+      refundTo: refundTo || (isDry ? this._probeAddressForAsset(inputAsset, this.defaultRefundAddr) : ''),
       refundType: 'ORIGIN_CHAIN',
-      recipient: recipient || this.defaultRecipientAddr,
+      recipient: recipient || (isDry ? this._probeAddressForAsset(outputAsset, this.defaultRecipientAddr) : ''),
       recipientType: 'DESTINATION_CHAIN',
       deadline: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
     };
@@ -1470,16 +1495,17 @@ const DEFAULT_THOR_ASSETS = {
   LTC: 'LTC.LTC',
   XRP: 'XRP.XRP',
   SOL: 'SOL.SOL',
+  ZEC: 'ZEC.ZEC',
 };
 
 /**
  * THORChain / Maya Protocol Decentralized Cross-Chain AMM Venue
- * Covers BTC, LTC, XRP, SOL natively via 8-decimal THOR/Maya quote endpoints.
+ * Covers BTC, LTC, XRP, SOL, ZEC natively via 8-decimal THOR/Maya quote endpoints.
  */
 class ThorchainMayaVenue {
   constructor({
     name = 'thorchain_maya',
-    baseUrl = 'https://thornode.ninerealms.com',
+    baseUrl = 'https://gateway.liquify.com/chain/thorchain_api',
     quotePath = '/thorchain/quote/swap',
     assetMap = {},
     config = {},
@@ -4259,8 +4285,16 @@ class SuperDexJitSolver {
 
 const {
   RESERVATION_STORE_CORRUPTED,
+  XAHAU_DISCOVERY_BEACON_ACCOUNT,
+  XAHAU_DISCOVERY_DEST_TAG,
+  XAHAU_CLUSTER_MEMO_TYPE,
+  DEFAULT_XAHAU_DISCOVERY_RPCS,
   signFederationAnnouncement,
   verifyFederationAnnouncement,
+  signClusterDiscoveryBeacon,
+  verifyClusterDiscoveryBeacon,
+  buildXahauDiscoveryBeaconTx,
+  discoverClustersFromXahau,
   normalizePeerUrl,
   computeSolverWalletScopeKey,
   InMemoryReservationStore,
@@ -4297,6 +4331,10 @@ module.exports = {
   LiquidityAggregatorRouter,
   SuperDexJitSolver,
   RESERVATION_STORE_CORRUPTED,
+  XAHAU_DISCOVERY_BEACON_ACCOUNT,
+  XAHAU_DISCOVERY_DEST_TAG,
+  XAHAU_CLUSTER_MEMO_TYPE,
+  DEFAULT_XAHAU_DISCOVERY_RPCS,
   computeSolverWalletScopeKey,
   InMemoryReservationStore,
   AtomicFileReservationStore,
@@ -4308,6 +4346,10 @@ module.exports = {
   FederatedSolverMesh,
   signFederationAnnouncement,
   verifyFederationAnnouncement,
+  signClusterDiscoveryBeacon,
+  verifyClusterDiscoveryBeacon,
+  buildXahauDiscoveryBeaconTx,
+  discoverClustersFromXahau,
   signExecutableSolverQuote,
   verifyExecutableSolverQuote,
   normalizePeerUrl,

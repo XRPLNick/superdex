@@ -41,6 +41,13 @@ const SLOW_FINALITY_CHAINS = new Set(['XMR', 'BTC', 'LTC', 'ZEC', 'DASH', 'ADA']
 const TERMINAL_INTENT_STATUSES = new Set(['settled', 'cancelled', 'expired', 'refunded', 'failed']);
 const RESERVATION_STORE_CORRUPTED = 'RESERVATION_STORE_CORRUPTED';
 
+// Canonical Xahau Mainnet On-Chain SuperDex Cluster/Solver Discovery Constants
+// `rrrrrrrrrrrrrrrrrrrrBZbvji` is XRPL/Xahau's mathematical ACCOUNT_ONE (Flags=0, zero private key).
+const XAHAU_DISCOVERY_BEACON_ACCOUNT = 'rrrrrrrrrrrrrrrrrrrrBZbvji';
+const XAHAU_DISCOVERY_DEST_TAG = 5895339;
+const XAHAU_CLUSTER_MEMO_TYPE = 'superdex/cluster-v1';
+const DEFAULT_XAHAU_DISCOVERY_RPCS = ['https://xahau.network', 'https://xahau.org'];
+
 const DEFAULT_QUOTE_FEE_BUFFER_BY_ASSET = {
   XMR: 60_000_000n,
   XAH: 15_000n,
@@ -128,6 +135,242 @@ function normalizePeerUrl(urlStr) {
   } catch {
     return null;
   }
+}
+
+/**
+ * Signs a compact Ed25519 cluster discovery beacon (`superdex_cluster_beacon_v1`)
+ * intended for Xahau Mainnet on-chain memo publication (fits under XRPL's 1 KB memo cap).
+ */
+function signClusterDiscoveryBeacon(payload = {}, secretKeyHex) {
+  const id = deriveTraderIdentity(secretKeyHex);
+  const clusterId = String(payload.clusterId || '').trim().slice(0, 64);
+  if (!clusterId) throw new Error('Cluster discovery beacon requires clusterId');
+  const rawUrls = Array.isArray(payload.webUrls)
+    ? payload.webUrls
+    : (payload.webUrl ? [payload.webUrl] : []);
+  const webUrls = [...new Set(rawUrls.map(normalizePeerUrl).filter(Boolean))].slice(0, 4);
+  if (webUrls.length === 0) {
+    throw new Error('Cluster discovery beacon requires at least one valid HTTPS webUrl');
+  }
+  const issuedAtMs = Math.floor(Number(payload.issuedAtMs || Date.now()));
+  const defaultTtlMs = 24 * 60 * 60 * 1000;
+  const expiresAtMs = Math.floor(Number(payload.expiresAtMs || (issuedAtMs + defaultTtlMs)));
+  if (!Number.isFinite(issuedAtMs) || !Number.isFinite(expiresAtMs) || expiresAtMs <= issuedAtMs) {
+    throw new Error('Cluster discovery beacon requires valid issuedAtMs < expiresAtMs');
+  }
+  const quorumSize = Math.max(1, Math.floor(Number(payload.quorumSize || 1)));
+  const quorumThreshold = Math.max(1, Math.min(quorumSize, Math.floor(Number(payload.quorumThreshold || quorumSize))));
+  const body = {
+    v: 1,
+    action: 'superdex_cluster_beacon_v1',
+    trader: id.traderId,
+    clusterId,
+    webUrls,
+    quorumThreshold,
+    quorumSize,
+    feeBps: Math.max(0, Math.min(1000, Math.floor(Number(payload.feeBps ?? 25)))),
+    ...(payload.codeHash ? { codeHash: String(payload.codeHash).trim().toLowerCase().slice(0, 64) } : {}),
+    issuedAtMs,
+    expiresAtMs,
+  };
+  return signSuperDexAction(body, secretKeyHex);
+}
+
+function verifyClusterDiscoveryBeacon(
+  signedBeacon,
+  { nowMs = Date.now(), minQuorumThreshold = 1, maxFutureSkewMs = 5 * 60 * 1000 } = {}
+) {
+  try {
+    if (!signedBeacon || typeof signedBeacon !== 'object' || Array.isArray(signedBeacon)) {
+      return { ok: false, error: 'invalid_beacon_payload' };
+    }
+    if (signedBeacon.action !== 'superdex_cluster_beacon_v1' || Number(signedBeacon.v) !== 1) {
+      return { ok: false, error: 'invalid_beacon_action' };
+    }
+    const pubHex = String(signedBeacon.publicKeyHex || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(pubHex)) return { ok: false, error: 'invalid_public_key' };
+    const expectedTrader = `sdex_${pubHex.slice(0, 16)}`;
+    if (signedBeacon.trader !== expectedTrader) return { ok: false, error: 'trader_id_mismatch' };
+
+    const clusterId = String(signedBeacon.clusterId || '').trim();
+    if (!clusterId || clusterId.length > 64) return { ok: false, error: 'invalid_cluster_id' };
+
+    const webUrls = Array.isArray(signedBeacon.webUrls)
+      ? [...new Set(signedBeacon.webUrls.map(normalizePeerUrl).filter(Boolean))].slice(0, 4)
+      : [];
+    if (webUrls.length === 0) return { ok: false, error: 'missing_valid_web_urls' };
+
+    const issuedAtMs = Number(signedBeacon.issuedAtMs);
+    const expiresAtMs = Number(signedBeacon.expiresAtMs);
+    const refNow = Number(nowMs);
+    if (!Number.isFinite(issuedAtMs) || !Number.isFinite(expiresAtMs) || expiresAtMs <= issuedAtMs) {
+      return { ok: false, error: 'invalid_beacon_timestamps' };
+    }
+    if (issuedAtMs > refNow + Number(maxFutureSkewMs)) return { ok: false, error: 'beacon_issued_in_future' };
+    if (expiresAtMs <= refNow) return { ok: false, error: 'beacon_expired' };
+
+    const quorumThreshold = Number(signedBeacon.quorumThreshold || 0);
+    const quorumSize = Number(signedBeacon.quorumSize || 0);
+    if (!Number.isInteger(quorumThreshold) || !Number.isInteger(quorumSize) || quorumThreshold < 1 || quorumThreshold > quorumSize) {
+      return { ok: false, error: 'invalid_beacon_quorum' };
+    }
+    if (quorumThreshold < Number(minQuorumThreshold)) {
+      return { ok: false, error: `quorum_below_minimum:${quorumThreshold}<${minQuorumThreshold}` };
+    }
+    if (!verifySuperDexAction(signedBeacon)) {
+      return { ok: false, error: 'invalid_ed25519_signature' };
+    }
+    return {
+      ok: true,
+      clusterId,
+      webUrls,
+      quorumThreshold,
+      quorumSize,
+      feeBps: Number(signedBeacon.feeBps ?? 25),
+      codeHash: signedBeacon.codeHash ? String(signedBeacon.codeHash).trim().toLowerCase() : null,
+      ownerTraderId: expectedTrader,
+      publicKeyHex: pubHex,
+      issuedAtMs,
+      expiresAtMs,
+    };
+  } catch (err) {
+    return { ok: false, error: err?.message || 'verify_beacon_failed' };
+  }
+}
+
+/**
+ * Builds a 1-drop Xahau Mainnet Payment transaction carrying the Ed25519-signed
+ * cluster discovery beacon in its Memo (`MemoType: 'superdex/cluster-v1'`, `DestinationTag: 5895339`).
+ * Total on-ledger cost: 1 drop + 50 drops fee = 0.000051 XAH.
+ */
+function buildXahauDiscoveryBeaconTx({
+  account,
+  signedBeacon,
+  sequence,
+  feeDrops = '50',
+  networkId = 21337,
+  beaconAccount = XAHAU_DISCOVERY_BEACON_ACCOUNT,
+  destTag = XAHAU_DISCOVERY_DEST_TAG,
+  lastLedgerSequence = undefined,
+} = {}) {
+  if (!account || !/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(String(account).trim())) {
+    throw new Error('buildXahauDiscoveryBeaconTx requires valid Xahau account');
+  }
+  const ver = verifyClusterDiscoveryBeacon(signedBeacon, { nowMs: signedBeacon?.issuedAtMs || Date.now(), minQuorumThreshold: 1 });
+  if (!ver.ok) {
+    throw new Error(`Invalid cluster discovery beacon: ${ver.error}`);
+  }
+  const memoJson = JSON.stringify(signedBeacon);
+  const memoBytes = Buffer.from(memoJson, 'utf8');
+  if (memoBytes.length > 1000) {
+    throw new Error(`Cluster discovery beacon memo exceeds 1000-byte limit (${memoBytes.length} bytes)`);
+  }
+  const tx = {
+    TransactionType: 'Payment',
+    Account: String(account).trim(),
+    Destination: String(beaconAccount || XAHAU_DISCOVERY_BEACON_ACCOUNT).trim(),
+    Amount: '1',
+    Fee: String(feeDrops),
+    Sequence: Number(sequence),
+    NetworkID: Number(networkId),
+    DestinationTag: Number(destTag),
+    SigningPubKey: '',
+    Memos: [{
+      Memo: {
+        MemoType: Buffer.from(XAHAU_CLUSTER_MEMO_TYPE, 'utf8').toString('hex').toUpperCase(),
+        MemoData: memoBytes.toString('hex').toUpperCase(),
+      },
+    }],
+  };
+  if (lastLedgerSequence !== undefined) tx.LastLedgerSequence = Number(lastLedgerSequence);
+  return tx;
+}
+
+/**
+ * Scans Xahau Mainnet `account_tx` on the canonical discovery beacon address (`0 XAH` read-only),
+ * filters `DestinationTag === 5895339` & `MemoType === 'superdex/cluster-v1'`, verifies every
+ * Ed25519 signature & expiry, and returns the newest verified live beacon per `clusterId`.
+ */
+async function discoverClustersFromXahau({
+  rpcUrls = DEFAULT_XAHAU_DISCOVERY_RPCS,
+  beaconAccount = XAHAU_DISCOVERY_BEACON_ACCOUNT,
+  destTag = XAHAU_DISCOVERY_DEST_TAG,
+  limit = 100,
+  minQuorumThreshold = 3,
+  nowMs = Date.now(),
+  timeoutMs = 8000,
+  httpClient = httpRequest,
+} = {}) {
+  const urls = Array.isArray(rpcUrls) ? rpcUrls : [rpcUrls];
+  const expectedMemoTypeHex = Buffer.from(XAHAU_CLUSTER_MEMO_TYPE, 'utf8').toString('hex').toUpperCase();
+  let txs = null;
+  let lastErr = null;
+  for (const rpcUrl of urls) {
+    try {
+      const res = await httpClient(rpcUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({
+          method: 'account_tx',
+          params: [{ account: beaconAccount, limit: Math.min(400, Math.max(10, Number(limit || 100))), forward: false }],
+        }),
+        timeoutMs,
+      });
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        lastErr = new Error(`HTTP ${res.statusCode}`);
+        continue;
+      }
+      const parsed = JSON.parse(res.text || '{}');
+      if (Array.isArray(parsed?.result?.transactions)) {
+        txs = parsed.result.transactions;
+        break;
+      }
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  if (!txs) {
+    return { ok: false, clusters: [], error: lastErr?.message || 'xahau_discovery_rpc_failed' };
+  }
+
+  const byCluster = new Map();
+  for (const entry of txs) {
+    const tx = entry?.tx || entry?.tx_json || entry;
+    const meta = entry?.meta;
+    if (!tx || tx.TransactionType !== 'Payment') continue;
+    if (entry?.validated === false) continue;
+    if (meta && meta.TransactionResult && meta.TransactionResult !== 'tesSUCCESS') continue;
+    if (String(tx.Destination || '').trim() !== String(beaconAccount).trim()) continue;
+    if (Number(tx.DestinationTag) !== Number(destTag)) continue;
+    const memos = Array.isArray(tx.Memos) ? tx.Memos : [];
+    for (const mWrap of memos) {
+      const m = mWrap?.Memo;
+      if (!m || !m.MemoData) continue;
+      if (String(m.MemoType || '').trim().toUpperCase() !== expectedMemoTypeHex) continue;
+      try {
+        const jsonStr = Buffer.from(String(m.MemoData).trim(), 'hex').toString('utf8');
+        const beacon = JSON.parse(jsonStr);
+        const ver = verifyClusterDiscoveryBeacon(beacon, { nowMs, minQuorumThreshold });
+        if (!ver.ok) continue;
+        const prev = byCluster.get(ver.clusterId);
+        if (!prev || ver.issuedAtMs > prev.issuedAtMs) {
+          byCluster.set(ver.clusterId, {
+            ...ver,
+            txHash: tx.hash || entry?.hash || null,
+            ledgerIndex: Number(tx.ledger_index || entry?.ledger_index || 0),
+            publisherAccount: tx.Account || null,
+          });
+        }
+      } catch {
+        // ignore malformed memo payloads
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    clusters: [...byCluster.values()].sort((a, b) => b.issuedAtMs - a.issuedAtMs),
+  };
 }
 
 function resolveMeshSolverWallets(wallets = {}) {
@@ -1132,8 +1375,14 @@ class FederatedSolverMesh {
     sourceLiquidity = null,
     wallets = {},
     chainStateProvider = null,
+    staticClusters = [],
     clusters = [],
     peerUrls = [],
+    enableXahauDiscovery = false,
+    xahauDiscoveryRpcUrls = DEFAULT_XAHAU_DISCOVERY_RPCS,
+    xahauDiscoveryAccount = XAHAU_DISCOVERY_BEACON_ACCOUNT,
+    xahauDiscoveryDestTag = XAHAU_DISCOVERY_DEST_TAG,
+    xahauDiscoveryIntervalMs = 30_000,
     httpClient = httpRequest,
     createQuorumClient = null,
     minRemoteQuorumThreshold = 3,
@@ -1175,8 +1424,17 @@ class FederatedSolverMesh {
     this.sourceLiquidity = typeof sourceLiquidity === 'function' ? sourceLiquidity : null;
     this.wallets = resolveMeshSolverWallets(wallets);
     this.chainStateProvider = chainStateProvider || deliveryExecutor?.chainStateProvider || null;
-    this.staticClusters = Array.isArray(clusters) ? clusters.map((c) => ({ ...c })) : [];
+    this.staticClusters = Array.isArray(clusters) && clusters.length > 0
+      ? clusters.map((c) => ({ ...c }))
+      : (Array.isArray(staticClusters) ? staticClusters.map((c) => ({ ...c })) : []);
     this.peerUrls = [...new Set((peerUrls || []).map(normalizePeerUrl).filter(Boolean))];
+    this.enableXahauDiscovery = Boolean(enableXahauDiscovery);
+    this.xahauDiscoveryRpcUrls = Array.isArray(xahauDiscoveryRpcUrls) ? [...xahauDiscoveryRpcUrls] : [xahauDiscoveryRpcUrls];
+    this.xahauDiscoveryAccount = String(xahauDiscoveryAccount || XAHAU_DISCOVERY_BEACON_ACCOUNT).trim();
+    this.xahauDiscoveryDestTag = Number(xahauDiscoveryDestTag ?? XAHAU_DISCOVERY_DEST_TAG);
+    this.xahauDiscoveryIntervalMs = Math.max(5_000, Number(xahauDiscoveryIntervalMs || 30_000));
+    this._lastXahauDiscoveryMs = 0;
+    this._xahauDiscoveredUrls = [];
     this.httpClient = httpClient;
     this.createQuorumClient = typeof createQuorumClient === 'function' ? createQuorumClient : null;
     this.minRemoteQuorumThreshold = Math.max(1, Number(minRemoteQuorumThreshold || 3));
@@ -1316,7 +1574,37 @@ class FederatedSolverMesh {
     for (const sc of this.staticClusters) {
       targets.set(this._clusterKey(sc), { ...sc });
     }
-    for (const peerBase of this.peerUrls) {
+    const now = Date.now();
+    if (this.enableXahauDiscovery && (now - this._lastXahauDiscoveryMs >= this.xahauDiscoveryIntervalMs || this._lastXahauDiscoveryMs === 0)) {
+      this._lastXahauDiscoveryMs = now;
+      try {
+        const xahDisc = await discoverClustersFromXahau({
+          rpcUrls: this.xahauDiscoveryRpcUrls,
+          beaconAccount: this.xahauDiscoveryAccount,
+          destTag: this.xahauDiscoveryDestTag,
+          minQuorumThreshold: this.minRemoteQuorumThreshold,
+          nowMs: now,
+          httpClient: this.httpClient,
+        });
+        if (xahDisc.ok) {
+          const urls = [];
+          for (const b of xahDisc.clusters) {
+            if (Array.isArray(b.webUrls) && b.webUrls.length > 0) {
+              urls.push(b.webUrls[0]);
+            }
+          }
+          const prevCount = this._xahauDiscoveredUrls.length;
+          this._xahauDiscoveredUrls = [...new Set(urls)];
+          if (this._xahauDiscoveredUrls.length > 0 && this._xahauDiscoveredUrls.length !== prevCount) {
+            this.logger(`[federation-mesh] Xahau on-chain discovery found ${this._xahauDiscoveredUrls.length} live SuperDex cluster(s)`);
+          }
+        }
+      } catch (err) {
+        this.logger(`[federation-mesh] Xahau discovery warning: ${err?.message || err}`);
+      }
+    }
+    const candidatePeerUrls = [...new Set([...this.peerUrls, ...this._xahauDiscoveredUrls])];
+    for (const peerBase of candidatePeerUrls) {
       try {
         const res = await this.httpClient(`${peerBase}/api/federation/rfqs`, {
           method: 'GET',
@@ -1349,7 +1637,7 @@ class FederatedSolverMesh {
     if (this.quoteResponder) {
       this.quoteResponder.setPeerUrls([
         ...discoveredList.map((c) => c.webUrl).filter(Boolean),
-        ...this.peerUrls,
+        ...candidatePeerUrls,
       ]);
     }
     return discoveredList;
@@ -2840,8 +3128,16 @@ class SolverQuoteResponder {
 
 module.exports = {
   RESERVATION_STORE_CORRUPTED,
+  XAHAU_DISCOVERY_BEACON_ACCOUNT,
+  XAHAU_DISCOVERY_DEST_TAG,
+  XAHAU_CLUSTER_MEMO_TYPE,
+  DEFAULT_XAHAU_DISCOVERY_RPCS,
   signFederationAnnouncement,
   verifyFederationAnnouncement,
+  signClusterDiscoveryBeacon,
+  verifyClusterDiscoveryBeacon,
+  buildXahauDiscoveryBeaconTx,
+  discoverClustersFromXahau,
   normalizePeerUrl,
   computeSolverWalletScopeKey,
   InMemoryReservationStore,

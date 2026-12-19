@@ -1379,9 +1379,15 @@
     l1QuoteTtlPill: document.getElementById('l1-quote-ttl-pill'),
     btnRefreshSolverQuote: document.getElementById('btn-refresh-solver-quote'),
     l1QuoteLockSummary: document.getElementById('l1-quote-lock-summary'),
+    l1CheckoutRefundBox: document.getElementById('l1-checkout-refund-box'),
+    l1RefundLabel: document.getElementById('l1-refund-label'),
+    l1RefundAddrInput: document.getElementById('l1-refund-addr-input'),
+    btnL1AllocatePassthrough: document.getElementById('btn-l1-allocate-passthrough'),
+    l1CheckoutAddrBox: document.getElementById('l1-checkout-addr-box'),
     l1CheckoutDestLabel: document.getElementById('l1-checkout-dest-label'),
     l1CheckoutAddress: document.getElementById('l1-checkout-address'),
     l1CheckoutMemoBox: document.getElementById('l1-checkout-memo-box'),
+    l1CheckoutMemoLabel: document.getElementById('l1-checkout-memo-label'),
     l1CheckoutMemo: document.getElementById('l1-checkout-memo'),
     l1CheckoutQrBox: document.getElementById('l1-checkout-qr-box'),
     l1CheckoutQrPanel: document.getElementById('l1-checkout-qr-panel'),
@@ -1741,7 +1747,10 @@
     return `${fromAsset}:${toAsset}:${amtInStr}:${wantActivateXah ? '1' : '0'}`;
   }
 
-  function verifySolverQuoteInRam(solverQuote, { fromAsset, toAsset, amtInStr, wantActivateXah, minRemainingTtlMs = 1000 }) {
+  function verifySolverQuoteInRam(
+    solverQuote,
+    { fromAsset, toAsset, amtInStr, wantActivateXah, expectedDestAddr = null, requireDepositAddress = false, minRemainingTtlMs = 1000 }
+  ) {
     if (!solverQuote || typeof solverQuote !== 'object') {
       return { ok: false, error: 'missing_solver_quote' };
     }
@@ -1751,6 +1760,8 @@
       expectedOutputAsset: toAsset,
       expectedAmountInAtomic: amtInStr,
       expectedActivateXahAccount: Boolean(wantActivateXah && toAsset === 'EVR'),
+      expectedDestAddr,
+      requireDepositAddress,
       minRemainingTtlMs,
     });
   }
@@ -1779,6 +1790,7 @@
           outputAsset: toAsset,
           amountInAtomic: amtInStr,
           activateXahAccount: Boolean(wantActivateXah && toAsset === 'EVR'),
+          slippageBps,
           timeoutMs: 1400,
         }),
       });
@@ -1890,14 +1902,34 @@
 
   function isCheckoutQuoteValid(ck, minRemainingTtlMs = 2000) {
     if (!ck || !ck.solverQuote) return false;
+    const mode = ck.executionMode || ck.solverQuote.executionMode || 'rfq_vault';
     const ver = verifySolverQuoteInRam(ck.solverQuote, {
       fromAsset: ck.quote.fromAsset,
       toAsset: ck.quote.toAsset,
       amtInStr: ck.quote.amtIn.toString(),
       wantActivateXah: ck.wantActivateXah,
+      expectedDestAddr: mode === 'passthrough_upstream' && ck.passthroughAllocated ? ck.destAddr : null,
+      requireDepositAddress: mode === 'passthrough_upstream' && ck.passthroughAllocated,
       minRemainingTtlMs,
     });
     return ver.ok;
+  }
+
+  function executionQuoteBadgeText(sq, remSec) {
+    const mode = sq?.executionMode || 'rfq_vault';
+    if (mode === 'native_l1_dex') return `Atomic L1 DEX Quote · ${remSec}s`;
+    if (mode === 'passthrough_upstream') return `0-Float Direct Quote · ${remSec}s`;
+    return `Executable Solver Quote · ${remSec}s`;
+  }
+
+  function canSignCheckoutInBrowser(ck) {
+    if (!ck) return false;
+    const mode = ck.executionMode || ck.solverQuote?.executionMode || 'rfq_vault';
+    if (mode === 'passthrough_upstream' && !ck.passthroughAllocated) return false;
+    if (mode === 'native_l1_dex' && ck.fromMeta?.chain === 'SOL' && window.solana && typeof window.solana.connect === 'function') {
+      return true;
+    }
+    return Boolean(loadedLocalSigner);
   }
 
   function syncCheckoutQuoteLockUi(ck) {
@@ -1905,6 +1937,10 @@
     const remSec = Math.ceil((Number(ck.solverQuote.expiresAtMs) - Date.now()) / 1000);
     const expired = remSec <= 0;
     const warning = !expired && remSec <= 10;
+    const mode = ck.executionMode || ck.solverQuote.executionMode || 'rfq_vault';
+    const modeTitle = mode === 'native_l1_dex'
+      ? 'ATOMIC L1 NATIVE DEX QUOTE'
+      : (mode === 'passthrough_upstream' ? '0-FLOAT DIRECT INTENT QUOTE' : 'EXECUTABLE SOLVER QUOTE');
 
     el.l1CheckoutQuoteLock.classList.toggle('is-expired', expired);
     if (el.l1QuoteTtlPill) {
@@ -1914,8 +1950,8 @@
     }
     if (el.l1QuoteLockLabel) {
       el.l1QuoteLockLabel.textContent = expired
-        ? 'EXECUTABLE SOLVER QUOTE · EXPIRED (REFRESH REQUIRED)'
-        : 'EXECUTABLE SOLVER QUOTE · ED25519 VERIFIED';
+        ? `${modeTitle} · EXPIRED (REFRESH REQUIRED)`
+        : `${modeTitle} · ED25519 VERIFIED`;
     }
     if (el.l1CheckoutQrPanel) {
       el.l1CheckoutQrPanel.classList.toggle('is-expired', expired);
@@ -1929,7 +1965,7 @@
         el.l1CheckoutStatusPill.textContent = 'Quote Expired — Refresh Required';
       }
     } else {
-      el.btnL1SignBroadcast.disabled = !loadedLocalSigner;
+      el.btnL1SignBroadcast.disabled = !canSignCheckoutInBrowser(ck);
     }
   }
 
@@ -1955,7 +1991,7 @@
         } else {
           const sec = Math.max(1, Math.ceil(remMs / 1000));
           if (el.quoteDeltaPill && el.quoteDeltaPill.dataset.execQuote === '1') {
-            el.quoteDeltaPill.textContent = `Executable Solver Quote · ${sec}s`;
+            el.quoteDeltaPill.textContent = executionQuoteBadgeText(liveQuoteState.solverQuote, sec);
           }
         }
       }
@@ -1985,20 +2021,32 @@
       });
       if (ver.ok) {
         const sq = liveQuoteState.solverQuote;
+        const execMode = sq.executionMode || 'rfq_vault';
         const netOut = BigInt(sq.guaranteedOutAtomic);
         const minOut = (netOut * BigInt(10000 - slippageBps)) / 10000n;
         const route = Array.isArray(sq.route) && sq.route.length >= 2 ? sq.route : [fromAsset, toAsset];
+        const venueLabel = execMode === 'native_l1_dex'
+          ? `Direct Atomic L1 DEX (${sq.venue || 'native_dex'})`
+          : (execMode === 'passthrough_upstream'
+            ? `0-Float Direct Pass-Through (${sq.venue || 'upstream'})`
+            : `Verified Solver ${sq.solverId.slice(0, 11)}… (${sq.venue || 'direct_l1_solver'})`);
+        const shortVenueLabel = execMode === 'native_l1_dex'
+          ? `Atomic ${sq.venue || 'L1 DEX'}`
+          : (execMode === 'passthrough_upstream'
+            ? `Direct ${sq.venue === 'near_intents_1click' ? '1Click' : (sq.venue === 'thorchain_maya' ? 'THORChain' : (sq.venue || 'Rail'))}`
+            : `Solver ${sq.solverId.slice(5, 11)}`);
         return {
           ok: true,
           isJitRfq: true,
           isExecutableSolverQuote: true,
-          quoteOrigin: 'executable_solver',
+          executionMode: execMode,
+          quoteOrigin: execMode === 'rfq_vault' ? 'executable_solver' : execMode,
           quoteLoading: false,
           solverQuote: sq,
           solverVerification: ver,
           venue: sq.venue || 'direct_l1_solver',
-          venueLabel: `Verified Solver ${sq.solverId.slice(0, 11)}… (${sq.venue || 'direct_l1_solver'})`,
-          shortVenueLabel: `Solver ${sq.solverId.slice(5, 11)}`,
+          venueLabel,
+          shortVenueLabel,
           fromAsset,
           toAsset,
           amtIn,
@@ -3051,11 +3099,14 @@
       el.quoteDeltaPill.classList.add('is-rfq');
       if (quote.isExecutableSolverQuote && quote.solverQuote) {
         const remSec = Math.max(1, Math.ceil((Number(quote.solverQuote.expiresAtMs) - Date.now()) / 1000));
+        const execMode = quote.executionMode || quote.solverQuote.executionMode || 'rfq_vault';
         el.quoteDeltaPill.dataset.execQuote = '1';
-        el.quoteDeltaPill.textContent = `Executable Solver Quote · ${remSec}s`;
+        el.quoteDeltaPill.textContent = executionQuoteBadgeText(quote.solverQuote, remSec);
         el.btnExecuteSwap.classList.add('is-rfq');
         el.btnExecuteSwap.disabled = false;
-        el.btnCtaLabel.textContent = 'Approve Executable Swap';
+        el.btnCtaLabel.textContent = execMode === 'native_l1_dex'
+          ? 'Approve Atomic L1 Swap'
+          : (execMode === 'passthrough_upstream' ? 'Approve 0-Float Direct Swap' : 'Approve Executable Swap');
       } else if (currentMode === 'live') {
         el.quoteDeltaPill.textContent = quote.quoteLoading
           ? 'Requesting Solver Quote...'
@@ -6114,6 +6165,181 @@
     }
   }
 
+  function encodeXrplCurrencyCodeBrowser(code) {
+    const s = String(code || '').toUpperCase();
+    if (s.length <= 3) return s;
+    let hex = '';
+    for (let i = 0; i < s.length; i++) {
+      hex += s.charCodeAt(i).toString(16).padStart(2, '0');
+    }
+    return hex.toUpperCase().padEnd(40, '0');
+  }
+
+  function signerAddressForChain(signerObj, chain) {
+    if (!signerObj || typeof signerObj !== 'object') return null;
+    const low = String(chain || '').toLowerCase();
+    const up = String(chain || '').toUpperCase();
+    return signerObj[low]?.address || signerObj[up]?.address || signerObj[low]?.account || signerObj[up]?.account || null;
+  }
+
+  function startLivePassthroughPolling(checkout, inboundTxid = null) {
+    stopLiveRfqPolling();
+    const venue = checkout?.solverQuote?.venue || '';
+    const depositAddress = checkout?.depositAddr || '';
+    const renderPtLine = (st) => {
+      const lines = [
+        `Rail       : 0-Float Direct Pass-Through (${venue})`,
+        `Pair       : ${checkout.quote.fromAsset} -> ${checkout.quote.toAsset}`,
+        `Deposit To : ${depositAddress}`,
+        `Dest Addr  : ${checkout.destAddr}`,
+      ];
+      if (inboundTxid) lines.push(`Deposit TX : ${inboundTxid}`);
+      if (st?.status) {
+        lines.push(`Status     : ${st.status}`);
+        if (Array.isArray(st.destinationTxHashes) && st.destinationTxHashes.length > 0) {
+          lines.push(`Dest TX    : ${st.destinationTxHashes.join(', ')}`);
+        }
+        el.l1CheckoutStatusPill.textContent =
+          st.status === 'SUCCESS' ? 'Settled on L1' :
+          st.status === 'PROCESSING' ? 'Processing Cross-Chain' :
+          st.status === 'REFUNDED' || st.status === 'FAILED' ? `Upstream ${st.status}` :
+          'Awaiting Deposit';
+      } else {
+        lines.push('Status     : Awaiting L1 deposit to upstream address...');
+      }
+      el.l1CheckoutReceipt.classList.remove('hidden');
+      el.l1CheckoutReceipt.textContent = lines.join('\n');
+    };
+    renderPtLine(null);
+
+    const pollOnce = async () => {
+      try {
+        const qs = new URLSearchParams({ venue });
+        if (depositAddress) qs.set('depositAddress', depositAddress);
+        if (inboundTxid) qs.set('txid', inboundTxid);
+        const r = await fetch(`/api/federation/passthrough-status?${qs.toString()}`, { cache: 'no-store' });
+        if (!r.ok) return;
+        const st = await r.json();
+        if (!st?.ok) return;
+        renderPtLine(st);
+        if (st.status === 'SUCCESS') {
+          stopLiveRfqPolling();
+          showToast(`0-Float Direct Swap (${checkout.quote.fromAsset} -> ${checkout.quote.toAsset}) SETTLED on L1!`);
+        } else if (st.status === 'FAILED' || st.status === 'REFUNDED') {
+          stopLiveRfqPolling();
+        }
+      } catch {
+        // non-fatal polling hiccup
+      }
+    };
+    pollOnce();
+    liveRfqPollTimer = setInterval(pollOnce, 6000);
+  }
+
+  async function allocateLivePassthroughCheckout(ck, refundAddr) {
+    if (!ck) return false;
+    const fromMeta = ck.fromMeta;
+    const venue = ck.solverQuote?.venue || '';
+    const cleanRefund = refundAddr ? String(refundAddr).trim() : null;
+    if (venue === 'near_intents_1click') {
+      if (!cleanRefund || !client.isValidChainAddress(fromMeta.chain, cleanRefund)) {
+        el.l1CheckoutStatusPill.textContent = 'Refund Addr Required';
+        showFeedback(
+          el.swapFeedback,
+          `Enter a valid ${fromMeta.chain} refund address (for automatic non-custodial L1 refund protection) before allocating a live deposit address.`,
+          true
+        );
+        return false;
+      }
+    }
+    el.l1CheckoutStatusPill.textContent = 'Allocating Deposit...';
+    el.l1CheckoutAddress.textContent = `Requesting live bound deposit address from ${venue}...`;
+    if (el.btnL1AllocatePassthrough) el.btnL1AllocatePassthrough.disabled = true;
+    try {
+      const res = await fetch('/api/federation/quote', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          inputAsset: ck.quote.fromAsset,
+          outputAsset: ck.quote.toAsset,
+          amountInAtomic: ck.quote.amtIn.toString(),
+          slippageBps,
+          dry: false,
+          destAddr: ck.destAddr,
+          refundAddr: cleanRefund,
+          preferredExecutionMode: 'passthrough_upstream',
+          timeoutMs: 7000,
+        }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (!data?.ok || !data?.executable || !data?.bestSolverQuote) {
+        throw new Error(data?.reason || 'passthrough_allocation_failed');
+      }
+      const ver = verifySolverQuoteInRam(data.bestSolverQuote, {
+        fromAsset: ck.quote.fromAsset,
+        toAsset: ck.quote.toAsset,
+        amtInStr: ck.quote.amtIn.toString(),
+        wantActivateXah: false,
+        expectedDestAddr: ck.destAddr,
+        requireDepositAddress: true,
+        minRemainingTtlMs: 3000,
+      });
+      if (!ver.ok || !ver.depositAddress) {
+        throw new Error(ver.error || 'missing_verified_deposit_address');
+      }
+      ck.solverQuote = data.bestSolverQuote;
+      ck.depositAddr = ver.depositAddress;
+      ck.memo = ver.depositMemo || '';
+      ck.refundAddr = cleanRefund;
+      ck.passthroughAllocated = true;
+
+      const guaranteedOut = BigInt(ck.solverQuote.guaranteedOutAtomic);
+      const minOut = (guaranteedOut * BigInt(10000 - slippageBps)) / 10000n;
+      if (el.l1QuoteLockSummary) {
+        el.l1QuoteLockSummary.textContent = `${ck.solverQuote.quoteId} · ${ck.solverQuote.venue} · Guaranteed >= ${fmtAsset(guaranteedOut, ck.quote.toAsset, 6)} ${tickerOf(ck.quote.toAsset)} (Min ${fmtAsset(minOut > 0n ? minOut : 1n, ck.quote.toAsset, 6)})`;
+      }
+      el.l1CheckoutDestLabel.textContent = `${fromMeta.chain} DIRECT UPSTREAM DEPOSIT (${ck.solverQuote.venue})`;
+      el.l1CheckoutAddress.textContent = ck.depositAddr;
+      if (ck.memo) {
+        el.l1CheckoutMemoBox.classList.remove('hidden');
+        if (el.l1CheckoutMemoLabel) el.l1CheckoutMemoLabel.textContent = 'UPSTREAM SWAP MEMO / TAG';
+        el.l1CheckoutMemo.textContent = ck.memo;
+      } else {
+        el.l1CheckoutMemoBox.classList.add('hidden');
+      }
+      const uriInfo = client.buildL1DepositUri({
+        chain: fromMeta.chain,
+        vaultAddress: ck.depositAddr,
+        amountDecimal: ck.amountDecimal || '0',
+        memo: ck.memo || '',
+        assetConfig: fromMeta,
+      });
+      ck.uri = uriInfo.uri;
+      el.l1CheckoutUriLink.href = uriInfo.uri;
+      if (el.l1CheckoutQrBox) el.l1CheckoutQrBox.classList.remove('hidden');
+      renderLiveCheckoutQr();
+      el.l1CheckoutStatusPill.textContent = 'Awaiting L1 Deposit';
+      syncCheckoutQuoteLockUi(ck);
+      startLivePassthroughPolling(ck);
+      showFeedback(
+        el.swapFeedback,
+        `Bound ${ck.solverQuote.venue} deposit address ${shortenAddr(ck.depositAddr, 8, 6)} allocated ($0 vault/solver float). Send ${ck.amountDecimal} ${tickerOf(ck.quote.fromAsset)} to settle directly to ${shortenAddr(ck.destAddr, 8, 6)}.`
+      );
+      return true;
+    } catch (err) {
+      ck.passthroughAllocated = false;
+      ck.depositAddr = '';
+      el.l1CheckoutStatusPill.textContent = 'Allocation Failed';
+      el.l1CheckoutAddress.textContent = `Upstream deposit allocation failed (${err.message}).`;
+      showFeedback(el.swapFeedback, `Direct pass-through allocation failed: ${err.message}`, true);
+      syncCheckoutQuoteLockUi(ck);
+      return false;
+    } finally {
+      if (el.btnL1AllocatePassthrough) el.btnL1AllocatePassthrough.disabled = false;
+    }
+  }
+
   async function openLiveL1Checkout(quote, destAddr) {
     stopLiveRfqPolling();
     const fromMeta = client.SUPERDEX_COMPLIANT_CATALOG[quote.fromAsset];
@@ -6137,34 +6363,122 @@
     if (!quoteCheck.ok) {
       showFeedback(
         el.swapFeedback,
-        `Cannot open L1 checkout without a valid Ed25519-signed Executable Solver Quote (${quoteCheck.error}).`,
+        `Cannot open L1 checkout without a valid Ed25519-signed Executable Quote (${quoteCheck.error}).`,
         true
       );
       return;
     }
+    const executionMode = quoteCheck.executionMode || quote.solverQuote.executionMode || 'rfq_vault';
     const guaranteedOut = BigInt(quote.solverQuote.guaranteedOutAtomic);
     const exactMinOut = (guaranteedOut * BigInt(10000 - slippageBps)) / 10000n;
     const minOutStr = (exactMinOut > 0n ? exactMinOut : 1n).toString();
-    const memo = client.buildSwapMemo({
-      outputAsset: quote.toAsset,
-      destChain: toMeta.chain,
-      destAddr,
-      minOutAtomic: minOutStr,
-      activateXahAccount: wantActivateXah,
-    });
+    const memo = executionMode === 'rfq_vault'
+      ? client.buildSwapMemo({
+          outputAsset: quote.toAsset,
+          destChain: toMeta.chain,
+          destAddr,
+          minOutAtomic: minOutStr,
+          activateXahAccount: wantActivateXah,
+        })
+      : '';
 
     el.liveL1Checkout.classList.remove('hidden');
     el.l1CheckoutReceipt.classList.add('hidden');
     el.l1CheckoutReceipt.textContent = '';
-    el.l1CheckoutTitle.textContent = `Live Mainnet ${tickerOf(quote.fromAsset)} -> ${tickerOf(quote.toAsset)}${wantActivateXah ? ' (XLS-55d Remit)' : ''}`;
+    if (el.l1CheckoutRefundBox) el.l1CheckoutRefundBox.classList.add('hidden');
+    if (el.l1CheckoutQrBox) el.l1CheckoutQrBox.classList.remove('hidden');
+    if (el.l1CheckoutMemoLabel) el.l1CheckoutMemoLabel.textContent = 'SDEX1 MEMO';
+    const modeTag = executionMode === 'native_l1_dex'
+      ? ' (Atomic L1 DEX)'
+      : (executionMode === 'passthrough_upstream' ? ` (0-Float ${quote.solverQuote.venue})` : (wantActivateXah ? ' (XLS-55d Remit)' : ''));
+    el.l1CheckoutTitle.textContent = `Live Mainnet ${tickerOf(quote.fromAsset)} -> ${tickerOf(quote.toAsset)}${modeTag}`;
     el.l1CheckoutStatusPill.textContent = 'Preparing...';
     el.btnL1SignBroadcast.disabled = true;
     if (el.l1QuoteLockSummary) {
       const guaranteedFmt = fmtAsset(guaranteedOut, quote.toAsset, 6);
       const minFmt = fmtAsset(BigInt(minOutStr), quote.toAsset, 6);
-      el.l1QuoteLockSummary.textContent = `${quote.solverQuote.quoteId} · ${quote.solverQuote.solverId} · Guaranteed >= ${guaranteedFmt} ${tickerOf(quote.toAsset)} (Min ${minFmt} @ ${(slippageBps / 100).toFixed(2)}% slip)`;
+      el.l1QuoteLockSummary.textContent = `${quote.solverQuote.quoteId} · ${executionMode === 'rfq_vault' ? quote.solverQuote.solverId : quote.solverQuote.venue} · Guaranteed >= ${guaranteedFmt} ${tickerOf(quote.toAsset)} (Min ${minFmt} @ ${(slippageBps / 100).toFixed(2)}% slip)`;
     }
 
+    const amountDecimal = el.swapAmountIn.value.trim();
+
+    // Branch A: Same-Ledger Atomic Native L1 DEX (EVR<->XAH, XRP<->RLUSD, SOL<->USDC/EURC, XLM<->USDC_XLM)
+    if (executionMode === 'native_l1_dex') {
+      el.l1CheckoutDestLabel.textContent = `ATOMIC L1 NATIVE DEX EXECUTION (${quote.solverQuote.venue.toUpperCase()} · $0 VAULT DEPOSIT)`;
+      el.l1CheckoutAddress.textContent = `Direct on-chain swap on ${fromMeta.chain} -> Recipient ${destAddr}`;
+      el.l1CheckoutMemoBox.classList.add('hidden');
+      if (el.l1CheckoutQrBox) el.l1CheckoutQrBox.classList.add('hidden');
+      el.l1CheckoutUriLink.href = '#';
+      el.l1CheckoutStatusPill.textContent = 'Ready for Atomic L1 Sign';
+
+      activeLiveCheckout = {
+        quote,
+        solverQuote: quote.solverQuote,
+        executionMode,
+        minOutAtomic: minOutStr,
+        fromMeta,
+        toMeta,
+        destAddr,
+        depositAddr: '',
+        allocatedMinor: null,
+        memo: '',
+        uri: '',
+        wantActivateXah: false,
+        amountDecimal,
+      };
+      syncCheckoutQuoteLockUi(activeLiveCheckout);
+      showFeedback(
+        el.swapFeedback,
+        `Atomic ${quote.solverQuote.venue} swap verified ($0 vault/solver float). ${fromMeta.chain === 'SOL' && window.solana ? 'Click Sign & Broadcast to approve in your Solana wallet, or load local signer JSON.' : 'Load your local signer JSON in browser RAM and click Sign & Broadcast to execute atomically on L1.'}`
+      );
+      return;
+    }
+
+    // Branch B: 0-Float Direct Cross-Chain Pass-Through (NEAR Intents 1Click / THORChain)
+    if (executionMode === 'passthrough_upstream') {
+      const autoRefund = signerAddressForChain(loadedLocalSigner, fromMeta.chain) || '';
+      activeLiveCheckout = {
+        quote,
+        solverQuote: quote.solverQuote,
+        executionMode,
+        minOutAtomic: minOutStr,
+        fromMeta,
+        toMeta,
+        destAddr,
+        refundAddr: autoRefund || null,
+        passthroughAllocated: false,
+        depositAddr: '',
+        allocatedMinor: null,
+        memo: '',
+        uri: '',
+        wantActivateXah: false,
+        amountDecimal,
+      };
+      el.l1CheckoutMemoBox.classList.add('hidden');
+      if (el.l1CheckoutQrBox) el.l1CheckoutQrBox.classList.add('hidden');
+      if (quote.solverQuote.venue === 'near_intents_1click') {
+        if (el.l1CheckoutRefundBox) el.l1CheckoutRefundBox.classList.remove('hidden');
+        if (el.l1RefundLabel) el.l1RefundLabel.textContent = `YOUR ${fromMeta.chain} REFUND ADDRESS (NON-CUSTODIAL L1 REFUND PROTECTION)`;
+        if (el.l1RefundAddrInput) {
+          el.l1RefundAddrInput.placeholder = `Enter your ${fromMeta.chain} refund address...`;
+          if (autoRefund) el.l1RefundAddrInput.value = autoRefund;
+        }
+        const curRefund = (el.l1RefundAddrInput?.value || autoRefund || '').trim();
+        if (curRefund && client.isValidChainAddress(fromMeta.chain, curRefund)) {
+          await allocateLivePassthroughCheckout(activeLiveCheckout, curRefund);
+        } else {
+          el.l1CheckoutDestLabel.textContent = `${fromMeta.chain} DIRECT UPSTREAM DEPOSIT (AWAITING REFUND ADDRESS)`;
+          el.l1CheckoutAddress.textContent = `Enter your ${fromMeta.chain} refund address above and click Allocate Deposit.`;
+          el.l1CheckoutStatusPill.textContent = 'Refund Addr Required';
+          syncCheckoutQuoteLockUi(activeLiveCheckout);
+        }
+      } else {
+        await allocateLivePassthroughCheckout(activeLiveCheckout, autoRefund || null);
+      }
+      return;
+    }
+
+    // Branch C: Standard 7-of-10 FROST Vault RFQ Solver Settlement
     let depositAddr = engineState.vaultAddresses[fromMeta.chain] || '';
     let allocatedMinor = null;
 
@@ -6214,7 +6528,7 @@
     const uriInfo = client.buildL1DepositUri({
       chain: fromMeta.chain,
       vaultAddress: depositAddr,
-      amountDecimal: el.swapAmountIn.value.trim() || '0',
+      amountDecimal: amountDecimal || '0',
       memo: fromMeta.chain === 'XMR' ? '' : memo,
       assetConfig: fromMeta,
     });
@@ -6223,6 +6537,8 @@
     activeLiveCheckout = {
       quote,
       solverQuote: quote.solverQuote,
+      executionMode: 'rfq_vault',
+      minOutAtomic: minOutStr,
       fromMeta,
       toMeta,
       destAddr,
@@ -6231,7 +6547,7 @@
       memo,
       uri: uriInfo.uri,
       wantActivateXah,
-      amountDecimal: el.swapAmountIn.value.trim(),
+      amountDecimal,
     };
     renderLiveCheckoutQr();
     syncCheckoutQuoteLockUi(activeLiveCheckout);
@@ -6294,18 +6610,21 @@
   }
 
   async function handleSignAndBroadcastLiveL1() {
-    if (!activeLiveCheckout || !loadedLocalSigner) return;
+    if (!activeLiveCheckout || !canSignCheckoutInBrowser(activeLiveCheckout)) return;
     const ck = activeLiveCheckout;
+    const execMode = ck.executionMode || ck.solverQuote?.executionMode || 'rfq_vault';
     const finalVer = verifySolverQuoteInRam(ck.solverQuote, {
       fromAsset: ck.quote.fromAsset,
       toAsset: ck.quote.toAsset,
       amtInStr: ck.quote.amtIn.toString(),
       wantActivateXah: ck.wantActivateXah,
+      expectedDestAddr: execMode === 'passthrough_upstream' ? ck.destAddr : null,
+      requireDepositAddress: execMode === 'passthrough_upstream',
       minRemainingTtlMs: 2000,
     });
     if (!finalVer.ok) {
       syncCheckoutQuoteLockUi(ck);
-      const errMsg = `Executable solver quote expired or invalid (${finalVer.error}). Click Refresh Quote before approving.`;
+      const errMsg = `Executable quote expired or invalid (${finalVer.error}). Click Refresh Quote before approving.`;
       el.l1CheckoutReceipt.classList.remove('hidden');
       el.l1CheckoutReceipt.textContent = errMsg;
       showFeedback(el.swapFeedback, errMsg, true);
@@ -6317,40 +6636,205 @@
     el.l1CheckoutReceipt.textContent = 'Signing native L1 transaction locally inside browser RAM...';
 
     try {
-      if (ck.fromMeta.chain === 'XAH') {
-        const xahW = loadedLocalSigner.xah;
-        if (!xahW?.address || !xahW?.seed) throw new Error('Loaded signer JSON missing xah.address / xah.seed');
-        const accRes = await fetch(`/api/l1/xahau-account?address=${encodeURIComponent(xahW.address)}`, { cache: 'no-store' });
+      // A. Direct Atomic L1 Native DEX Swaps (OfferCreate on Xahau/XRPL, Jupiter on Solana)
+      if (execMode === 'native_l1_dex') {
+        const formatLedgerAmount = (assetKey, meta, atomicBig) => {
+          if (meta?.issuer) {
+            return {
+              currency: encodeXrplCurrencyCodeBrowser(meta.onChainCode || assetKey),
+              issuer: meta.issuer,
+              value: amounts.formatAtomicToDecimal(atomicBig, decOf(assetKey)),
+            };
+          }
+          return atomicBig.toString();
+        };
+
+        if (ck.fromMeta.chain === 'XAH' || ck.fromMeta.chain === 'XRP') {
+          const isXah = ck.fromMeta.chain === 'XAH';
+          const w = isXah ? loadedLocalSigner?.xah : (loadedLocalSigner?.xrp || loadedLocalSigner?.XRP);
+          if (!w?.address || !w?.seed) {
+            throw new Error(`Loaded signer JSON missing ${isXah ? 'xah' : 'xrp'}.address / seed`);
+          }
+          const acctEndpoint = isXah ? '/api/l1/xahau-account' : '/api/l1/xrpl-account';
+          const bcEndpoint = isXah ? '/api/l1/xahau-broadcast' : '/api/l1/xrpl-broadcast';
+          const accRes = await fetch(`${acctEndpoint}?address=${encodeURIComponent(w.address)}`, { cache: 'no-store' });
+          const acc = await accRes.json();
+          if (!acc.ok || !acc.exists) throw new Error(`${ck.fromMeta.chain} sender ${w.address} not funded`);
+          let seq = Number(acc.sequence);
+          const feeDrops = String(acc.recommendedFeeDrops || (isXah ? '1500' : '25'));
+
+          // Auto-create trustline when buying EVR or RLUSD on-ledger if missing
+          const needsTrust = (ck.quote.toAsset === 'EVR' && !acc.hasEvrTrustline) || (ck.quote.toAsset === 'RLUSD' && !acc.hasRlusdTrustline);
+          if (needsTrust && ck.toMeta.issuer) {
+            el.l1CheckoutStatusPill.textContent = `Setting ${tickerOf(ck.quote.toAsset)} Trustline...`;
+            const trustTx = txCodecs.buildXrplTrustSet({
+              account: w.address,
+              currency: encodeXrplCurrencyCodeBrowser(ck.toMeta.onChainCode || ck.quote.toAsset),
+              issuer: ck.toMeta.issuer,
+              limitValue: '1000000000',
+              feeDrops,
+              sequence: seq,
+              ...(isXah ? { networkId: 21337 } : {}),
+            });
+            const signedTrust = txCodecs.signXrplSingleSigAny(trustTx, w.seed);
+            const tRes = await fetch(bcEndpoint, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ txBlobHex: signedTrust.txBlobHex, txHash: signedTrust.txHash }),
+            });
+            const tJson = await tRes.json();
+            if (!tJson.ok) throw new Error(tJson.error || tJson.engineResult || 'TrustSet failed');
+            seq += 1;
+          }
+
+          const minOutBig = BigInt(ck.minOutAtomic || ck.solverQuote.guaranteedOutAtomic);
+          const offerTx = txCodecs.buildXrplOfferCreate({
+            account: w.address,
+            takerGets: formatLedgerAmount(ck.quote.fromAsset, ck.fromMeta, ck.quote.amtIn),
+            takerPays: formatLedgerAmount(ck.quote.toAsset, ck.toMeta, minOutBig),
+            flags: 0x00080000, // tfImmediateOrCancel
+            feeDrops,
+            sequence: seq,
+            ...(isXah ? { networkId: 21337 } : {}),
+          });
+          const signedOffer = txCodecs.signXrplSingleSigAny(offerTx, w.seed);
+          el.l1CheckoutStatusPill.textContent = `Broadcasting ${ck.fromMeta.chain} DEX Swap...`;
+          const bcRes = await fetch(bcEndpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ txBlobHex: signedOffer.txBlobHex, txHash: signedOffer.txHash }),
+          });
+          const bc = await bcRes.json();
+          if (!bc.ok) throw new Error(bc.error || bc.engineResult || 'Atomic DEX OfferCreate failed');
+          el.l1CheckoutStatusPill.textContent = `Settled Atomic #${bc.ledgerIndex || 'ok'}`;
+          el.l1CheckoutReceipt.textContent = [
+            `Rail      : Atomic ${ck.solverQuote.venue} (OfferCreate IoC)`,
+            `Pair      : ${ck.quote.fromAsset} -> ${ck.quote.toAsset}`,
+            `TX Hash   : ${bc.txHash}`,
+            `Ledger    : #${bc.ledgerIndex || 'validated'} (${bc.engineResult || 'tesSUCCESS'})`,
+            `Account   : ${w.address}`,
+          ].join('\n');
+          showToast(`Atomic ${ck.fromMeta.chain} DEX swap validated: ${bc.txHash.slice(0, 14)}...`);
+          return;
+        }
+
+        if (ck.fromMeta.chain === 'SOL') {
+          if (!ck.solverQuote.jupiterQuote) throw new Error('Missing Jupiter quote payload; refresh quote');
+          let userPublicKey = null;
+          let signedTxBase64 = null;
+          if (window.solana && typeof window.solana.connect === 'function') {
+            el.l1CheckoutStatusPill.textContent = 'Connecting Solana Wallet...';
+            const conn = await window.solana.connect();
+            userPublicKey = conn?.publicKey?.toString() || window.solana.publicKey?.toString();
+            const txRes = await fetch('/api/l1/jupiter-swap-tx', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ quoteResponse: ck.solverQuote.jupiterQuote, userPublicKey }),
+            });
+            const txJson = await txRes.json();
+            if (!txJson.ok || !txJson.swapTransaction) throw new Error(txJson.error || 'Failed to build Jupiter tx');
+            el.l1CheckoutStatusPill.textContent = 'Approve in Solana Wallet...';
+            const bin = Uint8Array.from(atob(txJson.swapTransaction), (c) => c.charCodeAt(0));
+            if (typeof window.solana.signAndSendTransaction === 'function') {
+              const sent = await window.solana.signAndSendTransaction({ serialize: () => bin, message: bin });
+              const sig = typeof sent === 'string' ? sent : sent?.signature;
+              if (sig) {
+                el.l1CheckoutStatusPill.textContent = 'Settled Atomic (Solana)';
+                el.l1CheckoutReceipt.textContent = `Rail    : Atomic Solana Jupiter\nPair    : ${ck.quote.fromAsset} -> ${ck.quote.toAsset}\nTX Sig  : ${sig}\nWallet  : ${userPublicKey}`;
+                showToast(`Solana Jupiter swap broadcast: ${sig.slice(0, 14)}...`);
+                return;
+              }
+            }
+            throw new Error('Connected Solana wallet did not expose VersionedTransaction signing; use a local SOL signer JSON or Phantom extension');
+          }
+          const solW = loadedLocalSigner?.sol || loadedLocalSigner?.SOL;
+          if (!solW?.address || !(solW.privKey32 || solW.secretKeyHex)) {
+            throw new Error('Connect Phantom/Solflare or load a local signer JSON with sol.address & sol.secretKeyHex');
+          }
+          userPublicKey = solW.address;
+          const txRes = await fetch('/api/l1/jupiter-swap-tx', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ quoteResponse: ck.solverQuote.jupiterQuote, userPublicKey }),
+          });
+          const txJson = await txRes.json();
+          if (!txJson.ok || !txJson.swapTransaction) throw new Error(txJson.error || 'Failed to build Jupiter swap tx');
+          if (typeof txCodecs.signSolanaWireTransaction !== 'function') {
+            throw new Error('Solana wire signer unavailable in browser bundle');
+          }
+          const signedSol = txCodecs.signSolanaWireTransaction({
+            wireBase64: txJson.swapTransaction,
+            signerPriv32: client.hexToBytes(solW.secretKeyHex || solW.privKey32),
+            requireFeePayer: true,
+          });
+          signedTxBase64 = signedSol.signedBase64 || signedSol.wireBase64;
+          el.l1CheckoutStatusPill.textContent = 'Broadcasting SOL...';
+          const bcRes = await fetch('/api/l1/solana-broadcast', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ signedTxBase64 }),
+          });
+          const bc = await bcRes.json();
+          if (!bc.ok) throw new Error(bc.error || 'Solana broadcast failed');
+          el.l1CheckoutStatusPill.textContent = 'Settled Atomic (Solana)';
+          el.l1CheckoutReceipt.textContent = `Rail    : Atomic Solana Jupiter\nPair    : ${ck.quote.fromAsset} -> ${ck.quote.toAsset}\nTX Sig  : ${bc.txHash}\nWallet  : ${userPublicKey}`;
+          showToast(`Solana Jupiter swap broadcast: ${bc.txHash.slice(0, 14)}...`);
+          return;
+        }
+
+        throw new Error(`Browser direct atomic DEX signer enabled for XAH, XRP & SOL; use your ${ck.fromMeta.chain} wallet for ${ck.quote.fromAsset}`);
+      }
+
+      // B. Direct XRPL / Xahau origin-chain transfer (works for BOTH rfq_vault AND passthrough_upstream!)
+      if (ck.fromMeta.chain === 'XAH' || ck.fromMeta.chain === 'XRP') {
+        const isXah = ck.fromMeta.chain === 'XAH';
+        const w = isXah ? loadedLocalSigner?.xah : (loadedLocalSigner?.xrp || loadedLocalSigner?.XRP);
+        if (!w?.address || !w?.seed) {
+          throw new Error(`Loaded signer JSON missing ${isXah ? 'xah' : 'xrp'}.address / seed`);
+        }
+        const acctEndpoint = isXah ? '/api/l1/xahau-account' : '/api/l1/xrpl-account';
+        const bcEndpoint = isXah ? '/api/l1/xahau-broadcast' : '/api/l1/xrpl-broadcast';
+        const accRes = await fetch(`${acctEndpoint}?address=${encodeURIComponent(w.address)}`, { cache: 'no-store' });
         const acc = await accRes.json();
-        if (!acc.ok || !acc.exists) throw new Error(`Xahau sender ${xahW.address} not funded`);
+        if (!acc.ok || !acc.exists) throw new Error(`${ck.fromMeta.chain} sender ${w.address} not funded`);
         const amountObj = ck.fromMeta.issuer
           ? {
-              currency: ck.fromMeta.onChainCode || ck.quote.fromAsset,
+              currency: encodeXrplCurrencyCodeBrowser(ck.fromMeta.onChainCode || ck.quote.fromAsset),
               issuer: ck.fromMeta.issuer,
               value: amounts.formatAtomicToDecimal(ck.quote.amtIn, decOf(ck.quote.fromAsset)),
             }
           : ck.quote.amtIn.toString();
+        const isNumericTag = execMode === 'passthrough_upstream' && /^\d+$/.test(String(ck.memo || '').trim());
         const txFields = txCodecs.buildXrplPayment({
-          account: xahW.address,
+          account: w.address,
           destination: ck.depositAddr,
           amount: amountObj,
-          feeDrops: String(acc.recommendedFeeDrops || '1500'),
+          feeDrops: String(acc.recommendedFeeDrops || (isXah ? '1500' : '25')),
           sequence: Number(acc.sequence),
-          networkId: 21337,
-          memoText: ck.memo,
+          ...(isXah ? { networkId: 21337 } : {}),
+          ...(isNumericTag ? { destinationTag: Number(ck.memo) } : (ck.memo ? { memoText: ck.memo } : {})),
         });
-        const signed = txCodecs.signXrplSingleSigAny(txFields, xahW.seed);
-        el.l1CheckoutStatusPill.textContent = 'Broadcasting XAH...';
-        const bcRes = await fetch('/api/l1/xahau-broadcast', {
+        const signed = txCodecs.signXrplSingleSigAny(txFields, w.seed);
+        el.l1CheckoutStatusPill.textContent = `Broadcasting ${ck.fromMeta.chain}...`;
+        const bcRes = await fetch(bcEndpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ txBlobHex: signed.txBlobHex, txHash: signed.txHash }),
         });
         const bc = await bcRes.json();
-        if (!bc.ok) throw new Error(bc.error || bc.engineResult || 'Xahau broadcast failed');
-        el.l1CheckoutStatusPill.textContent = `Xahau Validated #${bc.ledgerIndex || 'ok'}`;
-        showToast(`Xahau Mainnet EVR deposit validated: ${bc.txHash.slice(0, 14)}...`);
-        startLiveRfqPolling(ck, bc.txHash);
+        if (!bc.ok) throw new Error(bc.error || bc.engineResult || `${ck.fromMeta.chain} broadcast failed`);
+        el.l1CheckoutStatusPill.textContent = `${ck.fromMeta.chain} Validated #${bc.ledgerIndex || 'ok'}`;
+        showToast(`${ck.fromMeta.chain} Mainnet deposit validated: ${bc.txHash.slice(0, 14)}...`);
+        if (execMode === 'passthrough_upstream') {
+          await fetch('/api/federation/passthrough-notify', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ venue: ck.solverQuote.venue, txHash: bc.txHash, depositAddress: ck.depositAddr }),
+          }).catch(() => {});
+          startLivePassthroughPolling(ck, bc.txHash);
+        } else {
+          startLiveRfqPolling(ck, bc.txHash);
+        }
         return;
       }
 
@@ -6927,9 +7411,17 @@
           loadedLocalSigner = parsed;
           const parts = [];
           if (parsed?.xah?.address) parts.push(`XAH ${shortenAddr(parsed.xah.address, 6, 4)}`);
+          if (parsed?.xrp?.address || parsed?.XRP?.address) parts.push(`XRP ${shortenAddr(parsed.xrp?.address || parsed.XRP?.address, 6, 4)}`);
+          if (parsed?.sol?.address || parsed?.SOL?.address) parts.push(`SOL ${shortenAddr(parsed.sol?.address || parsed.SOL?.address, 6, 4)}`);
           if (parsed?.xmr?.address) parts.push(`XMR ${shortenAddr(parsed.xmr.address, 6, 4)}`);
           el.l1WalletFileStatus.textContent = `Signer loaded in RAM (${parts.join(' · ') || 'ready'})`;
-          if (activeLiveCheckout) el.btnL1SignBroadcast.disabled = !isCheckoutQuoteValid(activeLiveCheckout, 2000);
+          if (activeLiveCheckout) {
+            if (activeLiveCheckout.executionMode === 'passthrough_upstream' && !activeLiveCheckout.passthroughAllocated && el.l1RefundAddrInput && !el.l1RefundAddrInput.value.trim()) {
+              const autoRef = signerAddressForChain(parsed, activeLiveCheckout.fromMeta.chain);
+              if (autoRef) el.l1RefundAddrInput.value = autoRef;
+            }
+            syncCheckoutQuoteLockUi(activeLiveCheckout);
+          }
         } catch (err) {
           loadedLocalSigner = null;
           el.l1WalletFileStatus.textContent = `Invalid signer JSON: ${err.message}`;
@@ -6939,6 +7431,13 @@
     }
     if (el.btnL1SignBroadcast) {
       el.btnL1SignBroadcast.addEventListener('click', handleSignAndBroadcastLiveL1);
+    }
+    if (el.btnL1AllocatePassthrough) {
+      el.btnL1AllocatePassthrough.addEventListener('click', async () => {
+        if (!activeLiveCheckout) return;
+        const refundVal = (el.l1RefundAddrInput?.value || '').trim();
+        await allocateLivePassthroughCheckout(activeLiveCheckout, refundVal);
+      });
     }
     if (el.btnL1QrUri) {
       el.btnL1QrUri.addEventListener('click', () => {

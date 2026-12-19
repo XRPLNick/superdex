@@ -4870,4 +4870,659 @@ describe('Universal 10-Chain / 16-Asset Zero-Prefund JIT Liquidity Aggregator', 
     assert.equal(res2.prices.EURC_SOL, 1.067);
     assert.equal(res2.sources.EURC_SOL, 'coingecko');
   });
+
+  it('Direct $0-float pass-through quotes (Xahau/XRPL/Jupiter/1Click/THORChain), dry=false deposit binding, RFQ competition & strict no-fabrication on EVR->XMR', async () => {
+    const { createSashimonoWebServer } = require('../deploy/sashimono-web-daemon');
+    const { generateTraderIdentity, verifyExecutableSolverQuote } = require('../sdk/superdex-client');
+    const { SolverQuoteResponder } = require('../sdk/solver-federation');
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sdex-pt-test-'));
+    const btcDepositAddr = 'bc1q62jdkwdwxhuxrtdz85e2gftc50fshnf3u7ze8w';
+    const dashDepositAddr = 'XekiLaxnqpFb2m4NQAEcsKutZcZgcyfo6W';
+    const userSolDest = 'So11111111111111111111111111111111111111112';
+    const userXrpDest = 'rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe';
+    const userBtcRefund = 'bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh';
+    const userDashRefund = 'XekiLaxnqpFb2m4NQAEcsKutZcZgcyfo6W';
+
+    const mockHttp = async (url, opts = {}) => {
+      // Xahau Native DEX EVR <-> XAH book_offers
+      if (url.includes('xahau.mock')) {
+        return {
+          statusCode: 200,
+          headers: {},
+          text: JSON.stringify({
+            result: {
+              offers: [{ TakerPays: { currency: 'EVR', value: '500' }, TakerGets: '2500000000' }], // 1 EVR = 5 XAH
+            },
+          }),
+        };
+      }
+      // XRPL Native DEX XRP <-> RLUSD book_offers
+      if (url.includes('xrpl.mock')) {
+        return {
+          statusCode: 200,
+          headers: {},
+          text: JSON.stringify({
+            result: {
+              offers: [{ TakerPays: '500000000', TakerGets: { currency: '524C555344000000000000000000000000000000', value: '400' } }], // 1 XRP = 0.80 RLUSD
+            },
+          }),
+        };
+      }
+      // Solana Jupiter v1 /quote
+      if (url.includes('jupiter.mock/quote')) {
+        return {
+          statusCode: 200,
+          headers: {},
+          text: JSON.stringify({
+            inputMint: 'So11111111111111111111111111111111111111112',
+            outputMint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+            inAmount: '1000000000',
+            outAmount: '60150000', // 60.15 USDC_SOL
+          }),
+        };
+      }
+      // NEAR Intents 1Click /v0/quote
+      if (url.includes('1click.mock/v0/quote')) {
+        const body = JSON.parse(opts.body || '{}');
+        if (body.originAsset === 'nep141:btc.omft.near' && body.destinationAsset === 'nep141:sol.omft.near') {
+          return {
+            statusCode: 201,
+            headers: {},
+            text: JSON.stringify({
+              quote: {
+                amountOut: '7850000000',
+                minAmountOut: '7800000000', // 7.80 SOL (beats THORChain 7.50 SOL)
+                depositAddress: body.dry ? undefined : btcDepositAddr,
+                depositMemo: null,
+              },
+            }),
+          };
+        }
+        if (body.originAsset === 'nep141:dash.omft.near' && body.destinationAsset === 'nep141:xrp.omft.near') {
+          return {
+            statusCode: 201,
+            headers: {},
+            text: JSON.stringify({
+              quote: {
+                amountOut: '37000000',
+                minAmountOut: '36500000', // 36.5 XRP
+                depositAddress: body.dry ? undefined : dashDepositAddr,
+                depositMemo: null,
+              },
+            }),
+          };
+        }
+        return { statusCode: 400, headers: {}, text: '{"message":"unsupported"}' };
+      }
+      // THORChain v3 /thorchain/quote/swap
+      if (url.includes('thor.mock/thorchain/quote/swap')) {
+        return {
+          statusCode: 200,
+          headers: {},
+          text: JSON.stringify({
+            expected_amount_out: '750000000', // 7.50 SOL (1e8)
+            inbound_address: btcDepositAddr,
+            memo: `=:SOL.SOL:${userSolDest}`,
+            dust_threshold: '10000',
+            expiry: Math.floor(Date.now() / 1000) + 600,
+          }),
+        };
+      }
+      return { statusCode: 503, headers: {}, text: '{}' };
+    };
+
+    const srv = createSashimonoWebServer({
+      webDir: tmpDir,
+      clusterWebMeta: {
+        clusterId: 'superdex-pt-cluster',
+        mode: 'evernode',
+        quorumThreshold: 7,
+        quorumSize: 10,
+        feeBps: 25,
+        endpoints: ['wss://127.0.0.1:9999'],
+      },
+      xahauRpcUrls: ['https://xahau.mock'],
+      xrplRpcUrls: ['https://xrpl.mock'],
+      near1ClickBaseUrl: 'https://1click.mock',
+      thornodeBaseUrl: 'https://thor.mock',
+      jupiterBaseUrl: 'https://jupiter.mock',
+      httpClient: mockHttp,
+    });
+
+    let responder = null;
+    try {
+      const info = await srv.listen(0, '127.0.0.1');
+      const base = `http://127.0.0.1:${info.port}`;
+
+      // 1. EVR -> XAH with 0 RFQ solvers -> Atomic Xahau Native DEX quote!
+      const qEvrXah = JSON.parse((await httpRequest(`${base}/api/federation/quote`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ inputAsset: 'EVR', outputAsset: 'XAH', amountInAtomic: '10000000', timeoutMs: 300 }),
+      })).text);
+      assert.equal(qEvrXah.executable, true);
+      assert.equal(qEvrXah.executionMode, 'native_l1_dex');
+      assert.equal(qEvrXah.bestSolverQuote.venue, 'xahau_dex');
+      assert.equal(qEvrXah.bestSolverQuote.guaranteedOutAtomic, '50000000');
+      assert.equal(verifyExecutableSolverQuote(qEvrXah.bestSolverQuote, { expectedInputAsset: 'EVR', expectedOutputAsset: 'XAH' }).ok, true);
+
+      // 2. XRP -> RLUSD with 0 RFQ solvers -> Atomic XRPL Native DEX quote!
+      const qXrpRlusd = JSON.parse((await httpRequest(`${base}/api/federation/quote`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ inputAsset: 'XRP', outputAsset: 'RLUSD', amountInAtomic: '10000000', timeoutMs: 300 }),
+      })).text);
+      assert.equal(qXrpRlusd.executable, true);
+      assert.equal(qXrpRlusd.executionMode, 'native_l1_dex');
+      assert.equal(qXrpRlusd.bestSolverQuote.venue, 'xrpl_dex');
+      assert.equal(qXrpRlusd.bestSolverQuote.guaranteedOutAtomic, '8000000');
+
+      // 3. SOL -> USDC_SOL with 0 RFQ solvers -> Atomic Solana Jupiter quote!
+      const qSolUsdc = JSON.parse((await httpRequest(`${base}/api/federation/quote`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ inputAsset: 'SOL', outputAsset: 'USDC_SOL', amountInAtomic: '1000000000', timeoutMs: 300 }),
+      })).text);
+      assert.equal(qSolUsdc.executable, true);
+      assert.equal(qSolUsdc.executionMode, 'native_l1_dex');
+      assert.equal(qSolUsdc.bestSolverQuote.venue, 'solana_jupiter');
+      assert.equal(qSolUsdc.bestSolverQuote.guaranteedOutAtomic, '60150000');
+      assert.ok(qSolUsdc.bestSolverQuote.jupiterQuote);
+
+      // 4. BTC -> SOL competes NEAR 1Click (7.80 SOL) vs THORChain (7.50 SOL) -> picks 1Click!
+      const qBtcSol = JSON.parse((await httpRequest(`${base}/api/federation/quote`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ inputAsset: 'BTC', outputAsset: 'SOL', amountInAtomic: '1000000', timeoutMs: 400 }),
+      })).text);
+      assert.equal(qBtcSol.executable, true);
+      assert.equal(qBtcSol.executionMode, 'passthrough_upstream');
+      assert.equal(qBtcSol.bestSolverQuote.venue, 'near_intents_1click');
+      assert.equal(qBtcSol.bestSolverQuote.guaranteedOutAtomic, '7800000000');
+
+      // 5. DASH -> XRP dry=false WITHOUT refundAddr MUST fail closed (non-custodial refund safety!)
+      const qDashNoRefund = JSON.parse((await httpRequest(`${base}/api/federation/quote`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          inputAsset: 'DASH',
+          outputAsset: 'XRP',
+          amountInAtomic: '100000000',
+          dry: false,
+          destAddr: userXrpDest,
+          preferredExecutionMode: 'passthrough_upstream',
+        }),
+      })).text);
+      assert.equal(qDashNoRefund.executable, false);
+      assert.equal(qDashNoRefund.reason, 'refund_address_required');
+
+      // 6. DASH -> XRP dry=false WITH valid refundAddr & destAddr returns signed bound depositAddress!
+      const qDashLive = JSON.parse((await httpRequest(`${base}/api/federation/quote`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          inputAsset: 'DASH',
+          outputAsset: 'XRP',
+          amountInAtomic: '100000000',
+          dry: false,
+          destAddr: userXrpDest,
+          refundAddr: userDashRefund,
+          preferredExecutionMode: 'passthrough_upstream',
+        }),
+      })).text);
+      assert.equal(qDashLive.executable, true);
+      assert.equal(qDashLive.executionMode, 'passthrough_upstream');
+      const dashVer = verifyExecutableSolverQuote(qDashLive.bestSolverQuote, {
+        expectedInputAsset: 'DASH',
+        expectedOutputAsset: 'XRP',
+        expectedDestAddr: userXrpDest,
+        requireDepositAddress: true,
+        minRemainingTtlMs: 5000,
+      });
+      assert.equal(dashVer.ok, true);
+      assert.equal(dashVer.depositAddress, dashDepositAddr);
+      assert.equal(dashVer.boundRefundAddr, userDashRefund);
+
+      // 7. BTC -> SOL dry=false WITH refundAddr binds 1Click depositAddress & userSolDest
+      const qBtcLive = JSON.parse((await httpRequest(`${base}/api/federation/quote`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          inputAsset: 'BTC',
+          outputAsset: 'SOL',
+          amountInAtomic: '1000000',
+          dry: false,
+          destAddr: userSolDest,
+          refundAddr: userBtcRefund,
+          preferredExecutionMode: 'passthrough_upstream',
+        }),
+      })).text);
+      assert.equal(qBtcLive.executable, true);
+      assert.equal(
+        verifyExecutableSolverQuote(qBtcLive.bestSolverQuote, {
+          expectedInputAsset: 'BTC',
+          expectedOutputAsset: 'SOL',
+          expectedDestAddr: userSolDest,
+          requireDepositAddress: true,
+        }).ok,
+        true
+      );
+
+      // 8. EVR -> XMR with 0 RFQ solvers MUST still return executable: false (never fabricates from CEX!)
+      const qEvrXmr = JSON.parse((await httpRequest(`${base}/api/federation/quote`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ inputAsset: 'EVR', outputAsset: 'XMR', amountInAtomic: '100000000', timeoutMs: 250 }),
+      })).text);
+      assert.equal(qEvrXmr.executable, false);
+      assert.equal(qEvrXmr.bestSolverQuote, null);
+      assert.equal(qEvrXmr.reason, 'no_active_solver_quote');
+
+      // 9. Competition: when an RFQ solver offers HIGHER output on BTC -> SOL (8.10 SOL > 7.80 SOL), rfq_vault wins!
+      const solverId = generateTraderIdentity();
+      responder = new SolverQuoteResponder({
+        secretKeyHex: solverId.secretKeyHex,
+        router: {
+          async quoteBestRoute({ inputAsset, outputAsset }) {
+            if (inputAsset === 'BTC' && outputAsset === 'SOL') {
+              return { ok: true, best: { venue: 'direct_l1_solver', route: ['BTC', 'SOL'], amountOutAtomic: 8_100_000_000n, netSolverOutAtomic: 8_100_000_000n } };
+            }
+            return { ok: false };
+          },
+        },
+        peerUrls: [base],
+        clusterId: 'superdex-pt-cluster',
+        minEdgeBps: 0,
+        waitMs: 1200,
+      });
+      responder.start();
+      await new Promise((r) => setTimeout(r, 60));
+
+      const qCompete = JSON.parse((await httpRequest(`${base}/api/federation/quote`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ inputAsset: 'BTC', outputAsset: 'SOL', amountInAtomic: '1000000', timeoutMs: 900 }),
+      })).text);
+      assert.equal(qCompete.executable, true);
+      assert.equal(qCompete.executionMode, 'rfq_vault');
+      assert.equal(qCompete.bestSolverQuote.solverId, solverId.traderId);
+      assert.equal(qCompete.bestSolverQuote.guaranteedOutAtomic, '8100000000');
+      assert.ok(qCompete.allSolverQuotes.length >= 2, 'Expected both RFQ solver and pass-through quote in competition');
+    } finally {
+      if (responder) responder.stop();
+      await srv.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Xahau on-chain cluster discovery beacon round-trip & FederatedSolverMesh zero-config auto-attachment', async () => {
+    const { createSashimonoWebServer } = require('../deploy/sashimono-web-daemon');
+    const { generateTraderIdentity, verifyExecutableSolverQuote } = require('../sdk/superdex-client');
+    const {
+      XAHAU_DISCOVERY_BEACON_ACCOUNT,
+      XAHAU_DISCOVERY_DEST_TAG,
+      signClusterDiscoveryBeacon,
+      verifyClusterDiscoveryBeacon,
+      buildXahauDiscoveryBeaconTx,
+      discoverClustersFromXahau,
+      FederatedSolverMesh,
+    } = require('../sdk/solver-federation');
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sdex-xahau-disc-'));
+    const ownerId = generateTraderIdentity();
+    const solverId = generateTraderIdentity();
+    const srv = createSashimonoWebServer({
+      webDir: tmpDir,
+      clusterWebMeta: {
+        clusterId: 'superdex-auto-disc-7of10',
+        mode: 'evernode',
+        quorumThreshold: 7,
+        quorumSize: 10,
+        feeBps: 25,
+        codeHash: 'aa'.repeat(32),
+        endpoints: ['wss://127.0.0.1:9991', 'wss://127.0.0.1:9992'],
+      },
+      enableDirectPassthrough: false,
+    });
+
+    let mesh = null;
+    try {
+      const info = await srv.listen(0, '127.0.0.1');
+      const clusterWebUrl = `http://127.0.0.1:${info.port}`;
+
+      // 1. Sign a valid cluster beacon + build 1-drop Xahau Payment tx to ACCOUNT_ONE
+      const nowMs = Date.now();
+      const validBeacon = signClusterDiscoveryBeacon(
+        {
+          clusterId: 'superdex-auto-disc-7of10',
+          webUrls: [clusterWebUrl],
+          quorumThreshold: 7,
+          quorumSize: 10,
+          feeBps: 25,
+          codeHash: 'aa'.repeat(32),
+          issuedAtMs: nowMs,
+          expiresAtMs: nowMs + 3600_000,
+        },
+        ownerId.secretKeyHex
+      );
+      assert.equal(verifyClusterDiscoveryBeacon(validBeacon, { nowMs, minQuorumThreshold: 7 }).ok, true);
+
+      const beaconTx = buildXahauDiscoveryBeaconTx({
+        account: 'rUBL6ea9Zp95JRXACnaXAJ63L8YS3YzJGB',
+        signedBeacon: validBeacon,
+        sequence: 42,
+      });
+      assert.equal(beaconTx.Destination, XAHAU_DISCOVERY_BEACON_ACCOUNT);
+      assert.equal(beaconTx.DestinationTag, XAHAU_DISCOVERY_DEST_TAG);
+      assert.equal(beaconTx.Amount, '1');
+      assert.equal(beaconTx.NetworkID, 21337);
+
+      // Build noise/attack txs: tampered signature, expired beacon, wrong DestinationTag
+      const tamperedBeacon = { ...validBeacon, clusterId: 'superdex-spoofed' };
+      const tamperedTx = {
+        ...beaconTx,
+        hash: 'BB'.repeat(32),
+        Memos: [{ Memo: { MemoType: beaconTx.Memos[0].Memo.MemoType, MemoData: Buffer.from(JSON.stringify(tamperedBeacon), 'utf8').toString('hex').toUpperCase() } }],
+      };
+      const expiredBeacon = signClusterDiscoveryBeacon(
+        {
+          clusterId: 'superdex-expired',
+          webUrls: ['https://expired.example.com'],
+          quorumThreshold: 7,
+          quorumSize: 10,
+          issuedAtMs: nowMs - 7200_000,
+          expiresAtMs: nowMs - 1000,
+        },
+        ownerId.secretKeyHex
+      );
+      const expiredTx = buildXahauDiscoveryBeaconTx({
+        account: 'rUBL6ea9Zp95JRXACnaXAJ63L8YS3YzJGB',
+        signedBeacon: expiredBeacon,
+        sequence: 41,
+      });
+      const wrongTagTx = { ...beaconTx, DestinationTag: 999999 };
+
+      // 2. Mock Xahau JSON-RPC `account_tx` returning mixed real + attack txs
+      const mockXahauAndClusterHttp = async (url, opts) => {
+        if (String(url).includes('xahau-rpc.mock')) {
+          return {
+            statusCode: 200,
+            headers: {},
+            text: JSON.stringify({
+              result: {
+                transactions: [
+                  { validated: true, meta: { TransactionResult: 'tesSUCCESS' }, tx: tamperedTx },
+                  { validated: true, meta: { TransactionResult: 'tesSUCCESS' }, tx: expiredTx },
+                  { validated: true, meta: { TransactionResult: 'tesSUCCESS' }, tx: wrongTagTx },
+                  { validated: true, meta: { TransactionResult: 'tesSUCCESS' }, tx: { ...beaconTx, hash: 'AA'.repeat(32), ledger_index: 27952000 } },
+                ],
+              },
+            }),
+          };
+        }
+        return httpRequest(url, opts);
+      };
+
+      const discRes = await discoverClustersFromXahau({
+        rpcUrls: ['https://xahau-rpc.mock'],
+        minQuorumThreshold: 3,
+        nowMs,
+        httpClient: mockXahauAndClusterHttp,
+      });
+      assert.equal(discRes.ok, true);
+      assert.equal(discRes.clusters.length, 1, 'Tampered, expired, and wrong-tag beacons must be filtered out');
+      assert.equal(discRes.clusters[0].clusterId, 'superdex-auto-disc-7of10');
+      assert.deepEqual(discRes.clusters[0].webUrls, [clusterWebUrl]);
+
+      // 3. FederatedSolverMesh with ZERO static peerUrls auto-discovers cluster via Xahau & serves EVR -> XMR quotes!
+      mesh = new FederatedSolverMesh({
+        secretKeyHex: solverId.secretKeyHex,
+        router: {
+          async quoteBestRoute({ inputAsset, outputAsset }) {
+            if (inputAsset === 'EVR' && outputAsset === 'XMR') {
+              return { ok: true, best: { venue: 'bitrue_l2+kraken_l2', route: ['EVR', 'USD', 'XMR'], amountOutAtomic: 40_000_000_000n, netSolverOutAtomic: 39_500_000_000n } };
+            }
+            return { ok: false };
+          },
+        },
+        peerUrls: [],
+        enableXahauDiscovery: true,
+        xahauDiscoveryRpcUrls: ['https://xahau-rpc.mock'],
+        minRemoteQuorumThreshold: 7,
+        minEdgeBps: 10,
+        httpClient: mockXahauAndClusterHttp,
+      });
+
+      const found = await mesh.discoverClusters();
+      assert.equal(found.length, 1);
+      assert.equal(found[0].clusterId, 'superdex-auto-disc-7of10');
+      mesh.startQuoteResponder();
+      await new Promise((r) => setTimeout(r, 80));
+
+      const qEvrXmr = JSON.parse((await httpRequest(`${clusterWebUrl}/api/federation/quote`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ inputAsset: 'EVR', outputAsset: 'XMR', amountInAtomic: '100000000', timeoutMs: 1200 }),
+      })).text);
+      assert.equal(qEvrXmr.ok, true);
+      assert.equal(qEvrXmr.executable, true);
+      assert.equal(qEvrXmr.bestSolverQuote.solverId, solverId.traderId);
+      assert.equal(
+        verifyExecutableSolverQuote(qEvrXmr.bestSolverQuote, {
+          expectedClusterId: 'superdex-auto-disc-7of10',
+          expectedInputAsset: 'EVR',
+          expectedOutputAsset: 'XMR',
+        }).ok,
+        true
+      );
+    } finally {
+      if (mesh) mesh.stopQuoteResponder();
+      await srv.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('tracks Evernode lease shutoff countdown, live Xahau evnExtendSuccess extensions, EVR fuel shortfall, and automatic webhook watchdog alerts in Operator Dashboard', async () => {
+    const {
+      createSashimonoWebServer,
+      sha256Hex,
+      EVN_EXTEND_SUCCESS_HEX,
+      momentToUnixTimestampMsDaemon,
+      computeClusterLeaseTelemetry,
+    } = require('../deploy/sashimono-web-daemon');
+
+    const nowMs = Date.now();
+    const curMoment = Math.floor((Math.floor(nowMs / 1000) - 1702531862) / 3600);
+    const opAddr = 'rUBL6ea9Zp95JRXACnaXAJ63L8YS3YzJGB';
+    const host1 = 'rN7n7otQDd6FczFgLdSqtcsAUxDkw6fzRH';
+    const host2 = 'rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe';
+
+    // 1. Pure unit check on 7-of-10 quorumLossTimestampMs & EVR fuel math
+    const tenNodes = Array.from({ length: 10 }, (_, i) => ({
+      index: i + 1,
+      domain: `node${i + 1}.evernode.test`,
+      hostAddress: i === 0 ? host1 : (i === 1 ? host2 : `rHost${String(i).padStart(26, 'A')}`),
+      leaseAmountEvr: 0.001,
+      expiryMoment: curMoment + (i < 3 ? 200 : 336), // 3 hosts expire at +200h, 4th+ at +336h
+    }));
+    const unitTelemetry = computeClusterLeaseTelemetry({
+      clusterWebMeta: {
+        clusterId: 'superdex-14d-unit',
+        quorumSize: 10,
+        quorumThreshold: 7,
+        operatorAddress: opAddr,
+        nodes: tenNodes,
+      },
+      liveOperator: { ok: true, address: opAddr, xahBalance: 25, ownerCount: 12, evrBalance: 4.0 },
+      evrXahRate: 5.0,
+      nowMs,
+    });
+    assert.equal(unitTelemetry.tracked, true);
+    assert.equal(unitTelemetry.status, 'healthy');
+    assert.equal(unitTelemetry.minExpiryMoment, curMoment + 200);
+    assert.equal(unitTelemetry.shutoffTimestampMs, momentToUnixTimestampMsDaemon(curMoment + 200));
+    // For 7-of-10 (f=3), quorum is only lost when the 4th earliest host expires (+336h)
+    assert.equal(unitTelemetry.quorumLossTimestampMs, momentToUnixTimestampMsDaemon(curMoment + 336));
+    assert.equal(unitTelemetry.evrBurnPerHour, 0.01);
+    assert.equal(unitTelemetry.evrBurnPerDay, 0.24);
+    assert.equal(unitTelemetry.evrNeeded14d, 3.36);
+    assert.equal(unitTelemetry.needsMoreEvr, false);
+    assert.equal(unitTelemetry.evrShortfallFor14d, 0);
+
+    // 2. End-to-end Operator Dashboard HTTP test with live Xahau RPC + webhook delivery + live extension detection
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sdex-lease-dash-'));
+    const webDir = path.join(tmpDir, 'web');
+    const cacheDir = path.join(tmpDir, 'cache');
+    fs.mkdirSync(webDir, { recursive: true });
+    fs.mkdirSync(cacheDir, { recursive: true });
+    fs.writeFileSync(path.join(webDir, 'index.html'), '<html>ok</html>');
+    fs.writeFileSync(path.join(webDir, 'operator.html'), '<html>operator</html>');
+
+    const opToken = crypto.randomBytes(32).toString('hex');
+    const opTokenSha = sha256Hex(opToken);
+
+    let mockExtendedTxs = [];
+    const webhookHits = [];
+    const mockHttp = async (url, opts) => {
+      if (String(url).includes('xahau-lease.mock')) {
+        const reqBody = JSON.parse(opts.body || '{}');
+        const method = reqBody.method;
+        if (method === 'account_info') {
+          return {
+            statusCode: 200,
+            headers: {},
+            text: JSON.stringify({
+              result: {
+                account_data: {
+                  Account: opAddr,
+                  Balance: '2500000', // 2.5 XAH (mostly reserve -> very low free XAH)
+                  OwnerCount: 4,
+                },
+              },
+            }),
+          };
+        }
+        if (method === 'account_lines') {
+          return {
+            statusCode: 200,
+            headers: {},
+            text: JSON.stringify({
+              result: {
+                lines: [{ currency: 'EVR', balance: '0.15' }],
+              },
+            }),
+          };
+        }
+        if (method === 'account_tx') {
+          return {
+            statusCode: 200,
+            headers: {},
+            text: JSON.stringify({
+              result: { transactions: mockExtendedTxs },
+            }),
+          };
+        }
+      }
+      if (String(url).includes('127.0.0.1/lease-hook')) {
+        webhookHits.push(JSON.parse(opts.body || '{}'));
+        return { statusCode: 200, headers: {}, text: '{"ok":true}' };
+      }
+      return httpRequest(url, opts);
+    };
+
+    const srv = createSashimonoWebServer({
+      webDir,
+      cacheDir,
+      operatorTokenSha256: opTokenSha,
+      xahauRpcUrls: ['https://xahau-lease.mock'],
+      httpClient: mockHttp,
+      clusterWebMeta: {
+        clusterId: 'superdex-lease-e2e',
+        mode: 'evernode',
+        quorumSize: 2,
+        quorumThreshold: 2,
+        targetLeaseMoments: 336,
+        operatorAddress: opAddr,
+        nodes: [
+          { index: 1, domain: 'n1.evernode.test', hostAddress: host1, uriTokenId: 'AA'.repeat(32), leaseAmountEvr: 0.001, expiryMoment: curMoment + 10 },
+          { index: 2, domain: 'n2.evernode.test', hostAddress: host2, uriTokenId: 'BB'.repeat(32), leaseAmountEvr: 0.001, expiryMoment: curMoment + 10 },
+        ],
+      },
+    });
+    const info = await srv.listen(0, '127.0.0.1');
+    const baseUrl = `http://127.0.0.1:${info.port}`;
+
+    try {
+      // Public /superdex-meta.json MUST NOT leak operatorAddress
+      const pubMeta = JSON.parse((await httpRequest(`${baseUrl}/superdex-meta.json`)).text);
+      assert.equal(pubMeta.operatorAddress, undefined);
+
+      // Authenticated /api/operator/overview sees critical 10h remaining + low EVR shortfall
+      const ov1 = JSON.parse((await httpRequest(`${baseUrl}/api/operator/overview`, {
+        headers: { Authorization: `Bearer ${opToken}` },
+      })).text);
+      assert.equal(ov1.ok, true);
+      assert.equal(ov1.operatorAddress, opAddr);
+      assert.equal(ov1.leaseTelemetry.tracked, true);
+      assert.equal(ov1.leaseTelemetry.status, 'critical');
+      assert.equal(ov1.leaseTelemetry.needsMoreEvr, true);
+      assert.ok(ov1.leaseTelemetry.evrShortfallFor14d > 0.4);
+      assert.equal(ov1.leaseTelemetry.extendCommand14d, 'npm run lease:extend');
+
+      // Saving webhook alert policy immediately triggers webhook because 10h <= 24h threshold
+      const saveRes = JSON.parse((await httpRequest(`${baseUrl}/api/operator/lease-alerts`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${opToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          webhookUrl: 'http://127.0.0.1/lease-hook',
+          warnHours: [72, 24, 6, 2],
+        }),
+      })).text);
+      assert.equal(saveRes.ok, true);
+      assert.equal(saveRes.checkResult.alertsFired, 1);
+      assert.equal(saveRes.checkResult.webhookSent, true);
+      assert.equal(webhookHits.length, 1);
+      assert.equal(webhookHits[0].event, 'superdex_lease_alert');
+      assert.equal(webhookHits[0].thresholdHours, 24);
+      assert.equal(webhookHits[0].needsMoreEvr, true);
+      assert.equal(webhookHits[0].extendCommand, 'npm run lease:extend');
+
+      // Now simulate live `npm run lease:extend` confirmed by hosts via Xahau `evnExtendSuccess` memos (4-byte UInt32BE)
+      const newExpiryMoment = curMoment + 336;
+      const newExpiryHex = Buffer.alloc(4);
+      newExpiryHex.writeUInt32BE(newExpiryMoment, 0);
+      mockExtendedTxs = [host1, host2].map((h) => ({
+        meta: { TransactionResult: 'tesSUCCESS' },
+        tx: {
+          TransactionType: 'Payment',
+          Account: h,
+          Destination: opAddr,
+          Memos: [
+            {
+              Memo: {
+                MemoType: EVN_EXTEND_SUCCESS_HEX,
+                MemoData: newExpiryHex.toString('hex').toUpperCase(),
+              },
+            },
+          ],
+        },
+      }));
+
+      const ov2 = JSON.parse((await httpRequest(`${baseUrl}/api/operator/overview?refresh=1`, {
+        headers: { Authorization: `Bearer ${opToken}` },
+      })).text);
+      assert.equal(ov2.ok, true);
+      assert.equal(ov2.leaseTelemetry.minExpiryMoment, newExpiryMoment);
+      assert.equal(ov2.leaseTelemetry.status, 'healthy');
+      assert.equal(ov2.leaseTelemetry.extendedLiveCount, 2);
+      assert.ok(ov2.leaseTelemetry.remainingHours > 330);
+    } finally {
+      await srv.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

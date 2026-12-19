@@ -126,7 +126,7 @@ function loadEvernodeClient() {
 function parseArgs(argv) {
   const opts = {
     stage: 'preflight',
-    moments: 2,
+    moments: 336,
     replicas: 10,
     maxBudgetEvr: 2.0,
     confirmIrreversible: false,

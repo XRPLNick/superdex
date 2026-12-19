@@ -1052,4 +1052,131 @@ describe('Mainnet WAN Bootstrap, Zero-Dep Codecs & Esplora Binary Adapter', () =
       await cfSrv.close();
     }
   });
+
+  it('inspectSolverSpendableFloat detects zero-float operator vs funded solver & publishXahauClusterDiscoveryBeacon builds signed 1-drop tx', async () => {
+    const {
+      inspectSolverSpendableFloat,
+      publishXahauClusterDiscoveryBeacon,
+    } = require('../deploy/mainnet/spinup-evernode');
+    const { generateTraderIdentity } = require('../sdk/superdex-client');
+    const {
+      XAHAU_DISCOVERY_BEACON_ACCOUNT,
+      XAHAU_DISCOVERY_DEST_TAG,
+      verifyClusterDiscoveryBeacon,
+    } = require('../sdk/solver-federation');
+    const { encodeXrplEd25519Seed, deriveXrplKeypairFromSecret } = require('../src/chains/tx-codecs');
+
+    const tenantAddr = 'rUBL6ea9Zp95JRXACnaXAJ63L8YS3YzJGB';
+    const mainnetCfg = {
+      assets: {
+        XAH: { chain: 'XAH' },
+        EVR: { chain: 'XAH' },
+        XMR: { chain: 'XMR' },
+        BTC: { chain: 'BTC' },
+      },
+    };
+    const solverWallets = {
+      XAH: { address: tenantAddr },
+      XMR: { address: '42xmrTestAddr' },
+      BTC: { address: 'bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh' },
+    };
+
+    // 1. Fresh regular operator with only 3.8 XAH lease reserve + 0.06 EVR change -> Zero-Float Relay Mode
+    const emptyCheck = await inspectSolverSpendableFloat({
+      chainStateProvider: {
+        async fetchAssetBalance({ asset }) {
+          if (asset === 'XAH') return 3_800_000n;
+          if (asset === 'EVR') return 60_000n;
+          return 0n;
+        },
+      },
+      solverWallets,
+      mainnetCfg,
+      tenantAddress: tenantAddr,
+    });
+    assert.equal(emptyCheck.hasFundedFloat, false);
+    assert.deepEqual(emptyCheck.fundedAssets, []);
+
+    // 2. Funded LP holding XMR + 25 EVR -> Active Federated Solver Mode
+    const fundedCheck = await inspectSolverSpendableFloat({
+      chainStateProvider: {
+        async fetchAssetBalance({ asset }) {
+          if (asset === 'XAH') return 3_800_000n;
+          if (asset === 'EVR') return 25_000_000n;
+          if (asset === 'XMR') return 250_000_000_000n;
+          return 0n;
+        },
+      },
+      solverWallets,
+      mainnetCfg,
+      tenantAddress: tenantAddr,
+    });
+    assert.equal(fundedCheck.hasFundedFloat, true);
+    assert.deepEqual(fundedCheck.fundedAssets, ['EVR', 'XMR']);
+
+    // 3. publishXahauClusterDiscoveryBeacon signs & submits a valid 1-drop discovery tx
+    const ownerId = generateTraderIdentity();
+    const tenantSeed = encodeXrplEd25519Seed(crypto.randomBytes(16));
+    const tenantKp = deriveXrplKeypairFromSecret(tenantSeed);
+    let submittedTx = null;
+    const beaconRes = await publishXahauClusterDiscoveryBeacon({
+      cluster: {
+        clusterId: 'superdex-mainnet-676d9f',
+        customDomain: 'dex.superdex.org',
+        quorumThreshold: 7,
+        quorumSize: 10,
+        feeBps: 25,
+        codeHash: 'cc'.repeat(32),
+        nodes: [{ webUrl: 'https://evernode4.zerp.network:30433' }],
+      },
+      ownerKeys: { rawPrivHex: ownerId.secretKeyHex },
+      tenantWallet: { address: tenantKp.account, seed: tenantSeed },
+      queryAccountFn: async () => ({ exists: true, sequence: 77 }),
+      submitFn: async (_rpc, chain, signed) => {
+        assert.equal(chain, 'XAH');
+        submittedTx = signed;
+        return { txHash: signed.txHash };
+      },
+    });
+    assert.equal(beaconRes.ok, true);
+    assert.equal(beaconRes.beaconAccount, XAHAU_DISCOVERY_BEACON_ACCOUNT);
+    assert.equal(beaconRes.destTag, XAHAU_DISCOVERY_DEST_TAG);
+    assert.equal(beaconRes.webUrls[0], 'https://dex.superdex.org');
+    assert.equal(beaconRes.webUrls[1], 'https://evernode4.zerp.network:30433');
+    assert.equal(verifyClusterDiscoveryBeacon(beaconRes.beacon, { minQuorumThreshold: 7 }).ok, true);
+    assert.ok(submittedTx && /^[0-9A-F]{64}$/i.test(submittedTx.txHash));
+  });
+
+  it('defaults Evernode spin-up to 14 days (336 moments), converts Governor moments accurately, and parses lease:extend CLI flags', () => {
+    const {
+      DEFAULT_LEASE_MOMENTS,
+      MAX_LEASE_MOMENTS,
+      momentToUnixTimestampMs,
+      currentEvernodeMoment,
+    } = require('../deploy/mainnet/spinup-evernode');
+    const superdexCli = require('../scripts/superdex');
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
+
+    assert.equal(DEFAULT_LEASE_MOMENTS, 336);
+    assert.ok(MAX_LEASE_MOMENTS >= 4320);
+    // Empirically verified against live Evernode Governor baseIdx=1702531862, momentSize=3600
+    assert.equal(momentToUnixTimestampMs(26441), 1797719462000);
+    assert.equal(currentEvernodeMoment(1797719462000), 26441);
+    assert.equal(momentToUnixTimestampMs(0), null);
+
+    const defaultUp = superdexCli.parseSuperdexCli(['up', '--mode', 'evernode']);
+    assert.equal(defaultUp.cmd, 'up');
+    assert.equal(defaultUp.moments, 336);
+    assert.equal(defaultUp.autoRenew, true);
+
+    const customDays = superdexCli.parseSuperdexCli(['up', '--mode', 'evernode', '--days', '30', '--no-auto-renew']);
+    assert.equal(customDays.moments, 720);
+    assert.equal(customDays.autoRenew, false);
+
+    const extArgs = superdexCli.parseSuperdexCli(['extend-lease', '--days', '21']);
+    assert.equal(extArgs.cmd, 'extend-lease');
+    assert.equal(extArgs.moments, 504);
+
+    assert.equal(pkg.scripts['lease:extend'], 'node scripts/superdex.js extend-lease');
+  });
 });

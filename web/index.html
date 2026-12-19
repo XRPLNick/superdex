@@ -471,7 +471,14 @@ wss://node-5.superdex.evernode.local:8081</textarea>
                 </div>
                 <code id="l1-quote-lock-summary" class="uni-code-val mono"></code>
               </div>
-              <div class="uni-code-box">
+              <div class="uni-code-box hidden" id="l1-checkout-refund-box">
+                <div class="uni-code-head">
+                  <span id="l1-refund-label">YOUR REFUND ADDRESS (NON-CUSTODIAL L1 REFUND PROTECTION)</span>
+                  <button type="button" class="uni-copy-btn" id="btn-l1-allocate-passthrough">Allocate Deposit</button>
+                </div>
+                <input id="l1-refund-addr-input" type="text" class="uni-code-val mono" style="width:100%;background:transparent;border:1px solid rgba(255,255,255,0.12);border-radius:8px;padding:8px 10px;color:inherit;" placeholder="Enter your origin-chain refund address..." autocomplete="off" spellcheck="false" />
+              </div>
+              <div class="uni-code-box" id="l1-checkout-addr-box">
                 <div class="uni-code-head">
                   <span id="l1-checkout-dest-label">DEPOSIT ADDRESS</span>
                   <button type="button" class="uni-copy-btn" data-copy-target="l1-checkout-address">Copy</button>
@@ -480,7 +487,7 @@ wss://node-5.superdex.evernode.local:8081</textarea>
               </div>
               <div class="uni-code-box" id="l1-checkout-memo-box">
                 <div class="uni-code-head">
-                  <span>SDEX1 MEMO</span>
+                  <span id="l1-checkout-memo-label">SDEX1 MEMO</span>
                   <button type="button" class="uni-copy-btn" data-copy-target="l1-checkout-memo">Copy</button>
                 </div>
                 <code id="l1-checkout-memo" class="uni-code-val mono"></code>

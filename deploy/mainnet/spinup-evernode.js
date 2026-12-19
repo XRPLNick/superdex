@@ -85,6 +85,10 @@ const {
   FederatedSolverMesh,
   WalletScopedLock,
   signFederationAnnouncement,
+  signClusterDiscoveryBeacon,
+  buildXahauDiscoveryBeaconTx,
+  XAHAU_DISCOVERY_BEACON_ACCOUNT,
+  XAHAU_DISCOVERY_DEST_TAG,
 } = require('../../sdk/keeper');
 
 const ROOT = path.resolve(__dirname, '..', '..');
@@ -106,7 +110,21 @@ const STELLAR_HORIZON_URL = 'https://horizon.stellar.org';
 const STELLAR_PASSPHRASE = 'Public Global Stellar Network ; September 2015';
 const USDC_XLM_ISSUER = 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN';
 const LSF_DISABLE_MASTER = 0x00100000;
+const DEFAULT_LEASE_MOMENTS = 336; // 14 days (2 weeks) at 1 moment = 1 hour on Evernode Mainnet
+const MAX_LEASE_MOMENTS = 4320;    // 180 days max per spin-up or extension call
+const EVERNODE_MOMENT_BASE_IDX = 1702531862;
+const EVERNODE_MOMENT_SIZE_SEC = 3600;
 const ALL_VAULT_CHAINS = Object.freeze(['BTC', 'LTC', 'XMR', 'ADA', 'SOL', 'ALGO', 'NEAR', 'XAH', 'XRP', 'XLM']);
+
+function momentToUnixTimestampMs(momentIdx) {
+  const m = Number(momentIdx);
+  if (!Number.isFinite(m) || m <= 0) return null;
+  return (EVERNODE_MOMENT_BASE_IDX + m * EVERNODE_MOMENT_SIZE_SEC) * 1000;
+}
+
+function currentEvernodeMoment(nowMs = Date.now()) {
+  return Math.floor((Math.floor(Number(nowMs) / 1000) - EVERNODE_MOMENT_BASE_IDX) / EVERNODE_MOMENT_SIZE_SEC);
+}
 const XMR_RPC_URLS = [
   'http://node.sethforprivacy.com:18089',
   'http://nodes.hashvault.pro:18081',
@@ -1370,6 +1388,107 @@ function buildAllVenuesRouter(config, { protocolFeeBps = 25, solverSpreadBps = 3
   });
 }
 
+async function inspectSolverSpendableFloat({
+  chainStateProvider,
+  solverWallets = {},
+  mainnetCfg = {},
+  tenantAddress = null,
+} = {}) {
+  const balances = {};
+  const fundedAssets = [];
+  if (!chainStateProvider || typeof chainStateProvider.fetchAssetBalance !== 'function') {
+    return { hasFundedFloat: false, fundedAssets, balances };
+  }
+  const assetsObj = mainnetCfg?.assets || {};
+  const entries = Object.entries(assetsObj);
+  await Promise.allSettled(
+    entries.map(async ([asset, meta]) => {
+      const chain = String(meta?.chain || asset).toUpperCase();
+      const addr = solverWallets[chain]?.address || solverWallets[chain]?.account || null;
+      if (!addr) {
+        balances[asset] = '0';
+        return;
+      }
+      try {
+        const bal = BigInt(await chainStateProvider.fetchAssetBalance({ asset, address: addr }));
+        balances[asset] = bal.toString();
+        const isTenantXah = asset === 'XAH' && tenantAddress && addr === tenantAddress;
+        const isTenantEvr = asset === 'EVR' && tenantAddress && addr === tenantAddress;
+        if (isTenantXah) {
+          // Reserve ~8 XAH headroom for operator's Evernode lease reserves/extensions
+          if (bal > 8_000_000n) fundedAssets.push(asset);
+        } else if (isTenantEvr) {
+          // Ignore tiny <1 EVR lease-change dust on the operator's tenant wallet
+          if (bal > 1_000_000n) fundedAssets.push(asset);
+        } else if (bal > 0n) {
+          fundedAssets.push(asset);
+        }
+      } catch {
+        balances[asset] = '0';
+      }
+    })
+  );
+  fundedAssets.sort();
+  return { hasFundedFloat: fundedAssets.length > 0, fundedAssets, balances };
+}
+
+async function publishXahauClusterDiscoveryBeacon({
+  cluster,
+  ownerKeys,
+  tenantWallet,
+  rpcUrl = XAHAU_RPC_URL,
+  feeDrops = '50',
+  expiresAtMs = null,
+  queryAccountFn = queryXrplAccount,
+  submitFn = submitAndWaitXrplTx,
+} = {}) {
+  if (!cluster?.clusterId || !ownerKeys?.rawPrivHex || !tenantWallet?.address || !tenantWallet?.seed) {
+    return { ok: false, error: 'missing_beacon_inputs' };
+  }
+  const webUrls = [];
+  if (cluster.customDomain) webUrls.push(`https://${cluster.customDomain}`);
+  for (const n of cluster.nodes || []) {
+    if (n?.webUrl && webUrls.length < 4) webUrls.push(n.webUrl);
+  }
+  if (webUrls.length === 0) return { ok: false, error: 'no_cluster_web_urls' };
+
+  const issuedAtMs = Date.now();
+  const ttlMs = 24 * 60 * 60 * 1000;
+  const signedBeacon = signClusterDiscoveryBeacon(
+    {
+      clusterId: cluster.clusterId,
+      webUrls,
+      quorumThreshold: Number(cluster.quorumThreshold || (cluster.nodes || []).length || 1),
+      quorumSize: Number(cluster.quorumSize || (cluster.nodes || []).length || 1),
+      feeBps: Number(cluster.feeBps ?? 25),
+      codeHash: cluster.codeHash || null,
+      issuedAtMs,
+      expiresAtMs: Number(expiresAtMs || (issuedAtMs + ttlMs)),
+    },
+    ownerKeys.rawPrivHex
+  );
+  const accInfo = await queryAccountFn(rpcUrl, tenantWallet.address);
+  if (!accInfo?.exists) return { ok: false, error: 'tenant_account_not_found' };
+  const tx = buildXahauDiscoveryBeaconTx({
+    account: tenantWallet.address,
+    signedBeacon,
+    sequence: accInfo.sequence,
+    feeDrops,
+    networkId: 21337,
+    beaconAccount: XAHAU_DISCOVERY_BEACON_ACCOUNT,
+    destTag: XAHAU_DISCOVERY_DEST_TAG,
+  });
+  const sub = await submitFn(rpcUrl, 'XAH', signXrplSingleSigAny(tx, tenantWallet.seed));
+  return {
+    ok: true,
+    txHash: sub.txHash,
+    beaconAccount: XAHAU_DISCOVERY_BEACON_ACCOUNT,
+    destTag: XAHAU_DISCOVERY_DEST_TAG,
+    webUrls: signedBeacon.webUrls,
+    beacon: signedBeacon,
+  };
+}
+
 async function runAutonomousJitSolver({
   cluster,
   wallets,
@@ -1377,18 +1496,113 @@ async function runAutonomousJitSolver({
   feeBps = 25,
   solverIntervalMs = 12000,
   federationPeers = [],
+  forceLocalSolver = false,
+  soloSolver = false,
+  autoRenew = true,
 } = {}) {
   const nodes = Array.isArray(cluster?.nodes) ? cluster.nodes : [];
   if (nodes.length === 0) {
     throw new Error('No active Evernode nodes found in cluster manifest. Run `npm run up -- --mode evernode` first.');
   }
+  let lastAutoRenewCheckMs = 0;
+  const maybeAutoRenewCluster = async () => {
+    if (!autoRenew) return;
+    const nowMs = Date.now();
+    if (nowMs - lastAutoRenewCheckMs < 30 * 60 * 1000) return;
+    lastAutoRenewCheckMs = nowMs;
+    try {
+      const curM = currentEvernodeMoment(nowMs);
+      const expiries = nodes.map((n) => Number(n.expiryMoment || 0)).filter((m) => m > 0);
+      if (expiries.length === 0) return;
+      const minExp = Math.min(...expiries);
+      const remMoments = minExp - curM;
+      if (remMoments > 24) return;
+      console.log(`  [auto-renew] Cluster lease has <= ${Math.max(0, remMoments)}h remaining (min expiryMoment=${minExp}); attempting automatic in-place lease extension...`);
+      const extRes = await extendActiveClusterLeases({ days: 14, quietNoFunds: true });
+      if (extRes?.ok && Array.isArray(extRes.nodes)) {
+        for (const updated of extRes.nodes) {
+          const hit = nodes.find((n) => n.uriTokenId === updated.uriTokenId);
+          if (hit && updated.expiryMoment) hit.expiryMoment = updated.expiryMoment;
+        }
+        console.log(`  [auto-renew] Extended all ${nodes.length} validator leases by +${extRes.addedMoments}h -> shutoff ${new Date(extRes.minExpiryTimestampMs).toISOString()}`);
+      } else if (extRes?.needsFunding) {
+        console.warn(`  [auto-renew] Low EVR/XAH on ${wallets?.tenant?.address}: top up and run \`npm run lease:extend\` before Moment #${minExp}!`);
+      }
+    } catch (err) {
+      console.warn(`  [auto-renew] Check warning: ${err?.message || err}`);
+    }
+  };
   const peersList = Array.isArray(federationPeers) ? federationPeers.filter(Boolean) : [];
-  console.log(
-    peersList.length > 0
-      ? `\n[Phase 4] Starting Autonomous 12-Chain JIT & Shared Solver Federation Mesh (${peersList.length} peer cluster(s))...`
-      : '\n[Phase 4] Starting Autonomous 12-Chain Zero-Prefund JIT Liquidity Aggregator Solver...'
-  );
   const solverWallets = resolveSolverWallets(wallets);
+  const xmrCacheFiles = [
+    path.join(OUT_DIR, 'solver-xmr-cache.json'),
+    path.join(OUT_DIR, 'trader-xmr-cache.json'),
+    path.join(OUT_DIR, 'cluster6-solver-xmr-cache.json'),
+    path.join(OUT_DIR, 'cluster7-xmr-cache.json'),
+  ];
+  const chainStateProvider = new SolverChainStateProvider({
+    config: mainnetCfg,
+    wallets: solverWallets,
+    xmrCacheFile: path.join(OUT_DIR, 'solver-xmr-cache.json'),
+    xmrCacheFiles,
+    xmrKnownTxids: [
+      'baed5cc4521438adc9347a63dafb30eb0ad864459d2b8ca7136e1d44e407b6b1',
+      '6487d14c77ed8b8469f07bb1760fee28481494258dbd3ec0ad2ff1f114444e40',
+      'da1906b824a29cf8bf07a2fcf21482e4fe65824992d9632e83e5b8c39d9776e2',
+    ],
+  });
+
+  // Detect whether this operator has funded solver float; regular operators with $0 solver float
+  // enter clean Zero-Float Relay Mode without spamming `Insufficient spendable` warnings.
+  let floatCheck = await inspectSolverSpendableFloat({
+    chainStateProvider,
+    solverWallets,
+    mainnetCfg,
+    tenantAddress: wallets?.tenant?.address || null,
+  });
+
+  if (!floatCheck.hasFundedFloat && !forceLocalSolver) {
+    console.log('\n========================================================================');
+    console.log('  [Phase 4] Zero-Float Out-of-the-Box Swap Mode Active ($0 Solver Float)');
+    console.log('========================================================================');
+    console.log('  Direct $0-Float Swaps : READY immediately on your Evernode UI');
+    console.log('                          (EVR<->XAH, XRP<->RLUSD, SOL<->USDC/EURC, XLM<->USDC_XLM,');
+    console.log('                           plus BTC, LTC, ZEC, DASH, SOL, ADA, NEAR, XRP via 1Click/THORChain)');
+    console.log('  EVR <-> XMR / RFQ Mesh: Xahau On-Chain Discovery Beacon live — funded Federated Solvers');
+    console.log('                          auto-attach to your cluster with zero custody risk.');
+    console.log('  Want to Earn LP Fees? : Fund any solver wallet in deploy/mainnet/out/wallets.mainnet.json');
+    console.log('                          (or run `npm run solver` on a funded machine). Watching for float...');
+    let relayStopped = false;
+    const stopRelay = () => { relayStopped = true; };
+    process.on('SIGINT', stopRelay);
+    process.on('SIGTERM', stopRelay);
+    try {
+      while (!relayStopped) {
+        await sleep(60_000);
+        if (relayStopped) break;
+        await maybeAutoRenewCluster();
+        floatCheck = await inspectSolverSpendableFloat({
+          chainStateProvider,
+          solverWallets,
+          mainnetCfg,
+          tenantAddress: wallets?.tenant?.address || null,
+        });
+        if (floatCheck.hasFundedFloat) {
+          console.log(`\n  [Phase 4] Detected funded solver float (${floatCheck.fundedAssets.join(', ')}) — promoting to Active Federated Solver Mode!`);
+          break;
+        }
+      }
+    } finally {
+      process.removeListener('SIGINT', stopRelay);
+      process.removeListener('SIGTERM', stopRelay);
+    }
+    if (relayStopped) return cluster;
+  }
+
+  console.log(
+    `\n[Phase 4] Starting Active 12-Chain JIT & Federated Solver Mesh` +
+    ` (funded=[${floatCheck.fundedAssets.join(', ') || 'forced'}], xahauDiscovery=${!soloSolver}, staticPeers=${peersList.length})...`
+  );
   const solverId = generateTraderIdentity();
   const walletLock = new WalletScopedLock({
     stateDir: OUT_DIR,
@@ -1411,23 +1625,6 @@ async function runAutonomousJitSolver({
   };
   try {
   const router = buildAllVenuesRouter(mainnetCfg, { protocolFeeBps: Number(feeBps || 25), solverSpreadBps: 25 });
-  const xmrCacheFiles = [
-    path.join(OUT_DIR, 'solver-xmr-cache.json'),
-    path.join(OUT_DIR, 'trader-xmr-cache.json'),
-    path.join(OUT_DIR, 'cluster6-solver-xmr-cache.json'),
-    path.join(OUT_DIR, 'cluster7-xmr-cache.json'),
-  ];
-  const chainStateProvider = new SolverChainStateProvider({
-    config: mainnetCfg,
-    wallets: solverWallets,
-    xmrCacheFile: path.join(OUT_DIR, 'solver-xmr-cache.json'),
-    xmrCacheFiles,
-    xmrKnownTxids: [
-      'baed5cc4521438adc9347a63dafb30eb0ad864459d2b8ca7136e1d44e407b6b1',
-      '6487d14c77ed8b8469f07bb1760fee28481494258dbd3ec0ad2ff1f114444e40',
-      'da1906b824a29cf8bf07a2fcf21482e4fe65824992d9632e83e5b8c39d9776e2',
-    ],
-  });
   const broadcasters = createDefaultBroadcasters({ config: mainnetCfg });
   const deliveryExecutor = new DirectL1DeliveryExecutor({
     config: mainnetCfg,
@@ -1439,7 +1636,8 @@ async function runAutonomousJitSolver({
     query: (q) => readFromHealthyNode(nodes, q, 8000),
     submit: (signedPayload) => submitToHealthyNode(nodes, signedPayload, signedPayload?.action || 'rfq_action'),
   };
-  const solver = peersList.length > 0
+  const useFederatedMesh = !soloSolver || peersList.length > 0;
+  const solver = useFederatedMesh
     ? new FederatedSolverMesh({
         trader: solverId.traderId,
         secretKeyHex: solverId.secretKeyHex,
@@ -1457,6 +1655,7 @@ async function runAutonomousJitSolver({
           client: clusterClientAdapter,
         }],
         peerUrls: peersList,
+        enableXahauDiscovery: !soloSolver,
         autoSourceOnShortfall: true,
         autoRebalanceAfterFill: Boolean(process.env.KRAKEN_API_KEY || process.env.BITRUE_API_KEY),
         pollUpstreamSettlement: true,
@@ -1558,6 +1757,7 @@ async function runAutonomousJitSolver({
   while (!stopped) {
     cycleNum += 1;
     try {
+      await maybeAutoRenewCluster();
       await announceLocalHeartbeat();
       const report = await solver.runCycle({ dryRun: false });
       for (const act of report.actions || []) {
@@ -1578,6 +1778,150 @@ async function runAutonomousJitSolver({
     stopAll();
   }
   return cluster;
+}
+
+/**
+ * Standalone Global Federated Solver Runner (`npm run solver`).
+ * Allows any liquidity provider with funded L1 float (XMR, EVR, XAH, BTC, SOL, etc.)
+ * to auto-discover every live SuperDex cluster via Xahau Mainnet on-chain beacons,
+ * stream Ed25519-signed executable quotes backed by soft-reserved inventory, and earn
+ * solver spread fees across the entire SuperDex ecosystem — without leasing a cluster!
+ */
+async function runStandaloneFederatedSolver({
+  peerUrls = [],
+  enableXahauDiscovery = true,
+  minEdgeBps = 15,
+  minRemoteQuorumThreshold = 3,
+  solverIntervalMs = 10_000,
+} = {}) {
+  const { wallets } = await ensureAllChainWallets();
+  const mainnetCfg = JSON.parse(fs.readFileSync(MAINNET_CONFIG_PATH, 'utf8'));
+  const solverWallets = resolveSolverWallets(wallets);
+  const router = buildAllVenuesRouter(mainnetCfg, { protocolFeeBps: 25, solverSpreadBps: Number(minEdgeBps || 15) });
+  const xmrCacheFiles = [
+    path.join(OUT_DIR, 'solver-xmr-cache.json'),
+    path.join(OUT_DIR, 'trader-xmr-cache.json'),
+  ];
+  const chainStateProvider = new SolverChainStateProvider({
+    config: mainnetCfg,
+    wallets: solverWallets,
+    xmrCacheFile: path.join(OUT_DIR, 'solver-xmr-cache.json'),
+    xmrCacheFiles,
+  });
+  const broadcasters = createDefaultBroadcasters({ config: mainnetCfg });
+  const deliveryExecutor = new DirectL1DeliveryExecutor({
+    config: mainnetCfg,
+    wallets: solverWallets,
+    broadcasters,
+    chainStateProvider,
+  });
+
+  const floatInfo = await inspectSolverSpendableFloat({
+    chainStateProvider,
+    solverWallets,
+    mainnetCfg,
+    tenantAddress: wallets?.tenant?.address || null,
+  });
+
+  console.log('========================================================================');
+  console.log('  SUPERDEX — Global Federated Solver Network Node (`npm run solver`)');
+  console.log('========================================================================');
+  console.log(`  Xahau Auto-Discovery : ${enableXahauDiscovery ? `ENABLED (${XAHAU_DISCOVERY_BEACON_ACCOUNT}, tag=${XAHAU_DISCOVERY_DEST_TAG})` : 'disabled'}`);
+  console.log(`  Static Peer Clusters : ${peerUrls.length > 0 ? peerUrls.join(', ') : '(none — relying on Xahau on-chain discovery)'}`);
+  console.log(`  Min Remote Quorum    : >= ${minRemoteQuorumThreshold} BFT validators | Min Edge: ${minEdgeBps} bps`);
+  console.log(`  Funded Solver Assets : ${floatInfo.fundedAssets.length > 0 ? floatInfo.fundedAssets.join(', ') : 'NONE YET (fund any wallet below to start quoting)'}`);
+  for (const chain of ['XAH', 'XMR', 'BTC', 'SOL', 'XRP', 'LTC', 'ZEC', 'DASH', 'ADA', 'XLM', 'ALGO', 'NEAR']) {
+    const addr = solverWallets[chain]?.address || solverWallets[chain]?.account;
+    if (addr) console.log(`    ${chain.padEnd(5)} : ${addr}`);
+  }
+  console.log('========================================================================');
+
+  // Attach local cluster automatically if one exists on this machine
+  const staticClusters = [];
+  if (fs.existsSync(ACTIVE_CLUSTER_FILE)) {
+    try {
+      const localC = JSON.parse(fs.readFileSync(ACTIVE_CLUSTER_FILE, 'utf8'));
+      if (localC?.clusterLocked && Array.isArray(localC.nodes) && localC.nodes.length > 0) {
+        staticClusters.push({
+          clusterId: localC.clusterId || 'superdex-local',
+          webUrl: localC.nodes[0]?.webUrl || null,
+          endpoints: localC.nodes.map((n) => n.wsUrl).filter(Boolean),
+          quorumThreshold: localC.quorumThreshold || localC.nodes.length,
+          isLocal: true,
+        });
+      }
+    } catch {
+      // ignore invalid cluster file
+    }
+  }
+
+  const solverId = generateTraderIdentity();
+  const walletLock = new WalletScopedLock({
+    stateDir: OUT_DIR,
+    walletFilePath: WALLETS_FILE,
+    solverId: solverId.traderId,
+    wallets: solverWallets,
+    logger: (msg) => console.log(`  ${msg}`),
+  });
+  walletLock.acquire();
+
+  const mesh = new FederatedSolverMesh({
+    trader: solverId.traderId,
+    secretKeyHex: solverId.secretKeyHex,
+    label: `superdex-solver-${solverId.traderId.slice(5, 11)}`,
+    router,
+    wallets: solverWallets,
+    chainStateProvider,
+    deliveryExecutor,
+    clusters: staticClusters,
+    peerUrls,
+    enableXahauDiscovery,
+    minRemoteQuorumThreshold,
+    minEdgeBps,
+    autoSourceOnShortfall: true,
+    autoRebalanceAfterFill: Boolean(process.env.KRAKEN_API_KEY || process.env.BITRUE_API_KEY),
+    pollUpstreamSettlement: true,
+    withdrawSpotToL1: Boolean(process.env.KRAKEN_WITHDRAW_KEYS_JSON),
+    localSolverPayoutMode: 'l1',
+    deliverBestNetOut: true,
+    stateDir: OUT_DIR,
+    walletFilePath: WALLETS_FILE,
+    logger: (msg) => console.log(`  [federation-mesh] ${msg}`),
+  });
+
+  let stopped = false;
+  const stopAll = () => {
+    stopped = true;
+    mesh.stopQuoteResponder();
+    try { walletLock.release(); } catch { /* ignore */ }
+  };
+  process.on('SIGINT', stopAll);
+  process.on('SIGTERM', stopAll);
+
+  try {
+    await mesh.quoteResponder.init();
+    mesh.startQuoteResponder();
+    console.log(`  [solver] Active solverId=${solverId.traderId} · watching Xahau & serving quotes (Press Ctrl+C to stop).`);
+    let cycle = 0;
+    while (!stopped) {
+      cycle += 1;
+      try {
+        const rep = await mesh.runCycle({ dryRun: false });
+        for (const act of rep.actions || []) {
+          if (act.status === 'delivery_submitted') {
+            console.log(`  [solver] Filled ${act.intentId} on ${act.clusterId} via ${act.venue} -> tx=${act.deliveryTxid}`);
+          }
+        }
+      } catch (err) {
+        console.error(`  [solver] Cycle #${cycle} warning: ${err?.message || err}`);
+      }
+      if (!stopped) await sleep(Math.max(3000, Number(solverIntervalMs || 10_000)));
+    }
+  } finally {
+    process.removeListener('SIGINT', stopAll);
+    process.removeListener('SIGTERM', stopAll);
+    stopAll();
+  }
 }
 
 async function retireOperatorXahauVault({
@@ -1946,10 +2290,139 @@ function computeQuorumSecurityPosture({ quorumSize = 10, quorumThreshold = 7, no
   };
 }
 
+/**
+ * Extends every active Evernode Mainnet validator lease in-place without redeploying
+ * or rotating cluster FROST vaults (`npm run lease:extend [--days 14 | --moments 336]`).
+ * Automatically buys needed EVR on Xahau Mainnet Native DEX when free XAH is available
+ * and refreshes the cluster's Xahau on-chain discovery beacon with the new expiry.
+ */
+async function extendActiveClusterLeases({
+  days = 14,
+  moments = null,
+  clusterFile = ACTIVE_CLUSTER_FILE,
+  quietNoFunds = false,
+} = {}) {
+  if (!fs.existsSync(clusterFile)) {
+    throw new Error(`No active cluster manifest found at ${clusterFile}. Run \`npm run up -- --mode evernode\` first.`);
+  }
+  const cluster = JSON.parse(fs.readFileSync(clusterFile, 'utf8'));
+  const nodes = Array.isArray(cluster?.nodes) ? cluster.nodes.filter((n) => n && n.hostAddress && n.uriTokenId) : [];
+  if (nodes.length === 0) {
+    throw new Error('Active cluster manifest contains no leased validator nodes to extend.');
+  }
+  const { wallets } = await ensureAllChainWallets();
+  const requestedMoments = moments != null
+    ? Math.max(1, Math.min(MAX_LEASE_MOMENTS, Math.round(Number(moments))))
+    : Math.max(1, Math.min(MAX_LEASE_MOMENTS, Math.round(Number(days || 14) * 24)));
+
+  const clusterBurnPerMoment = nodes.reduce((sum, n) => sum + Number(n.leaseAmountEvr || 0.001), 0);
+  const neededEvr = Number((requestedMoments * clusterBurnPerMoment * 1.005).toFixed(6));
+
+  let xahTenant = await queryXrplAccount(XAHAU_RPC_URL, wallets.tenant.address, { peer: EVR_ISSUER, currency: 'EVR' });
+  const reserveFloorXah = 1.0 + 0.2 * (1 + nodes.length) + 0.25;
+  const freeXah = Math.max(0, xahTenant.balance - reserveFloorXah);
+
+  if (xahTenant.lineBalance < neededEvr && freeXah > 0.08) {
+    const buyEvr = Number(Math.min(neededEvr - xahTenant.lineBalance + 0.02, (freeXah * 0.85) / 5.2).toFixed(6));
+    if (buyEvr >= 0.001) {
+      const maxXahDrops = String(Math.floor(Math.min(freeXah * 0.90, buyEvr * 6.5) * 1e6));
+      console.log(`[lease:extend] Auto-buying ${buyEvr} EVR on Xahau Mainnet Native DEX (max ${(Number(maxXahDrops) / 1e6).toFixed(4)} XAH)...`);
+      const buyTx = buildXrplOfferCreate({
+        account: wallets.tenant.address,
+        takerPays: { currency: 'EVR', issuer: EVR_ISSUER, value: String(buyEvr) },
+        takerGets: maxXahDrops,
+        flags: TF_IMMEDIATE_OR_CANCEL,
+        feeDrops: '50',
+        sequence: xahTenant.sequence,
+        networkId: 21337,
+      });
+      await submitAndWaitXrplTx(XAHAU_RPC_URL, 'XAH', signXrplSingleSigAny(buyTx, wallets.tenant.seed));
+      xahTenant = await queryXrplAccount(XAHAU_RPC_URL, wallets.tenant.address, { peer: EVR_ISSUER, currency: 'EVR' });
+    }
+  }
+
+  const maxAffordableMoments = clusterBurnPerMoment > 0
+    ? Math.floor((xahTenant.lineBalance * 0.995) / clusterBurnPerMoment)
+    : requestedMoments;
+  const addMoments = Math.min(requestedMoments, maxAffordableMoments);
+
+  if (addMoments < 1) {
+    const shortfallEvr = Math.max(0.01, Number((neededEvr - xahTenant.lineBalance).toFixed(4)));
+    const approxXah = Number((shortfallEvr * 5.5).toFixed(2));
+    if (quietNoFunds) {
+      return { ok: false, needsFunding: true, operatorAddress: wallets.tenant.address, shortfallEvr, approxXah };
+    }
+    throw new Error(
+      `Insufficient EVR to extend ${nodes.length} validators by +${requestedMoments}h (${(requestedMoments / 24).toFixed(1)}d). ` +
+      `Operator ${wallets.tenant.address} has ${xahTenant.lineBalanceStr} EVR & ${xahTenant.balance.toFixed(4)} XAH; ` +
+      `send >= ${shortfallEvr} EVR (or ~${approxXah} XAH) and re-run \`npm run lease:extend\`.`
+    );
+  }
+
+  console.log('========================================================================');
+  console.log(`  SUPERDEX — In-Place Evernode Lease Extension (+${addMoments} moments / +${(addMoments / 24).toFixed(1)} days)`);
+  console.log('========================================================================');
+  console.log(`  Cluster ID      : ${cluster.clusterId || 'superdex'}`);
+  console.log(`  Validators      : ${nodes.length} hosts (${clusterBurnPerMoment.toFixed(5)} EVR/hr total)`);
+  console.log(`  Operator Wallet : ${wallets.tenant.address} (${xahTenant.lineBalanceStr} EVR | ${xahTenant.balance.toFixed(4)} XAH)`);
+  if (addMoments < requestedMoments) {
+    console.log(`  [Notice] Wallet EVR covers +${addMoments}/${requestedMoments} moments right now; extending all ${nodes.length} hosts evenly by +${addMoments}h.`);
+  }
+
+  const evernode = loadEvernodeClient();
+  await evernode.Defaults.useNetwork('mainnet');
+  const xrplApi = new evernode.XrplApi(XAHAU_WSS_URL, { autoReconnect: false });
+  await xrplApi.connect();
+  evernode.Defaults.set({ rippledServer: XAHAU_WSS_URL, xrplApi, useCentralizedRegistry: true });
+  const tenant = new evernode.TenantClient(wallets.tenant.address, wallets.tenant.seed, { xrplApi });
+
+  try {
+    await tenant.connect();
+    await tenant.prepareAccount();
+    for (const n of nodes) {
+      const ext = await safeExtendLease(tenant, n.hostAddress, addMoments, Number(n.leaseAmountEvr || 0.001), n.uriTokenId);
+      n.expiryMoment = Number(ext.expiryMoment);
+      n.expiryTimestampMs = momentToUnixTimestampMs(n.expiryMoment);
+      console.log(`  [extend OK] ${n.domain} -> Moment #${n.expiryMoment} (shutoff ${new Date(n.expiryTimestampMs).toISOString()})`);
+    }
+  } finally {
+    await tenant.disconnect().catch(() => {});
+    await xrplApi.disconnect().catch(() => {});
+  }
+
+  const minExpiryMoment = Math.min(...nodes.map((n) => Number(n.expiryMoment || 0)).filter((m) => m > 0));
+  const minExpiryTimestampMs = momentToUnixTimestampMs(minExpiryMoment);
+  cluster.cumulativeEvrSpent = Number((Number(cluster.cumulativeEvrSpent || 0) + addMoments * clusterBurnPerMoment).toFixed(6));
+  cluster.lastExtendedAt = new Date().toISOString();
+  cluster.minExpiryMoment = minExpiryMoment;
+  cluster.shutoffTimestampMs = minExpiryTimestampMs;
+  writeJsonAtomic(clusterFile, cluster, 0o600);
+
+  if (wallets.hpOwner?.rawPrivHex && cluster.discoveryBeacon?.published !== false) {
+    await publishXahauClusterDiscoveryBeacon({
+      cluster,
+      ownerKeys: wallets.hpOwner,
+      tenantWallet: wallets.tenant,
+      rpcUrl: XAHAU_RPC_URL,
+      expiresAtMs: Math.max(Date.now() + 24 * 3600_000, minExpiryTimestampMs || (Date.now() + 14 * 86400_000)),
+    }).catch(() => {});
+  }
+
+  console.log(`  [COMPLETE] All ${nodes.length} validators extended by +${addMoments}h -> Shutoff: ${new Date(minExpiryTimestampMs).toUTCString()} (Moment #${minExpiryMoment})`);
+  return {
+    ok: true,
+    addedMoments: addMoments,
+    minExpiryMoment,
+    minExpiryTimestampMs,
+    nodes,
+  };
+}
+
 async function spinupEvernode({
   replicas = null,
   quorumProfile = 'production',
-  moments = 2,
+  moments = DEFAULT_LEASE_MOMENTS,
+  days = null,
   feeBps = 25,
   domain = null,
   cloudflareToken = process.env.CLOUDFLARE_API_TOKEN || null,
@@ -1960,6 +2433,10 @@ async function spinupEvernode({
   solverOnly = false,
   teardown = false,
   federationPeers = [],
+  privateCluster = process.env.SUPERDEX_PRIVATE_CLUSTER === '1',
+  forceLocalSolver = false,
+  soloSolver = false,
+  autoRenew = true,
   solverIntervalMs = 12000,
   minEvrTarget = 0.055,
 } = {}) {
@@ -1984,12 +2461,16 @@ async function spinupEvernode({
   const targetClusterSize = resolvedQuorum.clusterSize;
   const targetQuorum = resolvedQuorum.quorumThreshold;
   const targetThresholdPct = resolvedQuorum.hpThresholdPct;
-  const targetMoments = Math.max(1, Math.min(12, Number(moments || 2)));
+  const requestedMoments = days != null && Number.isFinite(Number(days)) && Number(days) > 0
+    ? Math.round(Number(days) * 24)
+    : Number(moments || DEFAULT_LEASE_MOMENTS);
+  const targetMoments = Math.max(1, Math.min(MAX_LEASE_MOMENTS, requestedMoments));
   const customDomain = domain ? normalizeAndValidateCustomDomain(domain) : null;
 
   console.log('========================================================================');
   console.log('  SUPERDEX — All-in-One Evernode Mainnet Spin-Up (Zero-Prefund + UI)');
   console.log(`  Quorum Profile: ${resolvedQuorum.label}`);
+  console.log(`  Lease Duration: ${targetMoments} moments (~${(targetMoments / 24).toFixed(1)} days | 1 moment = 1 hr)`);
   if (customDomain) {
     console.log(`  Cluster Domain: https://${customDomain}/ (--domain--${customDomain} round-robin)`);
   }
@@ -2025,14 +2506,19 @@ async function spinupEvernode({
     console.log(`[Phase 0] Verified DNS TXT authorization for ${customDomain} (INSTANCE_PUBKEY matched).`);
   }
   const minRequiredXah = Number((1.0 + 0.2 * (1 + targetClusterSize) + 0.05).toFixed(4));
-  const recommendedXah = Math.max(4, Math.ceil(minRequiredXah + 2));
   let xahTenant = await queryXrplAccount(XAHAU_RPC_URL, wallets.tenant.address, { peer: EVR_ISSUER, currency: 'EVR' });
+  const estEvrForTarget = Number((targetClusterSize * targetMoments * 0.00115 + 0.15).toFixed(4));
+  const recommendedXah = Math.max(
+    6,
+    Math.ceil(minRequiredXah + 1.6 + Math.max(0, estEvrForTarget - xahTenant.lineBalance) * 5.5)
+  );
 
   if (created || !xahTenant.exists || xahTenant.balance < minRequiredXah) {
     console.log('\n[Setup Required] Fund your single Xahau Mainnet operator address:');
     console.log(`  Xahau Mainnet Address : ${wallets.tenant.address}`);
     console.log(`  Current Balance       : ${xahTenant.balance.toFixed(6)} XAH | ${xahTenant.lineBalanceStr} EVR`);
-    console.log(`  Minimum Required      : >= ${minRequiredXah} XAH (recommended: ${recommendedXah} XAH for ${targetQuorum}-of-${targetClusterSize}; EVR is bought automatically on Xahau DEX)`);
+    console.log(`  Default Lease Target  : ${targetMoments} moments (${(targetMoments / 24).toFixed(1)} days — customize with --days <N> or --moments <H>)`);
+    console.log(`  Minimum Required      : >= ${minRequiredXah} XAH (recommended: ~${recommendedXah} XAH or ${Math.ceil(minRequiredXah + 2)} XAH + ${Math.ceil(estEvrForTarget)} EVR for ${(targetMoments / 24).toFixed(0)} full days across ${targetClusterSize} hosts; EVR is bought automatically on Xahau DEX)`);
     console.log(`  Zero Vault Pre-Fund   : BTC, XMR, SOL, ADA, XRP, XLM, LTC, ALGO, NEAR, ZEC & DASH require $0 pre-funded vaults!`);
     console.log('\nOnce funded, re-run:');
     console.log('  npm run up -- --mode evernode\n');
@@ -2232,15 +2718,14 @@ async function spinupEvernode({
     ...(xlmBootstrapActive ? { XLM: wallets.vaultBootstrap.XLM.address } : {}),
   };
 
-  // Auto-buy EVR on Xahau Mainnet Native DEX if needed while preserving XLS-55d Remit XAH headroom
-  const targetEvr = Math.max(Number(minEvrTarget || 0.055), Number((targetClusterSize * targetMoments * 0.0055).toFixed(4)));
-  const reserveFloorXah = 1.0 + 0.2 * (1 + targetClusterSize);
-  const freeXah = Math.max(0, xahTenant.balance - reserveFloorXah - 0.02);
-  const minLeaseEvr = Math.max(0.015, targetClusterSize * targetMoments * 0.003);
-  if ((xahTenant.lineBalance < minLeaseEvr && freeXah > 0.05) || (xahTenant.lineBalance < targetEvr && freeXah > 1.85)) {
-    const deficitEvr = Number(Math.min(targetEvr - xahTenant.lineBalance, Math.max(0.004, (freeXah * 0.22) / 5.0)).toFixed(6));
+  // Auto-buy EVR on Xahau Mainnet Native DEX if needed while preserving Xahau URIToken & tx reserves
+  const targetEvr = Math.max(Number(minEvrTarget || 0.055), Number((targetClusterSize * targetMoments * 0.0012 + 0.15).toFixed(4)));
+  const reserveFloorXah = 1.0 + 0.2 * (1 + targetClusterSize) + 0.25;
+  const freeXah = Math.max(0, xahTenant.balance - reserveFloorXah);
+  if (xahTenant.lineBalance < targetEvr && freeXah > 0.08) {
+    const deficitEvr = Number(Math.min(targetEvr - xahTenant.lineBalance, Math.max(0.004, (freeXah * 0.85) / 5.2)).toFixed(6));
     if (deficitEvr >= 0.001) {
-      const maxXahDrops = String(Math.floor(Math.min(freeXah * 0.45, deficitEvr * 6.5) * 1e6));
+      const maxXahDrops = String(Math.floor(Math.min(freeXah * 0.90, deficitEvr * 6.5) * 1e6));
       console.log(`[Phase 0] Buying ${deficitEvr} EVR on Xahau Mainnet Native DEX (max ${(Number(maxXahDrops) / 1e6).toFixed(4)} XAH)...`);
       const buyEvrTx = buildXrplOfferCreate({
         account: wallets.tenant.address,
@@ -2405,7 +2890,7 @@ async function spinupEvernode({
     );
   }
 
-  const maxLeasePerHost = Math.max(0.001, Math.min(0.01, xahTenant.lineBalance / targetMoments));
+  const maxLeasePerHost = Math.max(0.0015, Math.min(0.01, xahTenant.lineBalance / Math.min(targetMoments, 24)));
   const affordable = enrichedHosts.filter(
     (h) =>
       h.openOffers > 0 &&
@@ -2586,9 +3071,9 @@ async function spinupEvernode({
       }
 
       const singleMomentEvr = Number(host.leaseEvr || 0);
-      const committedExtendEvr = (targetMoments - 1) * nodes.reduce((sum, n) => sum + Number(n.leaseAmountEvr || 0), 0);
-      const remainingEvrBudget = Number(xahTenant.lineBalance || 0) - cumulativeEvrSpent - committedExtendEvr;
-      if (Number(xahTenant.lineBalance || 0) > 0 && singleMomentEvr * targetMoments > remainingEvrBudget + 1e-9) continue;
+      const remainingSlotsAfterThis = Math.max(0, targetClusterSize - nodes.length - 1);
+      const remainingAcquireEvr = Number(xahTenant.lineBalance || 0) - cumulativeEvrSpent;
+      if (Number(xahTenant.lineBalance || 0) > 0 && singleMomentEvr + remainingSlotsAfterThis * 0.0001 > remainingAcquireEvr + 1e-9) continue;
 
       const deployImage = buildSafeEnclaveImageRef({
         baseImage: 'evernode/sashimono:hp.0.6.5-beta-ubt.20.04-njs.20',
@@ -2671,6 +3156,7 @@ async function spinupEvernode({
         evrPanelVersion: host.evrPanelVersion,
         image: deployImage,
         leaseAmountEvr: singleMomentEvr,
+        expiryMoment: currentEvernodeMoment() + 1,
         uriTokenId: inst.name,
         nodePublicKey: String(inst.pubkey || '').toLowerCase(),
         userPort: Number(inst.user_port),
@@ -2762,14 +3248,33 @@ async function spinupEvernode({
     }
 
     if (targetMoments > 1) {
-      console.log(`  Extending all ${nodes.length} leases by +${targetMoments - 1} moment(s)...`);
-      for (const n of nodes) {
-        const ext = await safeExtendLease(tenant, n.hostAddress, targetMoments - 1, n.leaseAmountEvr, n.uriTokenId);
-        cumulativeEvrSpent += (targetMoments - 1) * n.leaseAmountEvr;
-        n.expiryMoment = Number(ext.expiryMoment);
-        console.log(`    [extend] ${n.domain} -> expiryMoment=${n.expiryMoment}`);
+      xahTenant = await queryXrplAccount(XAHAU_RPC_URL, wallets.tenant.address, { peer: EVR_ISSUER, currency: 'EVR' });
+      const clusterBurnPerMoment = nodes.reduce((sum, n) => sum + Number(n.leaseAmountEvr || 0), 0);
+      const wantedExtra = targetMoments - 1;
+      const affordableExtra = clusterBurnPerMoment > 0
+        ? Math.floor((xahTenant.lineBalance * 0.995) / clusterBurnPerMoment)
+        : wantedExtra;
+      const actualExtra = Math.max(0, Math.min(wantedExtra, affordableExtra));
+      if (actualExtra > 0) {
+        console.log(`  Extending all ${nodes.length} leases by +${actualExtra} moment(s) (~${((actualExtra + 1) / 24).toFixed(1)} days total)...`);
+        for (const n of nodes) {
+          const ext = await safeExtendLease(tenant, n.hostAddress, actualExtra, n.leaseAmountEvr, n.uriTokenId);
+          cumulativeEvrSpent += actualExtra * n.leaseAmountEvr;
+          n.expiryMoment = Number(ext.expiryMoment);
+          n.expiryTimestampMs = momentToUnixTimestampMs(n.expiryMoment);
+          console.log(`    [extend] ${n.domain} -> Moment #${n.expiryMoment} (shutoff ${new Date(n.expiryTimestampMs).toISOString()})`);
+        }
+        saveCluster();
       }
-      saveCluster();
+      if (actualExtra < wantedExtra) {
+        const missingMoments = wantedExtra - actualExtra;
+        const missingEvr = Number((missingMoments * clusterBurnPerMoment).toFixed(4));
+        const minExp = Math.min(...nodes.map((n) => Number(n.expiryMoment || 0)).filter((m) => m > 0));
+        console.log(
+          `  [Lease Runway Notice] Wallet EVR funded ${actualExtra + 1}/${targetMoments} moments (~${((actualExtra + 1) / 24).toFixed(1)} days; shutoff ${new Date(momentToUnixTimestampMs(minExp)).toUTCString()}). ` +
+          `Send ~${missingEvr} EVR (or ~${Math.ceil(missingEvr * 5.5)} XAH) to ${wallets.tenant.address} and run \`npm run lease:extend\` to add +14 days without redeploying.`
+        );
+      }
     }
 
     if (customDomain) {
@@ -2824,6 +3329,8 @@ async function spinupEvernode({
     mode: 'evernode',
     hostedOnEvernode: true,
     clusterId,
+    operatorAddress: wallets.tenant.address,
+    targetLeaseMoments: targetMoments,
     customDomain: customDomain || null,
     publicUrl: customDomain ? `https://${customDomain}/` : `${nodes[0].webUrl}/`,
     quorumThreshold: targetQuorum,
@@ -2831,6 +3338,9 @@ async function spinupEvernode({
     vaultAddresses: { ...configuredVaultAccounts },
     nodes: nodes.map((n) => ({
       index: n.index,
+      hostAddress: n.hostAddress,
+      uriTokenId: n.uriTokenId,
+      leaseAmountEvr: n.leaseAmountEvr,
       domain: n.domain,
       asn: n.asn,
       country: n.country,
@@ -2838,6 +3348,7 @@ async function spinupEvernode({
       wsUrl: n.wsUrl,
       webUrl: n.webUrl,
       expiryMoment: n.expiryMoment,
+      expiryTimestampMs: n.expiryMoment ? momentToUnixTimestampMs(n.expiryMoment) : null,
     })),
     operatorTokenSha256,
   };
@@ -3087,9 +3598,52 @@ async function spinupEvernode({
     }
   }
 
+  const minLeaseExpiryMoment = Math.min(...nodes.map((n) => Number(n.expiryMoment || 0)).filter((m) => m > 0));
+  const minLeaseExpiryMs = Number.isFinite(minLeaseExpiryMoment) && minLeaseExpiryMoment > 0
+    ? momentToUnixTimestampMs(minLeaseExpiryMoment)
+    : (Date.now() + 24 * 3600_000);
+
+  let discoveryBeacon = null;
+  if (!privateCluster) {
+    try {
+      const beaconRes = await publishXahauClusterDiscoveryBeacon({
+        cluster: {
+          clusterId,
+          customDomain: customDomain || null,
+          quorumThreshold: targetQuorum,
+          quorumSize: targetClusterSize,
+          feeBps: Number(feeBps || 25),
+          codeHash: bundle.codeHash,
+          nodes,
+        },
+        ownerKeys,
+        tenantWallet: wallets.tenant,
+        rpcUrl: XAHAU_RPC_URL,
+        expiresAtMs: Math.max(Date.now() + 24 * 3600_000, minLeaseExpiryMs),
+      });
+      if (beaconRes.ok) {
+        discoveryBeacon = {
+          published: true,
+          txHash: beaconRes.txHash,
+          beaconAccount: beaconRes.beaconAccount,
+          destTag: beaconRes.destTag,
+          webUrls: beaconRes.webUrls,
+        };
+        console.log(`  [OK] Xahau On-Chain Discovery Beacon published (tx=${beaconRes.txHash}, tag=${beaconRes.destTag}) — Federated Solvers auto-discover your cluster!`);
+      }
+    } catch (err) {
+      console.warn(`  [WARN] Xahau Discovery Beacon skipped (non-fatal): ${err?.message || err}`);
+    }
+  }
+
   const savedCluster = saveCluster({
     codeHash: bundle.codeHash,
     clusterLocked: true,
+    feeBps: Number(feeBps || 25),
+    operatorAddress: wallets.tenant.address,
+    minExpiryMoment: Number.isFinite(minLeaseExpiryMoment) ? minLeaseExpiryMoment : null,
+    shutoffTimestampMs: minLeaseExpiryMs,
+    discoveryBeacon,
     xmrVaultPrimary: finalStatuses[0].vaultAddresses.XMR,
     vaultAddresses: finalStatuses[0].vaultAddresses,
     vaultCustody,
@@ -3135,8 +3689,18 @@ async function spinupEvernode({
     return savedCluster;
   }
 
-  // 4. Launch Built-In Autonomous Zero-Prefund JIT Liquidity Aggregator & Federated Solver
-  return runAutonomousJitSolver({ cluster: savedCluster, wallets, mainnetCfg, feeBps, solverIntervalMs, federationPeers });
+  // 4. Launch Built-In Zero-Float Relay Mode (or Active Federated Solver if wallets are funded)
+  return runAutonomousJitSolver({
+    cluster: savedCluster,
+    wallets,
+    mainnetCfg,
+    feeBps,
+    solverIntervalMs,
+    federationPeers,
+    forceLocalSolver,
+    soloSolver,
+    autoRenew,
+  });
 }
 
 if (require.main === module) {
@@ -3144,13 +3708,18 @@ if (require.main === module) {
   const opts = {
     replicas: null,
     quorumProfile: 'production',
-    moments: 2,
+    moments: DEFAULT_LEASE_MOMENTS,
+    days: null,
     feeBps: 25,
     domain: null,
     cloudflareToken: process.env.CLOUDFLARE_API_TOKEN || null,
     cloudflareZoneId: process.env.CLOUDFLARE_ZONE_ID || null,
     skipDnsCheck: argv.includes('--skip-dns-check'),
     showOperatorToken: argv.includes('--show-operator-token'),
+    privateCluster: argv.includes('--private-cluster') || process.env.SUPERDEX_PRIVATE_CLUSTER === '1',
+    forceLocalSolver: argv.includes('--force-local-solver'),
+    soloSolver: argv.includes('--solo-solver'),
+    autoRenew: !argv.includes('--no-auto-renew'),
     federationPeers: [],
     deployOnly: argv.includes('--deploy-only'),
     solverOnly: argv.includes('--solver-only'),
@@ -3159,6 +3728,7 @@ if (require.main === module) {
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--replicas' && argv[i + 1]) opts.replicas = Number(argv[++i]);
     else if (argv[i] === '--quorum-profile' && argv[i + 1]) opts.quorumProfile = String(argv[++i]).trim().toLowerCase();
+    else if (argv[i] === '--days' && argv[i + 1]) opts.days = Number(argv[++i]);
     else if (argv[i] === '--moments' && argv[i + 1]) opts.moments = Number(argv[++i]);
     else if (argv[i] === '--fee-bps' && argv[i + 1]) opts.feeBps = Number(argv[++i]);
     else if (argv[i] === '--domain' && argv[i + 1]) opts.domain = String(argv[++i]).trim();
@@ -3176,6 +3746,12 @@ if (require.main === module) {
 }
 
 module.exports = {
+  DEFAULT_LEASE_MOMENTS,
+  MAX_LEASE_MOMENTS,
+  EVERNODE_MOMENT_BASE_IDX,
+  EVERNODE_MOMENT_SIZE_SEC,
+  momentToUnixTimestampMs,
+  currentEvernodeMoment,
   QUORUM_PROFILES,
   DEFAULT_KNOWN_BROKEN_DOMAINS,
   resolveQuorumProfile,
@@ -3188,10 +3764,14 @@ module.exports = {
   handlePostLeaseVerificationResult,
   canSelectHostForDiversity,
   spinupEvernode,
+  extendActiveClusterLeases,
   retireOperatorXahauVault,
   retireAndVerifyAllApplicableVaults,
   rotateRetiredVaultBootstrapIfNeeded,
+  inspectSolverSpendableFloat,
+  publishXahauClusterDiscoveryBeacon,
   runAutonomousJitSolver,
+  runStandaloneFederatedSolver,
   teardownActiveCluster,
   ensureAllChainWallets,
   loadOrCreateOperatorToken,

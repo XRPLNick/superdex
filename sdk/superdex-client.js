@@ -17,6 +17,47 @@ const { ed25519 } = require('@noble/curves/ed25519.js');
 const { keccak_256 } = require('@noble/hashes/sha3.js');
 
 const SUPPORTED_CHAINS = ['BTC', 'LTC', 'XMR', 'ZEC', 'DASH', 'SOL', 'ALGO', 'NEAR', 'ADA', 'XRP', 'XAH', 'XLM'];
+const VALID_EXECUTION_MODES = new Set(['rfq_vault', 'native_l1_dex', 'passthrough_upstream']);
+
+/**
+ * Browser-safe (zero Node built-ins) L1 address syntax validator across all 12 chains.
+ * Used for both destination & refund address validation and pass-through deposit verification.
+ */
+function isValidChainAddress(chain, address) {
+  const c = String(chain || '').trim().toUpperCase();
+  const s = String(address || '').trim();
+  if (!c || !s || s.length < 2 || s.length > 140) return false;
+  if (c === 'XMR') return isValidMoneroAddress(s);
+  if (c === 'XRP' || c === 'XAH') return /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(s);
+  if (c === 'BTC') {
+    return /^(bc1|tb1|bcrt1)[02-9ac-hj-np-z]{25,87}$/i.test(s) || /^[13mn2][1-9A-HJ-NP-Za-km-z]{25,34}$/.test(s);
+  }
+  if (c === 'LTC') {
+    return /^(ltc1|tltc1|rltc1)[02-9ac-hj-np-z]{25,87}$/i.test(s) || /^[LM3][1-9A-HJ-NP-Za-km-z]{25,34}$/.test(s);
+  }
+  if (c === 'ZEC') {
+    return /^(t1|t3)[1-9A-HJ-NP-Za-km-z]{33}$/.test(s) || /^(u1|zs1)[02-9ac-hj-np-z]{40,130}$/i.test(s);
+  }
+  if (c === 'DASH') {
+    return /^[X7y][1-9A-HJ-NP-Za-km-z]{33}$/.test(s);
+  }
+  if (c === 'SOL') {
+    return /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s);
+  }
+  if (c === 'ADA') {
+    return /^(addr1|addr_test1)[02-9ac-hj-np-z]{40,120}$/i.test(s);
+  }
+  if (c === 'XLM') {
+    return /^G[A-Z2-7]{55}$/.test(s);
+  }
+  if (c === 'ALGO') {
+    return /^[A-Z2-7]{58}$/.test(s);
+  }
+  if (c === 'NEAR') {
+    return /^[0-9a-f]{64}$/.test(s) || /^(?=.{2,64}$)[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?)*$/.test(s);
+  }
+  return false;
+}
 
 const XMR_B58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 const XMR_DECODED_BLOCK_SIZES = { 0: 0, 2: 1, 3: 2, 5: 3, 6: 4, 7: 5, 9: 6, 10: 7, 11: 8 };
@@ -437,6 +478,28 @@ function signExecutableSolverQuote(params, secretKeyHex) {
     issuedAtMs: Math.floor(issuedAtMs),
     expiresAtMs: Math.floor(expiresAtMs),
   };
+  if (params.executionMode !== undefined && params.executionMode !== null) {
+    const mode = String(params.executionMode).trim();
+    if (!VALID_EXECUTION_MODES.has(mode)) {
+      throw new Error(`Invalid quote executionMode: ${mode}`);
+    }
+    payload.executionMode = mode;
+  }
+  if (params.depositAddress !== undefined && params.depositAddress !== null && String(params.depositAddress).trim() !== '') {
+    payload.depositAddress = String(params.depositAddress).trim().slice(0, 160);
+  }
+  if (params.depositMemo !== undefined && params.depositMemo !== null && String(params.depositMemo).trim() !== '') {
+    payload.depositMemo = String(params.depositMemo).trim().slice(0, 256);
+  }
+  if (params.boundDestAddr !== undefined && params.boundDestAddr !== null && String(params.boundDestAddr).trim() !== '') {
+    payload.boundDestAddr = String(params.boundDestAddr).trim().slice(0, 160);
+  }
+  if (params.boundRefundAddr !== undefined && params.boundRefundAddr !== null && String(params.boundRefundAddr).trim() !== '') {
+    payload.boundRefundAddr = String(params.boundRefundAddr).trim().slice(0, 160);
+  }
+  if (params.jupiterQuote && typeof params.jupiterQuote === 'object' && !Array.isArray(params.jupiterQuote)) {
+    payload.jupiterQuote = params.jupiterQuote;
+  }
 
   return signSuperDexAction(payload, secretKeyHex);
 }
@@ -458,6 +521,8 @@ function verifyExecutableSolverQuote(
     expectedOutputAsset = null,
     expectedAmountInAtomic = null,
     expectedActivateXahAccount = null,
+    expectedDestAddr = null,
+    requireDepositAddress = false,
   } = {}
 ) {
   try {
@@ -529,6 +594,23 @@ function verifyExecutableSolverQuote(
       }
     }
 
+    const executionMode = signedQuote.executionMode ? String(signedQuote.executionMode).trim() : 'rfq_vault';
+    if (!VALID_EXECUTION_MODES.has(executionMode)) {
+      return { ok: false, error: 'invalid_execution_mode' };
+    }
+    if (expectedDestAddr && signedQuote.boundDestAddr) {
+      if (String(signedQuote.boundDestAddr).trim() !== String(expectedDestAddr).trim()) {
+        return { ok: false, error: 'dest_addr_mismatch' };
+      }
+    }
+    if (requireDepositAddress && executionMode === 'passthrough_upstream') {
+      const inAssetKey = String(signedQuote.inputAsset || '').toUpperCase();
+      const inChain = SUPERDEX_COMPLIANT_CATALOG[inAssetKey]?.chain || inAssetKey.replace(/^USDC_|^EURC_/, '');
+      if (!signedQuote.depositAddress || !isValidChainAddress(inChain, signedQuote.depositAddress)) {
+        return { ok: false, error: 'invalid_passthrough_deposit_address' };
+      }
+    }
+
     if (!verifySuperDexAction(signedQuote)) {
       return { ok: false, error: 'invalid_ed25519_signature' };
     }
@@ -538,9 +620,14 @@ function verifyExecutableSolverQuote(
       quoteId,
       solverId: expectedId,
       publicKeyHex: pubHex,
+      executionMode,
       guaranteedOutAtomic: guaranteedOutBig.toString(),
       venue: String(signedQuote.venue || 'direct_l1_solver'),
       route: Array.isArray(signedQuote.route) ? signedQuote.route : [signedQuote.inputAsset, signedQuote.outputAsset],
+      depositAddress: signedQuote.depositAddress || null,
+      depositMemo: signedQuote.depositMemo ?? null,
+      boundDestAddr: signedQuote.boundDestAddr || null,
+      boundRefundAddr: signedQuote.boundRefundAddr || null,
       expiresAtMs,
       remainingMs: Math.max(0, expiresAtMs - refNow),
     };
@@ -1249,6 +1336,7 @@ class SuperDexQuorumClient {
 
 module.exports = {
   SUPPORTED_CHAINS,
+  VALID_EXECUTION_MODES,
   SUPERDEX_COMPLIANT_CATALOG,
   canonicalStringify,
   bytesToHex,
@@ -1267,5 +1355,6 @@ module.exports = {
   buildRfqFillMemo,
   buildL1DepositUri,
   isValidMoneroAddress,
+  isValidChainAddress,
   SuperDexQuorumClient,
 };
