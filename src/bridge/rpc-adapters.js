@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
 const https = require('https');
+const net = require('net');
 const path = require('path');
 
 const { canonicalStringify } = require('../core/superdex');
@@ -73,19 +74,26 @@ const {
   signMoneroFrostClsagOverNpl,
   collectMultiSignOverNpl,
 } = require('./npl-bus');
+const { loadEnclaveKek } = require('../crypto/enclave');
 
 // ---------------------------------------------------------------------------
 // Minimal Outbound HTTP/HTTPS Client Helper (Zero Servers, Zero Dependencies)
 // ---------------------------------------------------------------------------
-function httpRequest(urlStr, { method = 'GET', headers = {}, body = null, timeoutMs = 5000 } = {}) {
+function httpRequest(urlStr, { method = 'GET', headers = {}, body = null, timeoutMs = 5000, family = undefined } = {}) {
   return new Promise((resolve, reject) => {
     const u = new URL(urlStr);
     const transport = u.protocol === 'https:' ? https : http;
     const reqHeaders = { ...headers };
+    if (!reqHeaders['User-Agent'] && !reqHeaders['user-agent']) {
+      reqHeaders['User-Agent'] = 'SuperDex-Validator/1.0';
+    }
     const payload = body !== null && body !== undefined
       ? (Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8'))
       : null;
     if (payload) reqHeaders['Content-Length'] = payload.length;
+
+    const cleanHost = String(u.hostname || '').replace(/^\[|\]$/g, '');
+    const resolvedFamily = family !== undefined ? family : (net.isIP(cleanHost) ? undefined : 4);
 
     const req = transport.request(
       {
@@ -96,6 +104,7 @@ function httpRequest(urlStr, { method = 'GET', headers = {}, body = null, timeou
         method,
         headers: reqHeaders,
         timeout: timeoutMs,
+        ...(resolvedFamily ? { family: resolvedFamily } : {}),
       },
       (res) => {
         const chunks = [];
@@ -613,15 +622,21 @@ class XrplRpcAdapter {
   async rpc(method, paramsObj) {
     const headers = { 'Content-Type': 'application/json' };
     const body = JSON.stringify({ method, params: [paramsObj] });
+    const perUrlTimeout = Math.min(this.timeoutMs, 3500);
     let lastErr = null;
-    for (const url of this.urls) {
+    for (let i = 0; i < this.urls.length; i++) {
+      const url = this.urls[i];
       try {
-        const res = await httpRequest(url, { method: 'POST', headers, body, timeoutMs: this.timeoutMs });
+        const res = await httpRequest(url, { method: 'POST', headers, body, timeoutMs: perUrlTimeout });
         const parsed = JSON.parse(res.text);
         const result = parsed.result || parsed;
         if (result.status === 'error') {
           lastErr = new Error(`XRPL/Xahau ${method} error: ${result.error_message || result.error}`);
           continue;
+        }
+        if (i > 0) {
+          this.urls = [url, ...this.urls.filter((u) => u !== url)];
+          this.rpcUrl = url;
         }
         return result;
       } catch (err) {
@@ -1928,7 +1943,9 @@ class MoneroDaemonRpcAdapter {
     });
     this.cacheFile = indexFilePath;
     this.startHeight = startHeight;
-    this.maxBlocksPerRound = Number(maxBlocksPerRound || 20);
+    this.maxBlocksPerRound = maxBlocksPerRound !== undefined && maxBlocksPerRound !== null
+      ? Math.max(0, Number(maxBlocksPerRound))
+      : 20;
     this.verifyQuorumSources = Boolean(verifyQuorumSources);
     this.timeoutMs = timeoutMs;
     this.state = {
@@ -1990,6 +2007,7 @@ class MoneroDaemonRpcAdapter {
   }
 
   async syncAndObserve(knownSelfChangeKeys = new Set()) {
+    if (this.maxBlocksPerRound <= 0) return [];
     const info = await this._jsonRpc('get_info', {});
     const tipHeight = Number(info?.height ?? 0) - 1; // monerod height = count of blocks (top block index is height - 1)
     if (!Number.isInteger(tipHeight) || tipHeight < 0) return [];
@@ -2550,7 +2568,7 @@ class SuperDexLiveBridge {
         viewPrivKeyHex: this.keys.xmrViewPrivHex,
         maxSubaddrMinor: Number(config?.xmrSubaddressPoolSize ?? 128),
         indexFilePath: path.join(this.cacheDir, 'xmr-monerod-cache.json'),
-        timeoutMs: Math.max(this.timeoutMs, 6000),
+        timeoutMs: Number(this.rpcConfig.xmr?.timeoutMs ?? Math.max(this.timeoutMs, 6000)),
       });
     }
   }
@@ -2584,6 +2602,19 @@ class SuperDexLiveBridge {
       (targetUnlLen > 1 && broker.members.length < targetUnlLen)
     ) {
       return { vaultInit: null, nplObservationMessages: [], frostBlamedNodes: [] };
+    }
+
+    if (config?.safeEnclave?.requireKek) {
+      let kekCheck = null;
+      try {
+        kekCheck = loadEnclaveKek({ ...config.safeEnclave, requireKek: false });
+      } catch {
+        kekCheck = null;
+      }
+      if (!kekCheck) {
+        return { vaultInit: null, nplObservationMessages: [], frostBlamedNodes: [], enclaveLocked: true };
+      }
+      kekCheck.fill(0);
     }
 
     const keys = await ensureClusterFrostKeys({
@@ -2633,6 +2664,14 @@ class SuperDexLiveBridge {
     const pollTasks = [];
     const pollEvery = Math.max(1, Number(this.rpcConfig.pollEveryRounds ?? 1));
     const shouldPoll = Number(ctx.lclSeqNo) % pollEvery === 0;
+    const rpcDiag = {
+      lclSeqNo: Number(ctx.lclSeqNo || 0),
+      updatedAtMs: Date.now(),
+      chains: {},
+      directVerify: { pendingCount: 0, verifiedCount: 0, lastError: null },
+    };
+    const safeDiagErr = (err) => String(err?.message || err || 'unknown_error').slice(0, 140);
+
     if (shouldPoll && this.adapters.btc) {
       pollTasks.push(this.adapters.btc.syncAndObserve().then((o) => localObs.push(...o)).catch(() => {}));
     }
@@ -2640,10 +2679,30 @@ class SuperDexLiveBridge {
       pollTasks.push(this.adapters.ltc.syncAndObserve().then((o) => localObs.push(...o)).catch(() => {}));
     }
     if (shouldPoll && this.adapters.xah) {
-      pollTasks.push(this.adapters.xah.observeDeposits().then((o) => localObs.push(...o)).catch(() => {}));
+      pollTasks.push(
+        this.adapters.xah
+          .observeDeposits()
+          .then((o) => {
+            localObs.push(...o);
+            rpcDiag.chains.XAH = { ok: true, lastLedger: this.adapters.xah.lastLedger, obsCount: o.length };
+          })
+          .catch((err) => {
+            rpcDiag.chains.XAH = { ok: false, lastLedger: this.adapters.xah.lastLedger, error: safeDiagErr(err) };
+          })
+      );
     }
     if (shouldPoll && this.adapters.xrp) {
-      pollTasks.push(this.adapters.xrp.observeDeposits().then((o) => localObs.push(...o)).catch(() => {}));
+      pollTasks.push(
+        this.adapters.xrp
+          .observeDeposits()
+          .then((o) => {
+            localObs.push(...o);
+            rpcDiag.chains.XRP = { ok: true, lastLedger: this.adapters.xrp.lastLedger, obsCount: o.length };
+          })
+          .catch((err) => {
+            rpcDiag.chains.XRP = { ok: false, lastLedger: this.adapters.xrp.lastLedger, error: safeDiagErr(err) };
+          })
+      );
     }
     if (shouldPoll && this.adapters.xlm) {
       pollTasks.push(this.adapters.xlm.observeDeposits().then((o) => localObs.push(...o)).catch(() => {}));
@@ -2666,7 +2725,17 @@ class SuperDexLiveBridge {
           .filter((u) => u && u.status === 'awaiting_maturity')
           .map((u) => u.key)
       );
-      pollTasks.push(this.adapters.xmr.syncAndObserve(pendingChangeKeys).then((o) => localObs.push(...o)).catch(() => {}));
+      pollTasks.push(
+        this.adapters.xmr
+          .syncAndObserve(pendingChangeKeys)
+          .then((o) => {
+            localObs.push(...o);
+            rpcDiag.chains.XMR = { ok: true, lastHeight: this.adapters.xmr.state?.lastHeight ?? -1, obsCount: o.length };
+          })
+          .catch((err) => {
+            rpcDiag.chains.XMR = { ok: false, lastHeight: this.adapters.xmr.state?.lastHeight ?? -1, error: safeDiagErr(err) };
+          })
+      );
     }
 
     // Verify submitted JIT RFQ Direct-Delivery claims across ALL 10 L1 chains (tip-invariant canonical observations!)
@@ -2685,6 +2754,7 @@ class SuperDexLiveBridge {
     const pendingDirectClaims = Object.values(state.rfqIntents || {})
       .filter((i) => i && i.status === 'delivery_submitted' && i.deliveryClaim?.txid)
       .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    rpcDiag.directVerify.pendingCount = pendingDirectClaims.length;
     for (const intent of pendingDirectClaims) {
       const adapter = adapterByChain[intent.destChain];
       if (!adapter || typeof adapter.verifyDirectDelivery !== 'function') continue;
@@ -2693,6 +2763,7 @@ class SuperDexLiveBridge {
           .verifyDirectDelivery(intent, config)
           .then((res) => {
             if (res && res.verified === true) {
+              rpcDiag.directVerify.verifiedCount += 1;
               localObs.push({
                 type: 'rfq_delivery_verified',
                 intentId: intent.id,
@@ -2705,10 +2776,22 @@ class SuperDexLiveBridge {
               });
             }
           })
-          .catch(() => {})
+          .catch((err) => {
+            rpcDiag.directVerify.lastError = safeDiagErr(err);
+          })
       );
     }
     await Promise.all(pollTasks);
+
+    try {
+      fs.mkdirSync(this.cacheDir, { recursive: true });
+      const diagFile = path.join(this.cacheDir, 'rpc-diag.json');
+      const tmpDiag = `${diagFile}.${process.pid}.tmp`;
+      fs.writeFileSync(tmpDiag, JSON.stringify(rpcDiag));
+      fs.renameSync(tmpDiag, diagFile);
+    } catch {
+      // non-fatal diagnostic write
+    }
 
     const localBlame = this._consumeLocalPendingBlame();
 

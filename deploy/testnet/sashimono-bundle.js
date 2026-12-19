@@ -205,6 +205,7 @@ function buildSashimonoBundle({
   outDir = null,
   outZipPath = null,
   verifyUnzip = false,
+  keyDirEnv = null,
 } = {}) {
   let fileConfig = {};
   if (configPath) {
@@ -223,7 +224,7 @@ function buildSashimonoBundle({
     bin_path: '/usr/bin/node',
     bin_args: 'index.js',
     environment: {
-      SUPERDEX_KEY_DIR: '/contract/keys',
+      ...(keyDirEnv ? { SUPERDEX_KEY_DIR: keyDirEnv } : {}),
       SUPERDEX_CACHE_DIR: '/contract/cache',
     },
     consensus: {
@@ -245,6 +246,7 @@ function buildSashimonoBundle({
     '#!/bin/sh',
     'set -e',
     'mkdir -p -m 700 /contract/keys /contract/cache',
+    'if [ -d /var/tmp ] && [ -w /var/tmp ]; then mkdir -p -m 700 /var/tmp/superdex-keys || true; fi',
     'exit 0',
     '',
   ].join('\n');

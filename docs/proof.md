@@ -3,6 +3,7 @@
 Every swap, vault master-key retirement, and threshold-signed L1 payout below was executed live on **Monero (`XMR`), Xahau, XRPL (`RLUSD`), Cardano, and Bitcoin Mainnets** by independent BGP-ASN-diverse Evernode HotPocket validator hosts. No private logs are required — every transaction hash below can be verified directly on public L1 block explorers.
 
 Full machine-readable, secret-free JSON receipts:
+- **Cluster #6 (`evrPanel` Safe Enclave 100% Encrypted Key Storage + Zero-Prefund `EVR → XMR` Aggregator Swap Proof):** [`proofs/mainnet-cluster6-enclave-zero-prefund-evr-xmr-proof.json`](../proofs/mainnet-cluster6-enclave-zero-prefund-evr-xmr-proof.json) (`completedAt: 2026-12-18T09:41:07.000Z`)
 - **Cluster #5 (`evrPanel` Safe Enclave + Native Monero `#XMR` `3-of-4` `FROST-CLSAG` + `Bulletproofs+` Proof):** [`proofs/mainnet-cluster5-enclave-monero-frost-clsag-proof.json`](../proofs/mainnet-cluster5-enclave-monero-frost-clsag-proof.json) (`completedAt: 2026-12-18T05:36:28.760Z`)
 - **Cluster #4 (`evrPanel` Safe Enclave + Everlink ILP/STREAM + Native-DEX Keeper Proof):** [`proofs/mainnet-cluster4-enclave-everlink-keeper-proof.json`](../proofs/mainnet-cluster4-enclave-everlink-keeper-proof.json) (`completedAt: 2026-12-18T02:19:13.896Z`)
 - **Cluster #3 (4-Chain Multi-Hop & FROST Proof):** [`proofs/mainnet-4chain-live-swaps-proof.json`](../proofs/mainnet-4chain-live-swaps-proof.json) (`verifiedAt: 2026-12-17T11:42:30.860Z`, total Evernode lease cost `0.003956 EVR`)
@@ -132,3 +133,37 @@ Sealed contract bundle SHA-256 (`codeHash`): `7650c8bf1208597a91a1be996963917fb0
 - **Retired XRPL Vault (`lsfDisableMaster = true`):** [`rPTJpoJ485t1cqWaE24winJLokMwawQpxe`](https://xrpscan.com/account/rPTJpoJ485t1cqWaE24winJLokMwawQpxe) (`SignerListSet` [`AFDC661B…`](https://xrpscan.com/tx/AFDC661B9AF38A8154CDA791BF7FF323F2285175C908911016CE21413184387F) · `asfDisableMaster` [`EE3DFBCC…`](https://xrpscan.com/tx/EE3DFBCC43D8697FFF92B41061DB62D46C17CDB2B6480547027A64BBE96091CB))
 - **Batched `8…` Subaddress Monero Deposit (`0.001 XMR` swap):** [`7f4b738d0a62b91bdabba945e7dd355bf58d5b3c321329acded346c1bad27ff1`](https://xmrchain.net/tx/7f4b738d0a62b91bdabba945e7dd355bf58d5b3c321329acded346c1bad27ff1) (Monero Mainnet block `#3,830,366`, `10/10` confs)
 - **XRPL `3-of-4` MultiSigned `RLUSD` Payout (`0.05 RLUSD`):** [`99CC75C0EA7537D51F612189B37578E6AA2BB5D19F63A052C17631E98BE0B772`](https://xrpscan.com/tx/99CC75C0EA7537D51F612189B37578E6AA2BB5D19F63A052C17631E98BE0B772) (XRPL ledger `#109,064,788`, `3` signers, `tesSUCCESS`)
+
+---
+
+## 6. Cluster #6 — 100% Encrypted Safe Enclave Signing-Key Storage + Zero-Prefund `EVR → XMR` Liquidity Aggregator Swap
+
+Sealed contract bundle SHA-256 (`codeHash`): `ce0389f0ea7dab08867decd19d4c6db0e412e165bed889747f49dd6ad9086f2b` · Full receipt: [`proofs/mainnet-cluster6-enclave-zero-prefund-evr-xmr-proof.json`](../proofs/mainnet-cluster6-enclave-zero-prefund-evr-xmr-proof.json).
+
+### 6a. Safe Enclave Security Controls Remediation (Cluster #5 → Cluster #6)
+
+| Security Control | Cluster #5 | Cluster #6 Live Mainnet | Companion Canaries (`3-Host` & `All-v3.1`) |
+|---|---|---|---|
+| **Threshold signing** | ✅ `3-of-4` | ✅ `2-of-2` RFC 9591 FROST + Private BFT | ✅ `2-of-3` (`67%`) · `2-of-2` (`hpcore:0.6.6`) |
+| **Distributed validator hosts** | ✅ `4/4` ASNs | ✅ `2/2` ASNs (`US AS7018` · `GB AS13037`) | ✅ `3/3` (`AS7018`/`AS13037`/`AS5650`) · `2/2` (`GB`/`CA`) |
+| **Encryption keys present (`kekPresent`)** | ❌ `0/4` | ✅ **`2/2`** (`ram_tmpfs`, per-node CSPRNG 256-bit KEK) | ✅ **`3/3`** · **`2/2`** |
+| **Mandatory key encryption (`requireKek`)** | ❌ `0/4` | ✅ **`2/2`** (fail-closed pre-KEK: `0` plaintext files) | ✅ **`3/3`** · **`2/2`** |
+| **Isolated key volumes (`isolatedKeysVolume`)** | ❌ `0/4` | ✅ **`2/2`** (`vol1:/var → /var/tmp/superdex-keys`) | ✅ **`3/3`** · **`2/2`** |
+| **Encrypted key files (`AES-256-GCM-HKDF-SHA256`)** | ❌ `0/16` | ✅ **`10/10`** (`5/5`/node incl. `xmr-view.json`) | ✅ **`15/15`** · **`10/10`** |
+| **Host AppArmor + Yama `ptrace_scope=3` attestation** | N/A | ✅ Verified on `evrPanel v3.1` (`evernode4.zerp.network`) | ✅ `2/2` (`evernode4.zerp.network` + `takeme1.runonevernode.cloud`) |
+| **Hardware TEE silicon (`AMD SEV-SNP` / `Intel TDX`)** | ❌ | ❌ `0/2` (`tee.supported=false, type="none"` — honest VPS hardware bound) | ❌ `0/3` · `0/2` (`tee.supported=false`) |
+
+- **Cluster #6 Active Validators:**
+  - `evernode4.sbnodes.org` (`AS7018`, `US`, `evrPanel 2.996e`, `acquire`: [`2719E029…`](https://xahauexplorer.com/en/tx/2719E02929DC77293575F632C9ACA18E740027AE20ED1B97C580DBF80A2D5FB3), `extend`: [`64E6484A…`](https://xahauexplorer.com/en/tx/64E6484AE5A7B5C7ED64135A93A433E9E028F417890634955F474CE9A0690888), `5/5` sealed on `/var:ext4`)
+  - `evernode4.zerp.network` (`AS13037`, `GB`, `evrPanel 3.1`, `hostHardeningVerified = true`, `acquire`: [`9AB64D11…`](https://xahauexplorer.com/en/tx/9AB64D11C848E99F5A3FEDCA53296AFC29F23C74E6FB2ACECB2B632281E6B599), `extend`: [`10729E20…`](https://xahauexplorer.com/en/tx/10729E2050E017EC1CDBBA2E01F38A2FE305962C78DCF687733D2489EBE30F96), `5/5` sealed on `/var:ext4`)
+- **Companion `3-Host` `2-of-3` (`15/15` Sealed) Mainnet Canary:** [`5887A5EE…`](https://xahauexplorer.com/en/tx/5887A5EEF4221ED66670077D04F4FFD177F1DB6C2F54E996AF657C260A1D5535) (`evernode4.sbnodes.org`) · [`840A6E6B…`](https://xahauexplorer.com/en/tx/840A6E6B4181ED7BF75EC5B24EA76A6C41F2A3488D3ACD710F268E037F50E136) (`evernode4.zerp.network` `v3.1`) · [`428CA91B…`](https://xahauexplorer.com/en/tx/428CA91BC83C1F497DA6DC57FAF6ECF0991C1EC6B8DA7BFAF89B735EC37CBA16) (`evernode8.infoevernode.xyz`)
+- **Companion `2/2` All-`evrPanel v3.1` (`hpcore:0.6.6`, `10/10` Sealed) Mainnet Canary:** [`147AEAF8…`](https://xahauexplorer.com/en/tx/147AEAF840AE6D11CF6DCC75D08C873D93D9903D0635463183BC02B19A62427E) (`evernode4.zerp.network` `GB`) · [`83AE078E…`](https://xahauexplorer.com/en/tx/83AE078ED7CAE1A6E06728FFAE7CD3122122BE0A5C165CC3D27DFB70631B5E34) (`takeme1.runonevernode.cloud` `CA`)
+
+### 6b. Live Zero-Prefund `EVR → XMR` Mainnet Swap (`vaultTotals.XMR === "0"` Throughout)
+
+- **Vault `XMR` Reserve Before & After Swap:** **`0` piconero (`vaultTotals.XMR === "0"` verified across `2/2` validators)**
+- **Inbound Xahau Mainnet `EVR` Deposit (`0.004 EVR`):** [`9B7C6CA4D2400D61E381378A220F81A4A5A8DB046D252BC31CA6DEC28DBBBE23`](https://xahauexplorer.com/en/tx/9B7C6CA4D2400D61E381378A220F81A4A5A8DB046D252BC31CA6DEC28DBBBE23) (Xahau ledger `#27,921,387`, `tesSUCCESS`, vault [`rsCbmjKCT4wcn7owXQxf4c4EQ2XQ8KGnME`](https://xahauexplorer.com/en/account/rsCbmjKCT4wcn7owXQxf4c4EQ2XQ8KGnME) with `lsfDisableMaster = true`, memo `SDEX1:SWAP:XMR:XMR:8C95vA4m...:1255097`)
+- **Auto-Overflow to Tier-2 JIT RFQ (`rfq-y-1`):** Observed on the very next BFT round (`round = 34`, `2/2` agreement) with `amountIn = 4000` atomic `EVR`, quoted across 6 live routes via `LiquidityAggregatorRouter` (Xahau L1 DEX + Bitrue/Kraken L2 spot depth)
+- **Solver Direct Monero Mainnet Delivery (`0.000001475726 XMR`):** [`baed5cc4521438adc9347a63dafb30eb0ad864459d2b8ca7136e1d44e407b6b1`](https://xmrchain.net/tx/baed5cc4521438adc9347a63dafb30eb0ad864459d2b8ca7136e1d44e407b6b1) (Monero Mainnet block `#3,830,534`, `vout 0`, `globalIndex 170413573`, `ringSize = 16`, `1,531 B`, fee `0.00003268 XMR`, key image `eb3395019e81961a33e0f46a226c5414acd19deb7cc47da01d2924f026e766a9`, `cryptoVerified = true`, delivered directly to Trader's `8…` stealth subaddress `minor = 2`, public `txKeyNonceHex`/`txKeyPrivHex` redacted on `rfq_intent`)
+- **Trustless 10-Block BFT Settlement (Block `#3,830,543`):** Premature settlement blocked at `1/10` through `9/10` confirmations; settled automatically at `10/10` confirmations (`rfq_delivery_verified`, `2/2` agreement), accruing `10` atomic `EVR` (`0.000010 EVR`) protocol fee to `treasuryBalances.EVR` and crediting `3,990` atomic `EVR` (`0.003990 EVR`) to Solver while `vaultTotals.XMR` remained `"0"` throughout
+- **Clean Lease Teardown:** Both leases terminated cleanly (`OwnerCount` restored to `1`, `1.613908 XAH`, `0.0015 EVR`)

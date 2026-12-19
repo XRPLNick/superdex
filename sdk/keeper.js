@@ -1405,14 +1405,19 @@ const DEFAULT_KRAKEN_USD_PAIRS = {
   NEAR: 'NEARUSD',
   EURC_SOL: 'EURUSD',
 };
+const DEFAULT_BITRUE_USD_PAIRS = {
+  XAH: 'XAHUSDT',
+  EVR: 'EVRUSDT',
+};
 const USD_PEGGED_ASSETS = new Set(['RLUSD', 'USDC_SOL', 'USDC_XLM', 'USDC_ALGO']);
 const USD_INTERNAL_DECIMALS = 6;
 
 /**
- * Zero-Auth Public Spot Orderbook Venue (Kraken Public Depth + Optional Local MM Execution Hook)
+ * Zero-Auth Public Spot Orderbook Venue (Kraken + Bitrue Public Depth & Optional Local MM Hook)
  *
- * Walks live orderbook levels in pure BigInt to price ANY pair across XMR, BTC, LTC, SOL,
- * ALGO, NEAR, ADA, XRP, XLM, RLUSD, USDC_SOL, EURC_SOL, USDC_XLM, USDC_ALGO with zero API keys.
+ * Walks live orderbook levels in pure BigInt to price ANY pair across all 16 SuperDex assets
+ * (XAH, EVR, XMR, BTC, LTC, SOL, ALGO, NEAR, ADA, XRP, XLM, RLUSD, USDC_SOL, EURC_SOL,
+ * USDC_XLM, USDC_ALGO) with zero API keys.
  * Strictly client-side (never inside src/). Market-makers may attach a local `executeExternalTrade`
  * callback on their own host to automate inventory hedging/sourcing.
  */
@@ -1420,7 +1425,9 @@ class PublicSpotOrderbookVenue {
   constructor({
     name = 'kraken_public_spot',
     baseUrl = 'https://api.kraken.com',
+    bitrueBaseUrl = 'https://openapi.bitrue.com',
     usdPairMap = {},
+    secondaryUsdPairMap = {},
     config = {},
     takerFeeBps = 26,
     depthCount = 25,
@@ -1430,7 +1437,9 @@ class PublicSpotOrderbookVenue {
   } = {}) {
     this.name = name;
     this.baseUrl = String(baseUrl).replace(/\/+$/, '');
+    this.bitrueBaseUrl = String(bitrueBaseUrl).replace(/\/+$/, '');
     this.usdPairMap = { ...DEFAULT_KRAKEN_USD_PAIRS, ...usdPairMap };
+    this.secondaryUsdPairMap = { ...DEFAULT_BITRUE_USD_PAIRS, ...secondaryUsdPairMap };
     this.config = config;
     this.takerFeeBps = BigInt(takerFeeBps);
     this.depthCount = Number(depthCount);
@@ -1440,7 +1449,11 @@ class PublicSpotOrderbookVenue {
   }
 
   _supportsAsset(asset) {
-    return USD_PEGGED_ASSETS.has(asset) || Boolean(this.usdPairMap[asset]);
+    return (
+      USD_PEGGED_ASSETS.has(asset) ||
+      Boolean(this.usdPairMap[asset]) ||
+      Boolean(this.secondaryUsdPairMap[asset])
+    );
   }
 
   supportsPair(inputAsset, outputAsset) {
@@ -1448,19 +1461,7 @@ class PublicSpotOrderbookVenue {
   }
 
   async _fetchUsdBook(asset) {
-    const pairCode = this.usdPairMap[asset];
-    const resp = await this.httpTransport(
-      `${this.baseUrl}/0/public/Depth?pair=${encodeURIComponent(pairCode)}&count=${this.depthCount}`,
-      { method: 'GET', timeoutMs: this.timeoutMs }
-    );
-    if (Array.isArray(resp?.error) && resp.error.length > 0) {
-      throw new Error(`Kraken Depth error (${pairCode}): ${resp.error.join(', ')}`);
-    }
-    const resultKeys = Object.keys(resp?.result || {});
-    if (resultKeys.length === 0) throw new Error(`Kraken Depth empty result for ${pairCode}`);
-    const book = resp.result[resultKeys[0]];
     const dec = getAssetDecimals(this.config, asset);
-
     const parseSide = (rows) =>
       (Array.isArray(rows) ? rows : [])
         .map((r) => {
@@ -1470,9 +1471,37 @@ class PublicSpotOrderbookVenue {
         })
         .filter((l) => l.pxScaled > 0n && l.volBaseAtomic > 0n);
 
+    if (this.usdPairMap[asset]) {
+      const pairCode = this.usdPairMap[asset];
+      const resp = await this.httpTransport(
+        `${this.baseUrl}/0/public/Depth?pair=${encodeURIComponent(pairCode)}&count=${this.depthCount}`,
+        { method: 'GET', timeoutMs: this.timeoutMs }
+      );
+      if (Array.isArray(resp?.error) && resp.error.length > 0) {
+        throw new Error(`Kraken Depth error (${pairCode}): ${resp.error.join(', ')}`);
+      }
+      const resultKeys = Object.keys(resp?.result || {});
+      if (resultKeys.length === 0) throw new Error(`Kraken Depth empty result for ${pairCode}`);
+      const book = resp.result[resultKeys[0]];
+      return {
+        bids: parseSide(book.bids).sort((a, b) => (a.pxScaled > b.pxScaled ? -1 : a.pxScaled < b.pxScaled ? 1 : 0)),
+        asks: parseSide(book.asks).sort((a, b) => (a.pxScaled < b.pxScaled ? -1 : a.pxScaled > b.pxScaled ? 1 : 0)),
+        decimals: dec,
+      };
+    }
+
+    const sym = this.secondaryUsdPairMap[asset];
+    if (!sym) throw new Error(`Unsupported spot USD pair for ${asset}`);
+    const resp = await this.httpTransport(
+      `${this.bitrueBaseUrl}/api/v1/depth?symbol=${encodeURIComponent(sym)}&limit=${this.depthCount}`,
+      { method: 'GET', timeoutMs: this.timeoutMs }
+    );
+    if (!Array.isArray(resp?.bids) || !Array.isArray(resp?.asks)) {
+      throw new Error(`Bitrue Depth empty result for ${sym}`);
+    }
     return {
-      bids: parseSide(book.bids).sort((a, b) => (a.pxScaled > b.pxScaled ? -1 : a.pxScaled < b.pxScaled ? 1 : 0)),
-      asks: parseSide(book.asks).sort((a, b) => (a.pxScaled < b.pxScaled ? -1 : a.pxScaled > b.pxScaled ? 1 : 0)),
+      bids: parseSide(resp.bids).sort((a, b) => (a.pxScaled > b.pxScaled ? -1 : a.pxScaled < b.pxScaled ? 1 : 0)),
+      asks: parseSide(resp.asks).sort((a, b) => (a.pxScaled < b.pxScaled ? -1 : a.pxScaled > b.pxScaled ? 1 : 0)),
       decimals: dec,
     };
   }
@@ -2089,6 +2118,7 @@ class SuperDexJitSolver {
     solverPayoutAddresses = {},
     solverSourceAddresses = {},
     minEdgeBps = 20,
+    deliverBestNetOut = false,
     nonceStart = 1,
     logger = () => {},
   }) {
@@ -2106,6 +2136,7 @@ class SuperDexJitSolver {
     this.solverPayoutAddresses = solverPayoutAddresses;
     this.solverSourceAddresses = solverSourceAddresses;
     this.minEdgeBps = BigInt(minEdgeBps);
+    this.deliverBestNetOut = Boolean(deliverBestNetOut);
     this.nonce = Number(nonceStart);
     this.logger = logger;
   }
@@ -2181,7 +2212,7 @@ class SuperDexJitSolver {
         continue;
       }
 
-      const promisedAmountOut = minOut;
+      const promisedAmountOut = this.deliverBestNetOut ? netOut : minOut;
       if (dryRun) {
         actions.push({
           intentId: intent.id,

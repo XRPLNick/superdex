@@ -160,7 +160,7 @@ const SUPERDEX_COMPLIANT_CATALOG = {
   },
   XAH: {
     symbol: 'XAH',
-    name: 'Xahau Network',
+    name: 'Xahau',
     chain: 'XAH',
     decimals: 6,
     custody: 'Native Xahau MultiSign',

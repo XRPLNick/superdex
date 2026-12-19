@@ -13,9 +13,14 @@ const {
   PLACEHOLDER_SECRET,
   KNOWN_APPARMOR_PROFILE_HASHES,
   loadEnclaveKek,
+  loadEnclaveKekWithSource,
   writeSealedJsonAtomic,
   readSealedJson,
   inspectKeyDirPosture,
+  inspectPathMountInfo,
+  isIsolatedKeysDirectory,
+  sealKekForValidatorNode,
+  inspectPublicEvrPanelTelemetry,
   hsalsa20,
   poly1305Mac,
   sealSwarmKeyForEd25519Pub,
@@ -25,15 +30,17 @@ const {
   buildSafeEnclaveImageRef,
   loadEnclaveRpcSecrets,
 } = require('../src/crypto/enclave');
+const { canonicalStringify } = require('../src/core/superdex');
 const { runFrostDkg, saveKeyShareAtomic, loadKeyShare } = require('../src/crypto/frost');
 const { ensureLocalL1Signer } = require('../src/bridge/npl-bus');
 const {
   isLocalDaemonUrl,
   normalizeEndpointList,
   mergeRpcConfigSecrets,
+  MoneroDaemonRpcAdapter,
   SuperDexLiveBridge,
 } = require('../src/bridge/rpc-adapters');
-const { resolveRuntimeDirs, runHotPocketRound } = require('../src/hp-runtime');
+const { resolveRuntimeDirs, handleReadRequest, runHotPocketRound } = require('../src/hp-runtime');
 const { attestAndUnlockSafeEnclaveNode } = require('../deploy/mainnet/run-mainnet');
 
 const BASE_CONFIG = JSON.parse(
@@ -115,7 +122,7 @@ class AsyncNplPipe {
   }
 }
 
-function makeRoundCtx({ nodePubKey, pipe, lclSeqNo, timestamp, readonly = false, mode = null, nonConsensusRounds = 0, userMessages = [] }) {
+function makeRoundCtx({ nodePubKey, nodePrivKey = null, contractId = 'test-contract', pipe, lclSeqNo, timestamp, readonly = false, mode = null, nonConsensusRounds = 0, userMessages = [] }) {
   const memberList = pipe.nodePubKeys.map((pk) => ({ publicKey: pk, activeOn: 0 }));
   const replies = [];
   const users = userMessages.map((um) => ({
@@ -129,7 +136,9 @@ function makeRoundCtx({ nodePubKey, pipe, lclSeqNo, timestamp, readonly = false,
     readonly,
     ...(mode ? { mode } : {}),
     nonConsensusRounds,
+    contractId,
     publicKey: nodePubKey,
+    ...(nodePrivKey ? { privateKey: nodePrivKey } : {}),
     lclSeqNo,
     timestamp,
     unl: {
@@ -544,5 +553,355 @@ describe('evrpanel Safe Enclave & hpcore-0.6.6 Integration', () => {
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
+  });
+
+  it('enforces fail-closed pre-KEK boot, ReadRequest-only tmpfs KEK provisioning, isolated /var/tmp volume, 5/5 sealed files (incl. xmr-view.json) & numbered switches', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'superdex-enclave-v2-'));
+    try {
+      // 1. Numbered switches (evrPanel 2.99x & 3.1 compatible, <= 128 chars!)
+      const imgV299 = buildSafeEnclaveImageRef({
+        baseImage: 'evernode/sashimono:hp.0.6.5-beta-ubt.20.04-njs.20',
+        secLevel: null,
+        extend: 'all',
+        volumes: ['var/tmp'],
+        secrets: ['superdex_kek'],
+        numberedSwitches: true,
+      });
+      assert.equal(
+        imgV299,
+        'evernode/sashimono:hp.0.6.5-beta-ubt.20.04-njs.20--extend--all--vol1--var___tmp--sec1--superdex_kek'
+      );
+      assert.ok(imgV299.length <= 128, `Expected <= 128 chars, got ${imgV299.length}`);
+
+      const imgV31 = buildSafeEnclaveImageRef({
+        baseImage: 'ghcr.io/evrpanel/hpcore:0.6.6-ubt.24-njs.20',
+        secLevel: 'mid',
+        extend: 'all',
+        volumes: ['var/tmp'],
+        secrets: ['superdex_kek'],
+        numberedSwitches: true,
+      });
+      assert.equal(
+        imgV31,
+        'ghcr.io/evrpanel/hpcore:0.6.6-ubt.24-njs.20--seclevel--mid--extend--all--vol1--var___tmp--sec1--superdex_kek'
+      );
+      assert.ok(imgV31.length <= 128);
+
+      // 2. Public evrPanel telemetry inspection (verified AppArmor + Yama + honest tee=none)
+      const pubTel = inspectPublicEvrPanelTelemetry({
+        apiVersion: 3.1,
+        version: '1.0.1',
+        cpuModelName: 'Intel(R) Xeon(R) CPU E5-2699A v4',
+        userinstall: { version: '3.1' },
+        hostHardening: {
+          apparmorEnabled: true,
+          apiProfile: 'sashimono-evernode-api (enforce)',
+          apiConfined: true,
+          sshGuardLoaded: true,
+          sshDaemonConfined: true,
+          unconfinedAdminSessions: 0,
+          ptraceScope: 3,
+          ptraceLocked: true,
+          apiProfileHash: KNOWN_APPARMOR_PROFILE_HASHES.api[0],
+          sshProfileHash: KNOWN_APPARMOR_PROFILE_HASHES.ssh[0],
+          teeType: 'none',
+        },
+        tee: { supported: false, type: 'none', tsmConfigfs: false, provider: null, device: null },
+      });
+      assert.equal(pubTel.hostHardeningVerified, true);
+      assert.equal(pubTel.tee.supported, false);
+      assert.equal(pubTel.tee.type, 'none');
+
+      // 3. Isolated /var/tmp mount detection + /contract/env.vars securityLevel parsing
+      const mockVarTmp = path.join(tmpRoot, 'var-tmp-vol');
+      const mockRamDir = path.join(tmpRoot, 'ram-shm');
+      fs.mkdirSync(mockVarTmp, { recursive: true });
+      fs.mkdirSync(mockRamDir, { recursive: true });
+
+      const fakeMountInfo = [
+        '10 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw',
+        `11 10 8:1 /vol1 ${mockVarTmp} rw,relatime - ext4 /dev/sda1 rw`,
+        `12 10 0:30 / ${mockRamDir} rw,nosuid,nodev - tmpfs shm rw,size=65536k`,
+      ].join('\n');
+
+      const miVar = inspectPathMountInfo(path.join(mockVarTmp, 'superdex-keys'), fakeMountInfo);
+      assert.equal(miVar.mountPoint, mockVarTmp);
+      assert.equal(isIsolatedKeysDirectory(path.join(mockVarTmp, 'superdex-keys'), { mountInfoText: fakeMountInfo }).isolated, true);
+
+      const resolvedDirs = resolveRuntimeDirs('/contract/contract_fs/mnt', {
+        isolatedVolumeDir: path.join(tmpRoot, 'no-such-keys'),
+        fallbackIsolatedMountDir: mockVarTmp,
+        mountInfoText: fakeMountInfo,
+      });
+      assert.equal(resolvedDirs.keyDir, path.join(mockVarTmp, 'superdex-keys'));
+
+      // 3b. Verify --vol1--var topology: vol1 mounted at /var with writable 1777 tmp subdir inside vol1
+      const mockVarVol = path.join(tmpRoot, 'vol1-var');
+      const mockVarSubTmp = path.join(mockVarVol, 'tmp');
+      fs.mkdirSync(mockVarSubTmp, { recursive: true });
+      const varMountInfo = [
+        '10 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw',
+        `11 10 8:1 /vol1 ${mockVarVol} rw,relatime - ext4 /dev/sda1 rw`,
+        `12 10 0:30 / ${mockRamDir} rw,nosuid,nodev - tmpfs shm rw,size=65536k`,
+      ].join('\n');
+      const resolvedVarDirs = resolveRuntimeDirs('/contract/contract_fs/mnt/rw/state', {
+        isolatedVolumeDir: path.join(tmpRoot, 'no-such-keys'),
+        fallbackIsolatedMountDir: mockVarSubTmp,
+        mountInfoText: varMountInfo,
+      });
+      assert.equal(resolvedVarDirs.keyDir, path.join(mockVarSubTmp, 'superdex-keys'));
+      const varIso = isIsolatedKeysDirectory(resolvedVarDirs.keyDir, { mountInfoText: varMountInfo });
+      assert.equal(varIso.isolated, true);
+      assert.equal(varIso.mountPoint, mockVarVol);
+
+      // 4. 3-node cluster: fail-closed pre-KEK -> ReadRequest-only owner-signed sealed KEK -> 5/5 sealed files (15/15)
+      const ownerPriv = crypto.randomBytes(32);
+      const ownerPubHex = `ed${Buffer.from(ed25519.getPublicKey(ownerPriv)).toString('hex')}`;
+      const wrongOwnerPriv = crypto.randomBytes(32);
+      const signOwner = (payloadObj, privBytes) =>
+        Buffer.from(ed25519.sign(Buffer.from(canonicalStringify(payloadObj), 'utf8'), privBytes)).toString('hex');
+
+      const nodes = Array.from({ length: 3 }, (_, i) => {
+        const priv = crypto.randomBytes(32);
+        const pubRaw = Buffer.from(ed25519.getPublicKey(priv)).toString('hex');
+        const pub = `ed${pubRaw}`;
+        const nodeRoot = path.join(tmpRoot, `n${i + 1}`);
+        const stateDir = path.join(nodeRoot, 'contract_fs', 'state');
+        const volMount = path.join(nodeRoot, 'vol-var-tmp');
+        const keyDir = path.join(volMount, 'superdex-keys');
+        const cacheDir = path.join(nodeRoot, 'cache');
+        const placeholderKek = path.join(nodeRoot, 'swarm_placeholder_kek');
+        const ramKek = path.join(mockRamDir, `superdex_kek_n${i + 1}`);
+        fs.mkdirSync(stateDir, { recursive: true });
+        fs.mkdirSync(keyDir, { recursive: true, mode: 0o700 });
+        fs.writeFileSync(path.join(nodeRoot, 'env.vars'), 'INTERNAL_SECURITY_LEVEL=mid\nHOST_DOMAIN_ADDRESS=test.local\n');
+        fs.writeFileSync(placeholderKek, PLACEHOLDER_SECRET, { mode: 0o400 });
+        const nodeMountInfo = [
+          '10 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw',
+          `11 10 8:1 /vol1 ${volMount} rw,relatime - ext4 /dev/sda1 rw`,
+          `12 10 0:30 / ${mockRamDir} rw,nosuid,nodev - tmpfs shm rw,size=65536k`,
+        ].join('\n');
+        return {
+          index: i + 1,
+          pub,
+          privHex: `ed${priv.toString('hex')}${pubRaw}`,
+          stateDir,
+          keyDir,
+          cacheDir,
+          placeholderKek,
+          ramKek,
+          nodeMountInfo,
+        };
+      }).sort((a, b) => (a.pub < b.pub ? -1 : 1));
+
+      const bridges = nodes.map(
+        (n) => new SuperDexLiveBridge({ keyDir: n.keyDir, cacheDir: n.cacheDir, rpcConfig: {}, timeoutMs: 3000 })
+      );
+
+      const makeNodeCfg = (n) => ({
+        ...BASE_CONFIG,
+        clusterId: 'superdex-enclave-v2-test',
+        quorumThreshold: 2,
+        quorumSize: 3,
+        genesisBootstrap: { ownerPubKeyHex: ownerPubHex },
+        safeEnclave: {
+          requireKek: true,
+          kekPath: n.placeholderKek,
+          ramKekPath: n.ramKek,
+          mountInfoText: n.nodeMountInfo,
+        },
+      });
+
+      let lcl = 0;
+      let ts = 1_768_000_000_000;
+      const runCluster = async (extraByIdx = () => ({})) => {
+        lcl += 1;
+        ts += 2000;
+        const pipe = new AsyncNplPipe(nodes.map((n) => n.pub));
+        return Promise.all(
+          nodes.map((n, idx) => {
+            const extra = extraByIdx(n, idx) || {};
+            const ctx = makeRoundCtx({
+              nodePubKey: n.pub,
+              nodePrivKey: n.privHex,
+              contractId: 'cid-enclave-v2',
+              pipe,
+              lclSeqNo: lcl,
+              timestamp: ts,
+              ...extra,
+            });
+            return runHotPocketRound(ctx, {
+              stateDir: n.stateDir,
+              keyDir: n.keyDir,
+              config: makeNodeCfg(n),
+              bridge: bridges[idx],
+            }).then((res) => ({ res, replies: ctx._replies }));
+          })
+        );
+      };
+
+      // Round 1 (pre-KEK): MUST fail closed with ZERO key files written to disk!
+      await runCluster();
+      for (const n of nodes) {
+        assert.deepEqual(fs.readdirSync(n.keyDir), [], `Node ${n.index} MUST NOT write any plaintext key files pre-KEK`);
+        const p = inspectKeyDirPosture(n.keyDir, { ...makeNodeCfg(n).safeEnclave, stateDir: n.stateDir });
+        assert.equal(p.kekPresent, false);
+        assert.equal(p.requireKek, true);
+        assert.equal(p.isolatedKeysVolume, true);
+        assert.equal(p.securityLevel, 'mid');
+        assert.equal(p.filesTotal, 0);
+      }
+
+      // Reject consensus-channel KEK provisioning attempt!
+      const badChanPayload = {
+        action: 'enclave_provision_kek',
+        contractId: 'cid-enclave-v2',
+        nodePublicKey: nodes[0].pub,
+        sealedKekBase64: sealKekForValidatorNode(crypto.randomBytes(32), nodes[0].pub).sealedBase64,
+        timestampMs: Date.now(),
+      };
+      const badChanRound = await runCluster((_, idx) => (
+        idx === 0
+          ? {
+              userMessages: [{
+                publicKey: ownerPubHex,
+                payload: { type: 'enclave_provision_kek', payload: badChanPayload, signatureHex: signOwner(badChanPayload, ownerPriv) },
+              }],
+            }
+          : {}
+      ));
+      assert.equal(badChanRound[0].replies[0].data.ok, false);
+      assert.equal(badChanRound[0].replies[0].data.error, 'kek_provision_requires_readonly_channel');
+
+      // Reject unauthorized signature, wrong nodePublicKey, and expired timestamp over readonly channel!
+      const badSigRes = await runCluster((_, idx) => (
+        idx === 0
+          ? {
+              readonly: true,
+              userMessages: [{
+                publicKey: ownerPubHex,
+                payload: { type: 'enclave_provision_kek', payload: badChanPayload, signatureHex: signOwner(badChanPayload, wrongOwnerPriv) },
+              }],
+            }
+          : { readonly: true }
+      ));
+      assert.equal(badSigRes[0].replies[0].data.ok, false);
+      assert.equal(badSigRes[0].replies[0].data.error, 'unauthorized_owner_signature');
+
+      const wrongNodePayload = { ...badChanPayload, nodePublicKey: nodes[1].pub };
+      const wrongNodeRes = await runCluster((_, idx) => (
+        idx === 0
+          ? {
+              readonly: true,
+              userMessages: [{
+                publicKey: ownerPubHex,
+                payload: { type: 'enclave_provision_kek', payload: wrongNodePayload, signatureHex: signOwner(wrongNodePayload, ownerPriv) },
+              }],
+            }
+          : { readonly: true }
+      ));
+      assert.equal(wrongNodeRes[0].replies[0].data.ok, false);
+      assert.equal(wrongNodeRes[0].replies[0].data.error, 'enclave_kek_node_mismatch');
+
+      // Valid owner-signed per-validator sealed KEK provisioning over readonly channel!
+      const provRes = await runCluster((n) => {
+        const kekBuf = crypto.randomBytes(32);
+        const sealed = sealKekForValidatorNode(kekBuf, n.pub);
+        kekBuf.fill(0);
+        const payload = {
+          action: 'enclave_provision_kek',
+          contractId: 'cid-enclave-v2',
+          nodePublicKey: n.pub,
+          sealedKekBase64: sealed.sealedBase64,
+          timestampMs: Date.now(),
+        };
+        return {
+          readonly: true,
+          userMessages: [{
+            publicKey: ownerPubHex,
+            payload: { type: 'enclave_provision_kek', payload, signatureHex: signOwner(payload, ownerPriv) },
+          }],
+        };
+      });
+      for (let i = 0; i < nodes.length; i++) {
+        const rep = provRes[i].replies[0].data;
+        assert.equal(rep.ok, true);
+        assert.equal(rep.kekSource, 'ram_tmpfs');
+        assert.equal(rep.safeEnclave.kekPresent, true);
+        assert.equal(rep.safeEnclave.kekSource, 'ram_tmpfs');
+      }
+
+      // Next consensus round: DKG completes and seals ALL 5/5 key files (including xmr-view.json) on isolated volume!
+      const dkgRound = await runCluster();
+      assert.ok(dkgRound[0].res.state.vaultAddresses.XMR.startsWith('4'));
+      const h0 = hashDir(nodes[0].stateDir);
+      let totalSealed = 0;
+      for (let i = 0; i < nodes.length; i++) {
+        assert.equal(hashDir(nodes[i].stateDir), h0);
+        const p = inspectKeyDirPosture(nodes[i].keyDir, { ...makeNodeCfg(nodes[i]).safeEnclave, stateDir: nodes[i].stateDir });
+        assert.equal(p.kekPresent, true);
+        assert.equal(p.kekSource, 'ram_tmpfs');
+        assert.equal(p.requireKek, true);
+        assert.equal(p.isolatedKeysVolume, true);
+        assert.equal(p.securityLevel, 'mid');
+        assert.equal(p.filesTotal, 5);
+        assert.equal(p.filesSealed, 5);
+        assert.equal(p.allSealed, true);
+        totalSealed += p.filesSealed;
+        // Confirm loadEnclaveKekWithSource reports ram_tmpfs
+        const loaded = loadEnclaveKekWithSource(makeNodeCfg(nodes[i]).safeEnclave);
+        assert.equal(loaded.source, 'ram_tmpfs');
+        assert.equal(loaded.key.length, 32);
+        loaded.key.fill(0);
+      }
+      assert.equal(totalSealed, 15);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('exposes treasuryBalances & rpcDiagnostics on status/vaults reads and skips idle Monero block scans when maxBlocksPerRound=0', async () => {
+    const fakeState = {
+      clusterId: 'diag-test',
+      lastRound: 12,
+      lastTimestampMs: 1700000000000,
+      vaultAddresses: { XAH: 'rTest' },
+      vaultTotals: { EVR: '10000', XMR: '0' },
+      treasuryBalances: { EVR: '25' },
+      quarantinedUntilRound: {},
+      btcUtxos: {},
+      ltcUtxos: {},
+      adaUtxos: {},
+      xmrOutputs: {},
+      xmrSubaddressPool: {},
+      depositIntents: {},
+      rfqIntents: {},
+      ilpStreams: {},
+      delayedWithdrawals: [],
+    };
+    const diag = { lclSeqNo: 12, chains: { XAH: { ok: true, lastLedger: 27920800, obsCount: 0 } } };
+    const stResp = handleReadRequest(fakeState, BASE_CONFIG, { type: 'status' }, 'abc123', { rpcDiagnostics: diag });
+    assert.equal(stResp.ok, true);
+    assert.deepEqual(stResp.treasuryBalances, { EVR: '25' });
+    assert.deepEqual(stResp.rpcDiagnostics, diag);
+
+    const vResp = handleReadRequest(fakeState, BASE_CONFIG, { type: 'vaults' }, 'abc123', {});
+    assert.equal(vResp.ok, true);
+    assert.deepEqual(vResp.treasuryBalances, { EVR: '25' });
+
+    // MoneroDaemonRpcAdapter with maxBlocksPerRound: 0 returns [] immediately without touching unreachable network URLs
+    const spendPubHex = Buffer.from(ed25519.getPublicKey(crypto.randomBytes(32))).toString('hex');
+    const viewPrivHex = crypto.randomBytes(32).toString('hex');
+    const xmrAdapter = new MoneroDaemonRpcAdapter({
+      rpcUrls: ['http://127.0.0.1:1'],
+      spendPubKeyHex: spendPubHex,
+      viewPrivKeyHex: viewPrivHex,
+      maxBlocksPerRound: 0,
+      timeoutMs: 200,
+    });
+    assert.equal(xmrAdapter.maxBlocksPerRound, 0);
+    const obs = await xmrAdapter.syncAndObserve(new Set());
+    assert.deepEqual(obs, []);
+    assert.equal(typeof xmrAdapter.verifyDirectDelivery, 'function');
   });
 });

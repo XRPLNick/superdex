@@ -30,6 +30,134 @@ const ENVELOPE_AAD_PREFIX = 'superdex-safe-enclave-v1:';
 const ENVELOPE_ALG = 'AES-256-GCM-HKDF-SHA256';
 const DEFAULT_SAFE_ENCLAVE_IMAGE = 'ghcr.io/evrpanel/hpcore:0.6.6-ubt.24-njs.20';
 
+function getDefaultRamKekPath() {
+  if (process.env.SUPERDEX_RAM_KEK_FILE) return process.env.SUPERDEX_RAM_KEK_FILE;
+  const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
+  return `/dev/shm/superdex_kek_${uid}`;
+}
+
+function decodeMountInfoOctal(str) {
+  return String(str || '').replace(/\\([0-7]{3})/g, (_, oct) => String.fromCharCode(parseInt(oct, 8)));
+}
+
+function inspectPathMountInfo(targetPath, mountInfoText = null) {
+  if (!targetPath) return null;
+  let text = mountInfoText;
+  if (text === null || text === undefined) {
+    try {
+      if (!fs.existsSync('/proc/self/mountinfo')) return null;
+      text = fs.readFileSync('/proc/self/mountinfo', 'utf8');
+    } catch {
+      return null;
+    }
+  }
+  const abs = path.resolve(String(targetPath));
+  let best = null;
+  for (const rawLine of String(text).split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const sepIdx = line.indexOf(' - ');
+    if (sepIdx === -1) continue;
+    const left = line.slice(0, sepIdx).split(' ');
+    const right = line.slice(sepIdx + 3).split(' ');
+    if (left.length < 5 || right.length < 2) continue;
+    const mountPoint = decodeMountInfoOctal(left[4]);
+    const fsType = right[0];
+    const mountSource = decodeMountInfoOctal(right[1]);
+    const matches =
+      mountPoint === '/' ||
+      abs === mountPoint ||
+      abs.startsWith(mountPoint.endsWith('/') ? mountPoint : `${mountPoint}/`);
+    if (matches && (!best || mountPoint.length > best.mountPoint.length)) {
+      best = { mountPoint, fsType, mountSource };
+    }
+  }
+  return best;
+}
+
+function isIsolatedKeysDirectory(keyDir, { mountInfoText = null } = {}) {
+  if (!keyDir) return { isolated: false, mountPoint: null, fsType: null };
+  const resolved = path.resolve(String(keyDir));
+  const mi = inspectPathMountInfo(resolved, mountInfoText);
+  if (resolved === '/keys' || resolved.startsWith('/keys/')) {
+    return {
+      isolated: true,
+      mountPoint: mi?.mountPoint || '/keys',
+      fsType: mi?.fsType || null,
+    };
+  }
+  const mp = mi?.mountPoint || null;
+  const outsideContract =
+    resolved !== '/contract' &&
+    !resolved.startsWith('/contract/') &&
+    Boolean(mp) &&
+    mp !== '/' &&
+    mp !== '/contract' &&
+    !mp.startsWith('/contract/');
+  const subKeyRoot = mp ? path.join(mp, 'superdex-keys') : null;
+  const subTmpKeyRoot = mp ? path.join(mp, 'tmp', 'superdex-keys') : null;
+  const isolated = Boolean(
+    outsideContract &&
+    (
+      mp === '/var/tmp' ||
+      mp === '/keys' ||
+      (mp === '/var' && (resolved === '/var/tmp/superdex-keys' || resolved.startsWith('/var/tmp/superdex-keys/'))) ||
+      (subKeyRoot && (resolved === subKeyRoot || resolved.startsWith(`${subKeyRoot}/`))) ||
+      (subTmpKeyRoot && (resolved === subTmpKeyRoot || resolved.startsWith(`${subTmpKeyRoot}/`)))
+    )
+  );
+  return {
+    isolated,
+    mountPoint: mp,
+    fsType: mi?.fsType || null,
+  };
+}
+
+function isVerifiedRamTmpfsPath(filePath, { mountInfoText = null, allowNonTmpfsForTest = false } = {}) {
+  if (allowNonTmpfsForTest === true) return true;
+  if (!filePath) return false;
+  const mi = inspectPathMountInfo(path.dirname(path.resolve(String(filePath))), mountInfoText);
+  return Boolean(mi && String(mi.fsType || '').toLowerCase() === 'tmpfs');
+}
+
+function readSashimonoEnvVars(stateDir = null) {
+  const merged = {};
+  const candidates = ['/contract/env.vars'];
+  if (stateDir) {
+    const marker = `${path.sep}contract_fs${path.sep}`;
+    const root = String(stateDir).includes(marker)
+      ? String(stateDir).split(marker)[0]
+      : path.resolve(String(stateDir), '..');
+    const candidate = path.join(root, 'env.vars');
+    if (!candidates.includes(candidate)) candidates.unshift(candidate);
+  }
+  for (const envFile of candidates) {
+    try {
+      if (!fs.existsSync(envFile)) continue;
+      const text = fs.readFileSync(envFile, 'utf8');
+      for (const rawLine of text.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('#')) continue;
+        const clean = line.startsWith('export ') ? line.slice(7).trim() : line;
+        const eq = clean.indexOf('=');
+        if (eq <= 0) continue;
+        const key = clean.slice(0, eq).trim();
+        let val = clean.slice(eq + 1).trim();
+        if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+          val = val.slice(1, -1);
+        }
+        if (key && !(key in merged)) merged[key] = val;
+      }
+    } catch {
+      // best effort
+    }
+  }
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v !== undefined) merged[k] = v;
+  }
+  return merged;
+}
+
 // Pinned known-good AppArmor profile SHA-256 hashes from evrpanel/sashimono docs/host-hardening.md (version=3.1)
 const KNOWN_APPARMOR_PROFILE_HASHES = {
   api: [
@@ -114,33 +242,75 @@ function decodeKekMaterial(rawTextOrBuf) {
   return { status: 'weak', key: null };
 }
 
-function loadEnclaveKek({ kekPath = null, kekBuffer = null, requireKek = false } = {}) {
+function loadEnclaveKekWithSource(opts = {}) {
+  const {
+    kekPath = null,
+    kekBuffer = null,
+    ramKekPath = null,
+    requireKek = false,
+    disableRamKekFallback = false,
+    mountInfoText = null,
+    allowNonTmpfsForTest = false,
+  } = opts;
+
   if (kekBuffer !== null && kekBuffer !== undefined) {
     const dec = decodeKekMaterial(kekBuffer);
-    if (dec.status === 'ok' && dec.key.length >= 32) return dec.key;
+    if (dec.status === 'ok' && dec.key.length >= 32) return { key: dec.key, source: 'buffer' };
     if (dec.status === 'placeholder') {
       if (requireKek) throw new Error('enclave_kek_placeholder_unrotated');
-      return null;
+      return { key: null, source: null };
     }
     throw new Error('enclave_kek_too_weak');
   }
 
+  // Priority 1: Docker Swarm Secret (`/run/secrets/superdex_kek` or explicit `kekPath`)
+  let sawPlaceholder = false;
   const resolvedPath = kekPath || process.env.SUPERDEX_KEK_FILE || DEFAULT_KEK_PATH;
-  if (!fs.existsSync(resolvedPath)) {
-    if (requireKek) throw new Error('enclave_kek_required');
-    return null;
+  if (fs.existsSync(resolvedPath)) {
+    const raw = fs.readFileSync(resolvedPath);
+    const dec = decodeKekMaterial(raw);
+    raw.fill(0);
+    if (dec.status === 'ok' && dec.key.length >= 32) {
+      return { key: dec.key, source: 'swarm_secret' };
+    }
+    if (dec.status === 'placeholder') {
+      sawPlaceholder = true;
+    } else if (dec.status === 'weak') {
+      throw new Error('enclave_kek_too_weak');
+    }
   }
 
-  const raw = fs.readFileSync(resolvedPath);
-  const dec = decodeKekMaterial(raw);
-  raw.fill(0);
-
-  if (dec.status === 'ok' && dec.key.length >= 32) return dec.key;
-  if (dec.status === 'placeholder' || dec.status === 'empty') {
-    if (requireKek) throw new Error('enclave_kek_placeholder_unrotated');
-    return null;
+  // Priority 2: Verified kernel in-RAM `tmpfs` KEK (`/dev/shm/superdex_kek_<uid>` or explicit `ramKekPath`)
+  const allowDefaultRamPath =
+    Boolean(ramKekPath) ||
+    (!kekPath && !process.env.SUPERDEX_KEK_FILE) ||
+    Boolean(kekPath && path.resolve(String(kekPath)) === DEFAULT_KEK_PATH);
+  if (!disableRamKekFallback && allowDefaultRamPath) {
+    const resolvedRamPath = ramKekPath || getDefaultRamKekPath();
+    if (fs.existsSync(resolvedRamPath)) {
+      if (!isVerifiedRamTmpfsPath(resolvedRamPath, { mountInfoText, allowNonTmpfsForTest })) {
+        throw new Error('enclave_ram_tmpfs_unavailable');
+      }
+      const rawRam = fs.readFileSync(resolvedRamPath);
+      const decRam = decodeKekMaterial(rawRam);
+      rawRam.fill(0);
+      if (decRam.status === 'ok' && decRam.key.length >= 32) {
+        return { key: decRam.key, source: 'ram_tmpfs' };
+      }
+      if (decRam.status === 'weak') {
+        throw new Error('enclave_kek_too_weak');
+      }
+    }
   }
-  throw new Error('enclave_kek_too_weak');
+
+  if (requireKek) {
+    throw new Error(sawPlaceholder ? 'enclave_kek_placeholder_unrotated' : 'enclave_kek_required');
+  }
+  return { key: null, source: null };
+}
+
+function loadEnclaveKek(opts = {}) {
+  return loadEnclaveKekWithSource(opts).key;
 }
 
 function sealJsonObject(obj, kekBuf, { label = 'keyshare' } = {}) {
@@ -262,17 +432,20 @@ function readSealedJson(filePath, enclaveOpts = {}) {
 
 function inspectKeyDirPosture(keyDir, enclaveOpts = {}) {
   let kekPresent = false;
+  let kekSource = null;
   try {
-    const kek = loadEnclaveKek({ ...enclaveOpts, requireKek: false });
-    if (kek) {
+    const res = loadEnclaveKekWithSource({ ...enclaveOpts, requireKek: false });
+    if (res.key) {
       kekPresent = true;
-      kek.fill(0);
+      kekSource = res.source;
+      res.key.fill(0);
     }
   } catch {
     kekPresent = false;
+    kekSource = null;
   }
 
-  const keyFiles = ['btc-schnorr.json', 'ed25519.json', 'l1-signer.json', 'cluster-meta.json'];
+  const keyFiles = ['btc-schnorr.json', 'ed25519.json', 'l1-signer.json', 'cluster-meta.json', 'xmr-view.json'];
   let filesTotal = 0;
   let filesSealed = 0;
   if (keyDir && fs.existsSync(keyDir)) {
@@ -291,14 +464,22 @@ function inspectKeyDirPosture(keyDir, enclaveOpts = {}) {
     }
   }
 
+  const isoInfo = isIsolatedKeysDirectory(keyDir, {
+    mountInfoText: enclaveOpts.mountInfoText ?? null,
+  });
+  const envVars = readSashimonoEnvVars(enclaveOpts.stateDir || null);
+
   return {
     kekPresent,
+    kekSource,
     requireKek: Boolean(enclaveOpts.requireKek),
-    isolatedKeysVolume: Boolean(keyDir && path.resolve(keyDir) === '/keys'),
+    isolatedKeysVolume: isoInfo.isolated,
+    keyDirMountPoint: isoInfo.mountPoint,
+    keyDirFsType: isoInfo.fsType,
     filesTotal,
     filesSealed,
     allSealed: filesTotal > 0 && filesSealed === filesTotal,
-    securityLevel: process.env.INTERNAL_SECURITY_LEVEL || null,
+    securityLevel: envVars.INTERNAL_SECURITY_LEVEL || null,
   };
 }
 
@@ -620,6 +801,100 @@ function openSwarmSealedKey(sealedBase64OrBuf, ed25519Seed32, { validateSwarmKey
   }
 }
 
+function extractRawEd25519NodePriv32(privHexOrBuf) {
+  if (Buffer.isBuffer(privHexOrBuf) || privHexOrBuf instanceof Uint8Array) {
+    const b = Buffer.from(privHexOrBuf);
+    if (b.length === 32) return b;
+    if (b.length === 33 && b[0] === 0xed) return Buffer.from(b.subarray(1, 33));
+    if (b.length === 64) return Buffer.from(b.subarray(0, 32));
+    if (b.length === 65 && b[0] === 0xed) return Buffer.from(b.subarray(1, 33));
+    throw new Error(`Invalid Ed25519 node private key length: ${b.length}`);
+  }
+  let s = String(privHexOrBuf || '').trim().toLowerCase();
+  if ((s.length === 66 || s.length === 130) && s.startsWith('ed')) s = s.slice(2);
+  if (/^[0-9a-f]{128}$/.test(s)) return Buffer.from(s.slice(0, 64), 'hex');
+  if (/^[0-9a-f]{64}$/.test(s)) return Buffer.from(s, 'hex');
+  throw new Error('Invalid Ed25519 node private key hex');
+}
+
+function sealKekForValidatorNode(kekBufOrHex, nodePubKeyHex) {
+  const dec = decodeKekMaterial(kekBufOrHex);
+  if (dec.status !== 'ok' || !dec.key || dec.key.length < 32) {
+    throw new Error('enclave_kek_too_weak');
+  }
+  const kekHex = dec.key.toString('hex');
+  dec.key.fill(0);
+  const cleanNodePub = String(nodePubKeyHex || '').trim().toLowerCase();
+  const sealed = sealSwarmKeyForEd25519Pub(kekHex, cleanNodePub);
+  return {
+    sealedBase64: sealed.sealedBase64,
+    nodePublicKey: cleanNodePub,
+  };
+}
+
+function provisionValidatorRamKek({
+  payload,
+  signatureHex,
+  ownerPubKeyHex,
+  expectedContractId = null,
+  nodePublicKey,
+  nodePrivateKey,
+  verifyOwnerSigFn,
+  enclaveOpts = {},
+  nowMs = Date.now(),
+}) {
+  if (!ownerPubKeyHex) throw new Error('enclave_owner_pubkey_not_configured');
+  if (!nodePublicKey || !nodePrivateKey) throw new Error('enclave_node_keys_unavailable');
+  if (!payload || typeof payload !== 'object' || payload.action !== 'enclave_provision_kek') {
+    throw new Error('invalid_enclave_kek_payload');
+  }
+  const cleanNodePub = String(nodePublicKey).trim().toLowerCase();
+  const payloadNodePub = String(payload.nodePublicKey || '').trim().toLowerCase();
+  if (payloadNodePub !== cleanNodePub) {
+    throw new Error('enclave_kek_node_mismatch');
+  }
+  if (expectedContractId && payload.contractId && String(payload.contractId) !== String(expectedContractId)) {
+    throw new Error('enclave_kek_contract_mismatch');
+  }
+  const ts = Number(payload.timestampMs || 0);
+  if (!Number.isFinite(ts) || Math.abs(Number(nowMs) - ts) > 300_000) {
+    throw new Error('enclave_kek_timestamp_expired');
+  }
+  if (typeof verifyOwnerSigFn !== 'function' || !verifyOwnerSigFn(payload, signatureHex, ownerPubKeyHex)) {
+    throw new Error('unauthorized_owner_signature');
+  }
+  if (!payload.sealedKekBase64 || typeof payload.sealedKekBase64 !== 'string') {
+    throw new Error('missing_sealed_kek');
+  }
+
+  const ramPath = enclaveOpts.ramKekPath || getDefaultRamKekPath();
+  if (!isVerifiedRamTmpfsPath(ramPath, {
+    mountInfoText: enclaveOpts.mountInfoText ?? null,
+    allowNonTmpfsForTest: Boolean(enclaveOpts.allowNonTmpfsForTest),
+  })) {
+    throw new Error('enclave_ram_tmpfs_unavailable');
+  }
+
+  const priv32 = extractRawEd25519NodePriv32(nodePrivateKey);
+  let decoded = null;
+  try {
+    const kekText = openSwarmSealedKey(payload.sealedKekBase64, priv32, { validateSwarmKeyFormat: false });
+    decoded = decodeKekMaterial(kekText);
+    if (decoded.status !== 'ok' || !decoded.key || decoded.key.length < 32) {
+      throw new Error('enclave_kek_too_weak');
+    }
+    writeFileAtomic0600(ramPath, decoded.key.toString('hex'));
+    return {
+      ok: true,
+      kekSource: 'ram_tmpfs',
+      ramKekPath: ramPath,
+    };
+  } finally {
+    priv32.fill(0);
+    if (decoded?.key) decoded.key.fill(0);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 3. Safe Enclave Host Hardening & RSA-PSS Integrity Check Verifier
 // ---------------------------------------------------------------------------
@@ -706,6 +981,42 @@ function verifySafeEnclaveAttestation(
   };
 }
 
+function inspectPublicEvrPanelTelemetry(apiJson, { allowedApiHashes = null, allowedSshHashes = null } = {}) {
+  const apiVersion = apiJson?.apiVersion ?? null;
+  const evernodeVersion = apiJson?.version ?? null;
+  const cpuModelName = apiJson?.cpuModelName || null;
+  const userInstallVersion = apiJson?.userinstall?.version ?? null;
+  const tee = apiJson?.tee && typeof apiJson.tee === 'object'
+    ? {
+        supported: Boolean(apiJson.tee.supported),
+        type: String(apiJson.tee.type || 'none').toLowerCase(),
+        tsmConfigfs: Boolean(apiJson.tee.tsmConfigfs),
+        provider: apiJson.tee.provider || null,
+        device: apiJson.tee.device || null,
+      }
+    : { supported: false, type: 'none', tsmConfigfs: false, provider: null, device: null };
+
+  const hasHostHardening = Boolean(apiJson?.hostHardening && typeof apiJson.hostHardening === 'object');
+  const attestation = hasHostHardening
+    ? verifySafeEnclaveAttestation(
+        { hostHardening: apiJson.hostHardening },
+        { requireSignature: false, requireTee: false, allowedApiHashes, allowedSshHashes }
+      )
+    : { ok: false, errors: ['missing_hostHardening_telemetry'], teeType: tee.type, signatureVerified: false };
+
+  return {
+    apiVersion,
+    evernodeVersion,
+    userInstallVersion,
+    cpuModelName,
+    hostHardeningPresent: hasHostHardening,
+    hostHardeningVerified: attestation.ok,
+    hostHardeningErrors: attestation.errors,
+    hostHardening: hasHostHardening ? apiJson.hostHardening : null,
+    tee,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // 4. Safe Enclave Image-Tag Settings Builder & Node-Local RPC Secrets Loader
 // ---------------------------------------------------------------------------
@@ -728,6 +1039,7 @@ function buildSafeEnclaveImageRef({
   readOnly = false,
   securityApi = null,
   env = {},
+  numberedSwitches = false,
 } = {}) {
   const cleanBase = String(baseImage || '').trim();
   if (!cleanBase || cleanBase.includes('--')) {
@@ -744,12 +1056,14 @@ function buildSafeEnclaveImageRef({
     }
   }
 
-  const normLevel = String(secLevel || 'high').toLowerCase();
-  if (!['none', 'low', 'mid', 'high'].includes(normLevel)) {
-    throw new Error(`Unsupported Safe Enclave secLevel: ${secLevel}`);
+  const parts = [cleanBase];
+  if (secLevel !== null && secLevel !== undefined && secLevel !== '') {
+    const normLevel = String(secLevel).toLowerCase();
+    if (!['none', 'low', 'mid', 'high'].includes(normLevel)) {
+      throw new Error(`Unsupported Safe Enclave secLevel: ${secLevel}`);
+    }
+    parts.push(`--seclevel--${normLevel}`);
   }
-
-  const parts = [cleanBase, `--seclevel--${normLevel}`];
 
   if (securityApi) {
     if (!/^https:\/\/[A-Za-z0-9.-]+(:\d+)?(\/.*)?$/.test(String(securityApi))) {
@@ -774,6 +1088,7 @@ function buildSafeEnclaveImageRef({
     }
   }
 
+  let volIdx = 1;
   for (const vol of volumes || []) {
     const cleanVol = String(vol || '').trim().replace(/^\/+/, '');
     if (!cleanVol || cleanVol === 'home' || cleanVol === 'contract' || cleanVol.includes('..')) {
@@ -782,9 +1097,11 @@ function buildSafeEnclaveImageRef({
     if (!/^[a-zA-Z0-9._/-]{1,64}$/.test(cleanVol)) {
       throw new Error(`Invalid Safe Enclave volume characters: ${vol}`);
     }
-    parts.push(`--vol--${escapeSashimonoTagValue(cleanVol)}`);
+    const flag = numberedSwitches ? `--vol${volIdx++}--` : '--vol--';
+    parts.push(`${flag}${escapeSashimonoTagValue(cleanVol)}`);
   }
 
+  let secIdx = 1;
   for (const sec of secrets || []) {
     const cleanSec = String(sec || '').trim();
     if (!/^[a-zA-Z0-9._-]{1,64}$/.test(cleanSec)) {
@@ -793,9 +1110,11 @@ function buildSafeEnclaveImageRef({
     if (['none', 'low', 'mid', 'high'].includes(cleanSec.toLowerCase())) {
       throw new Error(`Ambiguous legacy secret name not allowed: ${cleanSec}`);
     }
-    parts.push(`--sec--${cleanSec}`);
+    const flag = numberedSwitches ? `--sec${secIdx++}--` : '--sec--';
+    parts.push(`${flag}${cleanSec}`);
   }
 
+  let envIdx = 1;
   for (const [k, v] of Object.entries(env || {})) {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) {
       throw new Error(`Invalid environment variable key: ${k}`);
@@ -803,7 +1122,8 @@ function buildSafeEnclaveImageRef({
     if (RESERVED_SASHIMONO_ENV_KEYS.has(k)) {
       throw new Error(`Reserved Sashimono host env key rejected: ${k}`);
     }
-    parts.push(`--env--${k}-${escapeSashimonoTagValue(v)}`);
+    const flag = numberedSwitches ? `--env${envIdx++}--` : '--env--';
+    parts.push(`${flag}${k}-${escapeSashimonoTagValue(v)}`);
   }
 
   return parts.join('');
@@ -829,6 +1149,12 @@ module.exports = {
   DEFAULT_SAFE_ENCLAVE_IMAGE,
   KNOWN_APPARMOR_PROFILE_HASHES,
   RESERVED_SASHIMONO_ENV_KEYS,
+  getDefaultRamKekPath,
+  inspectPathMountInfo,
+  isIsolatedKeysDirectory,
+  isVerifiedRamTmpfsPath,
+  readSashimonoEnvVars,
+  loadEnclaveKekWithSource,
   loadEnclaveKek,
   sealJsonObject,
   unsealJsonObject,
@@ -838,9 +1164,13 @@ module.exports = {
   hsalsa20,
   poly1305Mac,
   normalizeEd25519Pub32,
+  extractRawEd25519NodePriv32,
   sealSwarmKeyForEd25519Pub,
   openSwarmSealedKey,
+  sealKekForValidatorNode,
+  provisionValidatorRamKek,
   verifySafeEnclaveAttestation,
+  inspectPublicEvrPanelTelemetry,
   escapeSashimonoTagValue,
   buildSafeEnclaveImageRef,
   loadEnclaveRpcSecrets,

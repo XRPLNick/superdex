@@ -1205,6 +1205,31 @@ describe('Universal 10-Chain / 16-Asset Zero-Prefund JIT Liquidity Aggregator', 
     assert.equal(qEvrXmr.best.venue, 'xrpl_dex:XAH+kraken_public_spot');
     assert.ok(qEvrXmr.best.netSolverOutAtomic > 20_000_000_000n);
 
+    // 3b. Verify secondary Bitrue XAHUSDT/EVRUSDT + Kraken XMRUSD public orderbook pricing across all 16 assets!
+    const dualSpot = new PublicSpotOrderbookVenue({
+      config,
+      httpTransport: async (url) => {
+        if (url.includes('symbol=EVRUSDT')) {
+          return { bids: [['0.14', '500', []]], asks: [['0.142', '500', []]] };
+        }
+        if (url.includes('symbol=XAHUSDT')) {
+          return { bids: [['0.03', '5000', []]], asks: [['0.031', '5000', []]] };
+        }
+        if (url.includes('pair=XMRUSD')) {
+          return { error: [], result: { XXMRZUSD: { bids: [['350.0', '50', 1]], asks: [['352.0', '50', 1]] } } };
+        }
+        return { error: ['unknown pair'], result: {} };
+      },
+    });
+    assert.equal(dualSpot.supportsPair('EVR', 'XMR'), true);
+    assert.equal(dualSpot.supportsPair('XAH', 'XMR'), true);
+    const qBitrueEvrXmr = await dualSpot.quoteAssetPair({ inputAsset: 'EVR', outputAsset: 'XMR', amountInAtomic: 10_000_000n }); // 10 EVR -> $1.40 -> ~0.00395 XMR
+    assert.equal(qBitrueEvrXmr.ok, true);
+    assert.ok(qBitrueEvrXmr.amountOutAtomic > 3_500_000_000n);
+    const qBitrueXahXmr = await dualSpot.quoteAssetPair({ inputAsset: 'XAH', outputAsset: 'XMR', amountInAtomic: 100_000_000n }); // 100 XAH -> $3.00 -> ~0.0084 XMR
+    assert.equal(qBitrueXahXmr.ok, true);
+    assert.ok(qBitrueXahXmr.amountOutAtomic > 7_500_000_000n);
+
     // 4. Verify DirectL1DeliveryExecutor builds valid signed wire transactions for ALL 10 L1 chains!
     const priv = (b) => Buffer.alloc(32, b);
     const xrplSeed = txCodecs.encodeXrplEd25519Seed(Buffer.alloc(16, 0x61));

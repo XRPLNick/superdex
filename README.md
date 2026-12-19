@@ -83,6 +83,7 @@ The entire exchange executes inside a single deterministic HotPocket round loop 
 
 | Proof | Route / Mode | Inbound L1 Deposit | Outbound Threshold-Signed Payout |
 |---|---|---|---|
+| **Zero-Prefund Aggregator + Safe Enclave** | `EVR → XMR` (Cluster #6 `evrPanel v3.1`, `vaultTotals.XMR = 0`, `100%` KEK-sealed) | `0.004 EVR` — [`9B7C6CA4…`](https://xahauexplorer.com/en/tx/9B7C6CA4D2400D61E381378A220F81A4A5A8DB046D252BC31CA6DEC28DBBBE23) (`#27921387`, `rfq-y-1`) | `0.000001475726 XMR` — [`baed5cc4…`](https://xmrchain.net/tx/baed5cc4521438adc9347a63dafb30eb0ad864459d2b8ca7136e1d44e407b6b1) (`#3830534`, `ringSize 16`, `10/10` confs BFT-settled, `10/10` & `15/15` KEK-encrypted keys) |
 | **Monero FROST-CLSAG** | `ADA → XMR` (Cluster #5 `evrPanel`) | `1.5 ADA` — [`54777440…`](https://cardanoscan.io/transaction/547774402b894b9cd693f526ffee9a109dc298cdb96289aae2a7bb672078c99f) (Conway CBOR) | `0.00081834375 XMR` — [`a3bd24cc…`](https://xmrchain.net/tx/a3bd24cc0f9cf8f3b8f3004a086a2ea158505dfc639785e71b0dd818dd45a8d9) (`#3830414`, `3-of-4` `FROST-CLSAG` + `Bulletproofs+`, `ringSize 16`) |
 | **Monero `8…` Subaddresses** | `XMR → ADA` & `XMR → RLUSD` | `0.001 XMR` [`b67a87e4…`](https://xmrchain.net/tx/b67a87e4e6d1dbf565243a9ef2754e552e80ba0b5e4509317b722b13a4543f65) (`#3830404`) · [`7f4b738d…`](https://xmrchain.net/tx/7f4b738d0a62b91bdabba945e7dd355bf58d5b3c321329acded346c1bad27ff1) (`#3830366`) | `1.5 ADA` [`914c619f…`](https://cardanoscan.io/transaction/914c619f8f234a0eab13c8f6797ce039326ba8276f0a089aef9cc40d7cd929dd) (`3-of-4` `ed25519_FROST`) · `0.05 RLUSD` [`99CC75C0…`](https://xrpscan.com/tx/99CC75C0EA7537D51F612189B37578E6AA2BB5D19F63A052C17631E98BE0B772) (`3-of-4` MultiSign) |
 | **Everlink ILP/STREAM** | `XRP → ADA` (Cluster #4 `evrPanel`) | `PayChannelCreate` [`5017248E…`](https://xrpscan.com/tx/5017248EFBEB2C70E2DD599215CCEB67371825861DA97406FA53C6FDFA0BF05B) · `3/3` RFC-39 pkts | `PayChannelClaim` [`E68A6EAD…`](https://xrpscan.com/tx/E68A6EAD662F91C9CB56FFAFB2DE779ACCBF051DF67ADD810A8F06DA026D466C) · `1.757395 ADA` [`8a36e45c…`](https://cardanoscan.io/transaction/8a36e45c7884b8b968053971d4dcacee12a2e9a67eea22e72f799b8d1eacf555) (`ed25519_FROST`) |
@@ -103,7 +104,7 @@ Full verification walkthrough and secret-free JSON receipts: [docs/proof.md](doc
 
 ```bash
 npm install
-npm test                  # 58/58 unit, 10-chain crypto (incl. Monero FROST-CLSAG + Bulletproofs+), Zero-Prefund JIT Aggregator, Everlink ILP/STREAM, Sovereign Mesh, Safe Enclave, Keeper, SDK & red-team tests
+npm test                  # 60/60 unit, 10-chain crypto (incl. Monero FROST-CLSAG + Bulletproofs+), Zero-Prefund JIT Aggregator, Everlink ILP/STREAM, Sovereign Mesh, Safe Enclave, Keeper, SDK & red-team tests
 npm run demo              # End-to-end 5-of-7 deterministic simulation
 npm run keeper -- --quote RLUSD/XMR --amount 100000000       # Multi-venue 16-asset aggregator quote dry-run
 npm run keeper -- --solve-rfq --cluster deploy/mainnet/out/cluster.mainnet.json --dry-run
@@ -152,8 +153,8 @@ npm run mainnet:teardown        # Cleanly terminate Evernode Mainnet leases & re
 | [`src/bridge/`](src/bridge/) | 10-chain NPL DKG, private XMR view-key sealing & `FROST`/`FROST-CLSAG` orchestration (`npl-bus.js`, `mesh-bridge.js`), IPv4 `/16` / IPv6 `/48` / ASN quorum guard, `Sovereign Mesh` 10-daemon loopback profile (`sovereign-mesh-profile.js`), and local-first multi-provider L1 RPC adapters (`rpc-adapters.js`) |
 | [`sdk/`](sdk/) · [`web/`](web/) | Universal browser + Node Ed25519 Client SDK & BFT quorum reader ([`sdk/superdex-client.js`](sdk/superdex-client.js)), permissionless Xahau/XRPL Native-DEX Arbitrage & Market-Maker Keeper ([`sdk/keeper.js`](sdk/keeper.js)), and static Swiss-Modernist serverless trading terminal ([`web/index.html`](web/index.html), [`web/superdex-browser.js`](web/superdex-browser.js)) |
 | [`config/`](config/) · [`scripts/`](scripts/) | Hardened `hp.cfg.override`, 10-chain / 16-asset & Sovereign Mesh loopback config templates (`superdex.config.sovereign-mesh.json`), deterministic contract bundler (`build-contract.js`), browser bundler (`build-web.js`), and keeper CLI (`run-keeper.js`) |
-| [`deploy/`](deploy/) | Local Podman `hpcore`, Testnet compose stack, Sashimono bundler, `--enclave-only` host discovery, master-key retirement, and Mainnet lifecycle & Cluster #4–#5 proof runners |
-| [`sim/`](sim/) · [`test/`](test/) | 5-of-7 in-process cluster simulator (`npm run demo`) and 54-test unit, 10-chain crypto (incl. live Monero Mainnet HF16 RingCT v2 + `FROST-CLSAG` + `Bulletproofs+`), Everlink ILP/STREAM, Native-DEX Keeper, Sovereign Mesh, Safe Enclave, multi-hop, SDK, and red-team regression suite (`npm test`) |
+| [`deploy/`](deploy/) | Local Podman `hpcore`, Testnet compose stack, Sashimono bundler, `--enclave-only` host discovery, master-key retirement, and Mainnet lifecycle & Cluster #4–#6 proof runners |
+| [`sim/`](sim/) · [`test/`](test/) | 5-of-7 in-process cluster simulator (`npm run demo`) and 60-test unit, 10-chain crypto (incl. live Monero Mainnet HF16 RingCT v2 + `FROST-CLSAG` + `Bulletproofs+`), Zero-Prefund JIT Aggregator, Everlink ILP/STREAM, Native-DEX Keeper, Sovereign Mesh, Safe Enclave, multi-hop, SDK, and red-team regression suite (`npm test`) |
 | [`proofs/`](proofs/) · [`docs/`](docs/) | Machine-readable Mainnet receipts, verification guide ([docs/proof.md](docs/proof.md)), and Swiss-Modernist brand assets ([docs/brand/](docs/brand/)) |
 
 ## Documentation
@@ -161,6 +162,7 @@ npm run mainnet:teardown        # Cleanly terminate Evernode Mainnet leases & re
 | Guide | Topics |
 |---|---|
 | [Mainnet Verification](docs/proof.md) | Validator rosters, retired vault proofs, and explorer links across Monero, Xahau, XRPL, Cardano, and Bitcoin |
+| [Cluster #6 Safe Enclave + Zero-Prefund `EVR → XMR` Receipt](proofs/mainnet-cluster6-enclave-zero-prefund-evr-xmr-proof.json) | Machine-readable Cluster #6 JSON receipt (`100%` mandatory KEK + isolated Docker volumes + `AES-256-GCM-HKDF-SHA256` encrypted key files, `evrPanel v3.1` AppArmor/Yama verification, and live zero-prefund `EVR → XMR` Mainnet swap with `vaultTotals.XMR = 0`) |
 | [Cluster #5 Monero FROST-CLSAG Receipt](proofs/mainnet-cluster5-enclave-monero-frost-clsag-proof.json) | Machine-readable Cluster #5 JSON receipt (`evrPanel` Safe Enclave, `ADA → XMR` `3-of-4` `FROST-CLSAG` + `Bulletproofs+`, `XMR → ADA` `ed25519_FROST`, and `XMR → RLUSD` `3-of-4` MultiSign) |
 | [Cluster #4 Enclave + ILP + Keeper Receipt](proofs/mainnet-cluster4-enclave-everlink-keeper-proof.json) | Machine-readable Cluster #4 JSON receipt (`evrPanel` Safe Enclave, Everlink `ILP/STREAM` `XRP → ADA`, `PayChannelClaim` sweeps, and `SuperDexKeeper` `XRP/RLUSD` arbitrage) |
 | [4-Chain Live Swaps Receipt](proofs/mainnet-4chain-live-swaps-proof.json) | Machine-readable Cluster #3 JSON receipt (`EVR → BTC → RLUSD`, `ADA → XRP → RLUSD`, `ed25519_FROST`, `schnorr_FROST`) |

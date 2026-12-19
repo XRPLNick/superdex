@@ -1,0 +1,330 @@
+{
+  "cluster": "Cluster #6 — Safe Enclave Mandatory KEK (100% Encrypted Signing-Key Storage, Isolated Docker Volumes, evrPanel v3.1 Hardening) + Zero-Prefund EVR → XMR Mainnet Liquidity Aggregator Swap",
+  "startedAt": "2026-12-18T09:08:15.161Z",
+  "completedAt": "2026-12-18T09:41:07.000Z",
+  "network": "mainnet",
+  "codeHash": "ce0389f0ea7dab08867decd19d4c6db0e412e165bed889747f49dd6ad9086f2b",
+  "clusterLocked": true,
+  "quorum": {
+    "quorumThreshold": 2,
+    "quorumSize": 2,
+    "thresholdPct": 100
+  },
+  "xahauVault": {
+    "address": "rsCbmjKCT4wcn7owXQxf4c4EQ2XQ8KGnME",
+    "lsfDisableMaster": true,
+    "hasEvrTrustline": true,
+    "startingEvrBalance": "0.07163"
+  },
+  "phase0Funding": {
+    "burnedPriorUriTokens": [],
+    "xahauEvrBuyTxHash": "91710940BF3D0EDD4C092E76BC1EB6F06CC3C1B07C0DD2DC8FAD9CA992A4D932",
+    "startingXah": "1.635337",
+    "startingEvr": "0.0077",
+    "solverUnlockedXmr": "0.010833031316",
+    "solverUnlockedOutputsCount": 2,
+    "moneroStartTipHeight": 3830529
+  },
+  "hosts": [
+    {
+      "index": 1,
+      "hostAddress": "rhn2d6JMfvXEVwe1FyaZeYkz19xR3UEDT3",
+      "domain": "evernode4.sbnodes.org",
+      "asn": "AS7018",
+      "country": "US",
+      "evrPanelVersion": "2.996e",
+      "image": "evernode/sashimono:hp.0.6.5-beta-ubt.20.04-njs.20--extend--all--vol1--var--sec1--superdex_kek",
+      "acquireTxHash": "2719E02929DC77293575F632C9ACA18E740027AE20ED1B97C580DBF80A2D5FB3",
+      "extendTxHash": "64E6484AE5A7B5C7ED64135A93A433E9E028F417890634955F474CE9A0690888",
+      "uriTokenId": "23B66A960C4945E5F0328BFD288D6BE372F2F9E0320F0C95719111A174FF9B6E",
+      "expiryMoment": 26405,
+      "wsUrl": "wss://evernode4.sbnodes.org:30421",
+      "safeEnclave": {
+        "preKekFailClosed": {
+          "kekPresent": false,
+          "requireKek": true,
+          "isolatedKeysVolume": true,
+          "keyDirMountPoint": "/var",
+          "keyDirFsType": "ext4",
+          "filesTotal": 0,
+          "securityLevel": "mid"
+        },
+        "postDkg": {
+          "kekPresent": true,
+          "kekSource": "ram_tmpfs",
+          "requireKek": true,
+          "isolatedKeysVolume": true,
+          "keyDirMountPoint": "/var",
+          "keyDirFsType": "ext4",
+          "filesTotal": 5,
+          "filesSealed": 5,
+          "allSealed": true,
+          "securityLevel": "mid"
+        }
+      },
+      "hostApiTelemetry": {
+        "ok": true,
+        "apiVersion": "2.996e",
+        "evernodeVersion": "1.0.0",
+        "userInstallVersion": "2.997",
+        "cpuModelName": "Intel(R) Xeon(R) CPU E5-2687W v3 @ 3.10G",
+        "hostHardeningPresent": false,
+        "hostHardeningVerified": false,
+        "hostHardeningErrors": [
+          "missing_hostHardening_telemetry"
+        ],
+        "hostHardening": null,
+        "tee": {
+          "supported": false,
+          "type": "none",
+          "tsmConfigfs": false,
+          "provider": null,
+          "device": null
+        }
+      }
+    },
+    {
+      "index": 2,
+      "hostAddress": "rattiE73Lp7eCmJkNe5DLVf22xLkeJmNkM",
+      "domain": "evernode4.zerp.network",
+      "asn": "AS13037",
+      "country": "GB",
+      "evrPanelVersion": "3.1",
+      "image": "evernode/sashimono:hp.0.6.5-beta-ubt.20.04-njs.20--seclevel--mid--extend--all--vol1--var--sec1--superdex_kek",
+      "acquireTxHash": "9AB64D11C848E99F5A3FEDCA53296AFC29F23C74E6FB2ACECB2B632281E6B599",
+      "extendTxHash": "10729E2050E017EC1CDBBA2E01F38A2FE305962C78DCF687733D2489EBE30F96",
+      "uriTokenId": "78584DCD24267839DAF238CF3A4C4A40AA5DD61A5377F65D743E74AD9B708451",
+      "expiryMoment": 26405,
+      "wsUrl": "wss://evernode4.zerp.network:30421",
+      "safeEnclave": {
+        "preKekFailClosed": {
+          "kekPresent": false,
+          "requireKek": true,
+          "isolatedKeysVolume": true,
+          "keyDirMountPoint": "/var",
+          "keyDirFsType": "ext4",
+          "filesTotal": 0,
+          "securityLevel": "mid"
+        },
+        "postDkg": {
+          "kekPresent": true,
+          "kekSource": "ram_tmpfs",
+          "requireKek": true,
+          "isolatedKeysVolume": true,
+          "keyDirMountPoint": "/var",
+          "keyDirFsType": "ext4",
+          "filesTotal": 5,
+          "filesSealed": 5,
+          "allSealed": true,
+          "securityLevel": "mid"
+        }
+      },
+      "hostApiTelemetry": {
+        "ok": true,
+        "apiVersion": 3.1,
+        "evernodeVersion": "1.0.1",
+        "userInstallVersion": "3.1",
+        "cpuModelName": "Intel(R) Xeon(R) CPU E5-2699A v4 @ 2.40G",
+        "hostHardeningPresent": true,
+        "hostHardeningVerified": true,
+        "hostHardeningErrors": [],
+        "hostHardening": {
+          "apparmorEnabled": true,
+          "apiProfile": "sashimono-evernode-api (enforce)",
+          "apiConfined": true,
+          "sshGuardLoaded": true,
+          "sshDaemonConfined": true,
+          "unconfinedAdminSessions": 0,
+          "ptraceScope": 3,
+          "ptraceLocked": true,
+          "apiProfileHash": "1d27f157e9c4392d01b7be53d2cebb0284ee150713c35c9da6a2de09cce98abd",
+          "sshProfileHash": "18f86ef8bb923cb2d5fdf2d1ab474fcd39cdece960d5cb9c635708199753d0a2",
+          "teeType": "none"
+        },
+        "tee": {
+          "supported": false,
+          "type": "none",
+          "tsmConfigfs": false,
+          "provider": null,
+          "device": null
+        }
+      }
+    }
+  ],
+  "companionSafeEnclaveCanaries": {
+    "threeHostTwoOfThreeCanary": {
+      "note": "3-host 2-of-3 (67% private BFT) BGP-ASN-diverse Safe Enclave Mainnet canary (US AS7018 + GB AS13037 evrPanel v3.1 + US AS5650) proving 3/3 fail-closed pre-KEK boot, 3/3 isolated Docker vol1:/var volumes, 3/3 ram_tmpfs KEKs, and 15/15 AES-256-GCM-HKDF-SHA256 encrypted key files (incl. xmr-view.json) live on Evernode Mainnet.",
+      "quorum": {
+        "quorumThreshold": 2,
+        "quorumSize": 3,
+        "thresholdPct": 67
+      },
+      "hosts": [
+        {
+          "domain": "evernode4.sbnodes.org",
+          "asn": "AS7018",
+          "country": "US",
+          "evrPanelVersion": "2.996e",
+          "acquireTxHash": "5887A5EEF4221ED66670077D04F4FFD177F1DB6C2F54E996AF657C260A1D5535",
+          "extendTxHash": "9EFD95F417C60DBA3EE1DADF6968BF3DC6F09F1367B8E9F8A13CEA9CE2F12EAF",
+          "isolatedKeysVolume": true,
+          "filesSealed": "5/5"
+        },
+        {
+          "domain": "evernode4.zerp.network",
+          "asn": "AS13037",
+          "country": "GB",
+          "evrPanelVersion": "3.1",
+          "acquireTxHash": "840A6E6B4181ED7BF75EC5B24EA76A6C41F2A3488D3ACD710F268E037F50E136",
+          "extendTxHash": "7EB1E819D55A29472EF5E15719F966C02FEFD98209CA35C90F945FD035F2CE67",
+          "hostHardeningVerified": true,
+          "isolatedKeysVolume": true,
+          "filesSealed": "5/5"
+        },
+        {
+          "domain": "evernode8.infoevernode.xyz",
+          "asn": "AS5650",
+          "country": "US",
+          "evrPanelVersion": "2.9984e",
+          "acquireTxHash": "428CA91BC83C1F497DA6DC57FAF6ECF0991C1EC6B8DA7BFAF89B735EC37CBA16",
+          "extendTxHash": "4578165F4FF1A9B4295E855281A1BCB5BF0BE3F223E957F3EE515320DB7C11FA",
+          "isolatedKeysVolume": true,
+          "filesSealed": "5/5"
+        }
+      ],
+      "encryptedKeyFilesSealed": 15,
+      "encryptedKeyFilesTotal": 15
+    },
+    "allV31Hpcore066Canary": {
+      "note": "2/2 all-evrPanel v3.1 (GB AS13037 + CA AS16276, uniform ghcr.io/evrpanel/hpcore:0.6.6-ubt.24-njs.20--seclevel--mid--extend--all--vol1--var--sec1--superdex_kek) Mainnet canary verifying 2/2 hostHardeningVerified=true, 2/2 pre-KEK fail-closed, 2/2 isolated vol1:/var volumes, 10/10 encrypted key files, post-DKG round advancement (28->29->30), and 2/2 live IPv4 Xahau container RPC diagnostics ok=true.",
+      "hosts": [
+        {
+          "domain": "evernode4.zerp.network",
+          "asn": "AS13037",
+          "country": "GB",
+          "evrPanelVersion": "3.1",
+          "acquireTxHash": "147AEAF840AE6D11CF6DCC75D08C873D93D9903D0635463183BC02B19A62427E",
+          "extendTxHash": "8C2ABEDBFE0A617950057A8EAAA48A4F5A109191125B04A28EF10976783687FA",
+          "hostHardeningVerified": true,
+          "isolatedKeysVolume": true,
+          "filesSealed": "5/5"
+        },
+        {
+          "domain": "takeme1.runonevernode.cloud",
+          "asn": "AS16276",
+          "country": "CA",
+          "evrPanelVersion": "3.1",
+          "acquireTxHash": "83AE078ED7CAE1A6E06728FFAE7CD3122122BE0A5C165CC3D27DFB70631B5E34",
+          "extendTxHash": "2E6DE555ED4D13FEA710FBC33E8B572BF3ADBAC2774944B28CAB8EB28E475130",
+          "hostHardeningVerified": true,
+          "isolatedKeysVolume": true,
+          "filesSealed": "5/5"
+        }
+      ],
+      "encryptedKeyFilesSealed": 10,
+      "encryptedKeyFilesTotal": 10
+    }
+  },
+  "safeEnclaveAudit": {
+    "preKekFailClosedVerified": true,
+    "kekPresentCount": 2,
+    "requireKekCount": 2,
+    "isolatedKeysVolumeCount": 2,
+    "encryptedKeyFilesSealed": 10,
+    "encryptedKeyFilesTotal": 10,
+    "keyFilesPerValidator": [
+      "btc-schnorr.json",
+      "ed25519.json",
+      "l1-signer.json",
+      "cluster-meta.json",
+      "xmr-view.json"
+    ],
+    "v31HardenedHostsVerified": [
+      "evernode4.zerp.network"
+    ],
+    "hardwareTeeHostsPresent": [],
+    "honestTeeNote": "All leased public Evernode Mainnet hosts currently run non-TEE CPUs (tee.supported=false, type=\"none\"). Software AppArmor pinned SHA-256 + Yama ptrace_scope=3 + Swarm --seclevel--mid + isolated Docker vol1:/var + AES-256-GCM-HKDF-SHA256 in-RAM tmpfs KEK encryption are cryptographically verified; hardware AMD SEV-SNP / Intel TDX quotes require Confidential Compute host silicon."
+  },
+  "zeroPrefundEvrToXmrSwap": {
+    "vaultTotalsXmrBefore": "0",
+    "vaultTotalsXmrAfter": "0",
+    "zeroPrefundXmrVerified": true,
+    "xahauEvrDeposit": {
+      "txHash": "9B7C6CA4D2400D61E381378A220F81A4A5A8DB046D252BC31CA6DEC28DBBBE23",
+      "ledgerIndex": 27921387,
+      "vaultAccount": "rsCbmjKCT4wcn7owXQxf4c4EQ2XQ8KGnME",
+      "amountEvr": "0.004",
+      "amountAtomic": "4000",
+      "memo": "SDEX1:SWAP:XMR:XMR:8C95vA4mGL9Q6auYe6YnwuWop53kM5hhU1PCtgGX25PuiD49DojrM2b5jfiKvjyDk3U5jaPYQ1Ymv5fz6c9k7XvgG1847yh:1255097"
+    },
+    "aggregatorQuote": {
+      "bestVenue": "kraken_public_spot",
+      "bestRoute": [
+        "EVR",
+        "XMR"
+      ],
+      "quotedNetOutPiconero": "1476585",
+      "quotedNetOutXmr": "0.000001476585",
+      "candidatesCount": 6
+    },
+    "rfqIntent": {
+      "intentId": "rfq-y-1",
+      "status": "settled",
+      "traderMoneroSubaddress": "8C95vA4mGL9Q6auYe6YnwuWop53kM5hhU1PCtgGX25PuiD49DojrM2b5jfiKvjyDk3U5jaPYQ1Ymv5fz6c9k7XvgG1847yh",
+      "minOutPiconero": "1255097",
+      "promisedAmountOutPiconero": "1475726",
+      "promisedAmountOutXmr": "0.000001475726",
+      "publicTxKeyRedacted": true,
+      "prematureSettlementBlockedUnder10Confs": true
+    },
+    "moneroDirectDelivery": {
+      "txid": "baed5cc4521438adc9347a63dafb30eb0ad864459d2b8ca7136e1d44e407b6b1",
+      "blockHeight": 3830534,
+      "settledAtTipHeight": 3830543,
+      "confirmationsAtSettlement": 10,
+      "ringSize": 16,
+      "txBytes": 1531,
+      "feePiconero": "32680000",
+      "feeXmr": "0.00003268",
+      "keyImages": [
+        "eb3395019e81961a33e0f46a226c5414acd19deb7cc47da01d2924f026e766a9"
+      ],
+      "cryptoVerified": true,
+      "vout": 0,
+      "globalIndex": "170413573",
+      "outPubKeyHex": "140ff36fce817125a5912b207267067325d2afdbf1562d436e314411cb44a41b",
+      "traderScannerDetectedSubaddrMinor": 2,
+      "traderScannerReceivedPiconero": "1475726",
+      "traderScannerReceivedXmr": "0.000001475726"
+    },
+    "bftSettlement": {
+      "validatorsAgreed": 2,
+      "solverCreditedEvrAtomic": "3990",
+      "solverCreditedEvr": "0.00399",
+      "protocolFeeTreasuryEvrAtomic": "10",
+      "protocolFeeTreasuryEvr": "0.00001",
+      "vaultTotalsEvrAtomic": "4000",
+      "vaultTotalsXmrAtomic": "0"
+    }
+  },
+  "securityControlsSummary": {
+    "thresholdSigning": "PASS (2-of-2 RFC 9591 FROST DKG + private BFT in Cluster #6; 2-of-3 in companion 3-host canary; 3-of-4 in Cluster #5)",
+    "distributedValidatorHosts": "PASS (2/2 distinct BGP ASNs & countries: US AS7018 + GB AS13037; companion all-v3.1 GB AS13037 + CA AS16276; companion 3-host US AS7018 + GB AS13037 + US AS5650)",
+    "encryptionKeysPresent": "PASS (2/2 in-RAM kernel tmpfs KEKs via owner-signed crypto_box_seal ReadRequest; 3/3 in companion 3-host canary)",
+    "mandatoryKeyEncryption": "PASS (2/2 requireKek=true, pre-KEK fail-closed verified with 0 plaintext key files on disk; 3/3 in companion 3-host canary)",
+    "isolatedKeyVolumes": "PASS (2/2 isolated Docker vol1:/var -> /var/tmp/superdex-keys outside /contract; 3/3 in companion 3-host canary)",
+    "encryptedKeyFiles": "PASS (10/10 = 5/5 per validator AES-256-GCM-HKDF-SHA256 sealed incl. xmr-view.json; 15/15 in companion 3-host canary)",
+    "hostKernelHardeningVerified": "PASS on evrPanel v3.1 (evernode4.zerp.network & takeme1.runonevernode.cloud: AppArmor pinned SHA-256 + Yama ptrace_scope=3 + unconfinedAdminSessions=0)",
+    "hardwareTeeAttestation": "N/A on current public Evernode VPS hardware (tee.supported=false, type=\"none\" — honestly reported, zero fabricated quotes)"
+  },
+  "teardown": {
+    "terminatedLeases": [
+      "23B66A960C4945E5F0328BFD288D6BE372F2F9E0320F0C95719111A174FF9B6E",
+      "78584DCD24267839DAF238CF3A4C4A40AA5DD61A5377F65D743E74AD9B708451"
+    ],
+    "burnedUriTokens": [],
+    "finalTenantXah": "1.613908",
+    "finalTenantEvr": "0.0015",
+    "finalTenantOwnerCount": 1
+  }
+}

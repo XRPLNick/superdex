@@ -9,7 +9,12 @@ const { executeRound, loadStateOrInit, writeJsonAtomic } = require('./round');
 const { computeSrcCodeHash, verifySealedCodeHash } = require('./bridge/mesh-bridge');
 const { NplBroker } = require('./bridge/npl-bus');
 const { SuperDexLiveBridge, mergeRpcConfigSecrets } = require('./bridge/rpc-adapters');
-const { inspectKeyDirPosture, loadEnclaveRpcSecrets } = require('./crypto/enclave');
+const {
+  inspectKeyDirPosture,
+  inspectPathMountInfo,
+  loadEnclaveRpcSecrets,
+  provisionValidatorRamKek,
+} = require('./crypto/enclave');
 
 const ROUND_WATCHDOG_MS = 240_000;
 const READ_QUERY_TYPES = new Set([
@@ -44,10 +49,20 @@ function sanitizePublicRfqIntent(intent) {
  * strictly OUTSIDE HotPocket's FUSE `contract_fs` mount so per-node secrets never
  * enter consensus state hashing (`stateHash`).
  *
- * On Safe Enclave hosts deployed with `--vol--keys`, automatically prefers the
- * isolated Docker volume `/keys` (outside the `/contract` host bind-mount).
+ * On Safe Enclave hosts deployed with `--vol--keys` or `--vol1--var___tmp`, automatically
+ * prefers the isolated Docker volume (`/keys` or `/var/tmp/superdex-keys` when `/var/tmp`
+ * is a dedicated volume mount in `/proc/self/mountinfo`), strictly outside `/contract`.
  */
-function resolveRuntimeDirs(stateDir, { isolatedVolumeDir = '/keys', preferIsolatedVolume = false } = {}) {
+function resolveRuntimeDirs(
+  stateDir,
+  {
+    isolatedVolumeDir = '/keys',
+    fallbackIsolatedMountDir = '/var/tmp',
+    isolatedSubdirName = 'superdex-keys',
+    preferIsolatedVolume = false,
+    mountInfoText = null,
+  } = {}
+) {
   let defaultRoot;
   const marker = `${path.sep}contract_fs${path.sep}`;
   const inContractFs = stateDir.includes(marker);
@@ -63,6 +78,36 @@ function resolveRuntimeDirs(stateDir, { isolatedVolumeDir = '/keys', preferIsola
       if (fs.existsSync(isolatedVolumeDir)) {
         fs.accessSync(isolatedVolumeDir, fs.constants.W_OK);
         resolvedKeyDir = isolatedVolumeDir;
+      }
+    } catch {
+      resolvedKeyDir = null;
+    }
+  }
+
+  if (
+    !resolvedKeyDir &&
+    ((inContractFs && defaultRoot === '/contract') || preferIsolatedVolume || mountInfoText !== null) &&
+    fallbackIsolatedMountDir
+  ) {
+    try {
+      const mountTarget = path.resolve(String(fallbackIsolatedMountDir));
+      const mi = inspectPathMountInfo(mountTarget, mountInfoText);
+      const mp = mi?.mountPoint || null;
+      const isDedicatedOutsideContract =
+        Boolean(mp) &&
+        mp !== '/' &&
+        mp !== '/contract' &&
+        !mp.startsWith('/contract/');
+      if (isDedicatedOutsideContract && fs.existsSync(mountTarget)) {
+        const candidate = path.join(mountTarget, isolatedSubdirName || 'superdex-keys');
+        fs.mkdirSync(candidate, { recursive: true, mode: 0o700 });
+        try {
+          fs.chmodSync(candidate, 0o700);
+        } catch {
+          // ignore if chmod restricted
+        }
+        fs.accessSync(candidate, fs.constants.W_OK);
+        resolvedKeyDir = candidate;
       }
     } catch {
       resolvedKeyDir = null;
@@ -209,10 +254,12 @@ function handleReadRequest(state, config, req, codeHash = null, extra = {}) {
       vaultAdaAddressHex: state.vaultAdaAddressHex || null,
       signerList: state.signerList || null,
       vaultTotals: state.vaultTotals,
+      treasuryBalances: state.treasuryBalances || {},
       quarantinedSigners: state.quarantinedUntilRound,
       heir: state.heir,
       lastWillActive: state.lastWillActive,
       safeEnclave: extra.safeEnclave || null,
+      rpcDiagnostics: extra.rpcDiagnostics || null,
       codeHash,
     };
   }
@@ -258,6 +305,7 @@ function handleReadRequest(state, config, req, codeHash = null, extra = {}) {
       vaultAddresses: state.vaultAddresses,
       signerList: state.signerList || null,
       vaultTotals: state.vaultTotals,
+      treasuryBalances: state.treasuryBalances || {},
       availableBtcUtxoShards: availUtxos.length,
       availableLtcUtxoShards: availLtcUtxos.length,
       availableAdaUtxoShards: availAdaUtxos.length,
@@ -424,11 +472,22 @@ async function runHotPocketRound(ctx, {
   // Self-sync K_N mesh peers strictly outside contract_fs when genesisBootstrap is configured
   await ensureGenesisMeshPeers(ctx, config, resolvedKeyDir).catch(() => {});
 
+  const enclavePostureOpts = { ...(config.safeEnclave || {}), stateDir };
+  let rpcDiagnostics = null;
+  try {
+    const diagFile = path.join(dirs.cacheDir, 'rpc-diag.json');
+    if (fs.existsSync(diagFile)) {
+      rpcDiagnostics = JSON.parse(fs.readFileSync(diagFile, 'utf8'));
+    }
+  } catch {
+    rpcDiagnostics = null;
+  }
   const statusExtra = {
     nodePublicKey: ctx.publicKey ? String(ctx.publicKey).toLowerCase() : null,
     lclSeqNo: Number(ctx.lclSeqNo || 0),
     unlSize: ctx.unl && typeof ctx.unl.list === 'function' ? ctx.unl.list().length : null,
-    safeEnclave: inspectKeyDirPosture(resolvedKeyDir, config.safeEnclave || {}),
+    safeEnclave: inspectKeyDirPosture(resolvedKeyDir, enclavePostureOpts),
+    rpcDiagnostics,
   };
 
   // hpcore-0.6.6 consensus_fallback execution: cluster stalled below quorum — heal peers & return without mutating state.json!
@@ -462,6 +521,37 @@ async function runHotPocketRound(ctx, {
     const state = loadStateOrInit(stateFile, config, {});
     for (const { user, msg } of parsedByUser) {
       const qType = msg.type || msg.query;
+      if (qType === 'enclave_provision_kek') {
+        const ownerPubKeyHex = config?.genesisBootstrap?.ownerPubKeyHex || config?.safeEnclave?.ownerPubKeyHex || null;
+        try {
+          const provRes = provisionValidatorRamKek({
+            payload: msg.payload,
+            signatureHex: msg.signatureHex,
+            ownerPubKeyHex,
+            expectedContractId: ctx.contractId || null,
+            nodePublicKey: ctx.publicKey,
+            nodePrivateKey: ctx.privateKey,
+            verifyOwnerSigFn: verifyHpOwnerSignature,
+            enclaveOpts: config.safeEnclave || {},
+            nowMs: Date.now(),
+          });
+          await user.send(Buffer.from(JSON.stringify({
+            ok: true,
+            type: 'enclave_provision_kek',
+            nodePublicKey: statusExtra.nodePublicKey,
+            kekSource: provRes.kekSource,
+            safeEnclave: inspectKeyDirPosture(resolvedKeyDir, enclavePostureOpts),
+          }), 'utf8'));
+        } catch (err) {
+          await user.send(Buffer.from(JSON.stringify({
+            ok: false,
+            type: 'enclave_provision_kek',
+            nodePublicKey: statusExtra.nodePublicKey,
+            error: err.message,
+          }), 'utf8'));
+        }
+        continue;
+      }
       if (qType === 'sync_peers') {
         const ps = await ensureGenesisMeshPeers(ctx, config, resolvedKeyDir, { force: true }).catch((err) => ({
           updated: false,
@@ -519,6 +609,18 @@ async function runHotPocketRound(ctx, {
   const readQueries = [];
   const userInputs = [];
   for (const item of parsedByUser) {
+    if (
+      item.msg.type === 'enclave_provision_kek' ||
+      item.msg.query === 'enclave_provision_kek' ||
+      item.msg.action === 'enclave_provision_kek'
+    ) {
+      await item.user.send(Buffer.from(JSON.stringify({
+        ok: false,
+        type: 'enclave_provision_kek',
+        error: 'kek_provision_requires_readonly_channel',
+      }), 'utf8'));
+      continue;
+    }
     if (item.msg.action === 'activate_cluster_unl') {
       const gb = config?.genesisBootstrap;
       if (!gb || !gb.ownerPubKeyHex || !Array.isArray(gb.targetUnl) || gb.targetUnl.length < 2) {
