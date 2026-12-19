@@ -83,6 +83,7 @@ The entire exchange executes inside a single deterministic HotPocket round loop 
 
 | Proof | Route / Mode | Inbound L1 Deposit | Outbound Threshold-Signed Payout |
 |---|---|---|---|
+| **All-in-One UI + `XLS-55d Remit`** | `EVR → XMR` & `XMR → EVR` (Cluster #7 Evernode-hosted UI, `$0` vaults, atomic `0 XAH` activation) | `0.004 EVR` [`D00E9A79…`](https://xahauexplorer.com/en/tx/D00E9A79361F614FD4256FAD935AE4EFD10420DEF8B80A0924407CA562277575) (`#27941461`) · `0.000158 XMR` [`fa975f54…`](https://xmrchain.net/tx/fa975f547a031b3b1e3730fa96c3f7ebf66b14afaa947132465bed570773eb63) (`#3831242`) | `0.000001533803 XMR` [`4150ed4f…`](https://xmrchain.net/tx/4150ed4f3238d47243c26512fa3a668ff3073110fa846ab80c25202bdac7200d) (`10/10` confs) · `Remit` [`8e0298a1…`](https://xahauexplorer.com/en/tx/8e0298a1a276acbae9f7fcb7158d46e7a7f29cae1472a8db809251843a992b03) (`1.70 XAH` + `0.018875 EVR` activating `rf5m7r…6r9f`) |
 | **Zero-Prefund Aggregator + Safe Enclave** | `EVR → XMR` (Cluster #6 `evrPanel v3.1`, `vaultTotals.XMR = 0`, `100%` KEK-sealed) | `0.004 EVR` — [`9B7C6CA4…`](https://xahauexplorer.com/en/tx/9B7C6CA4D2400D61E381378A220F81A4A5A8DB046D252BC31CA6DEC28DBBBE23) (`#27921387`, `rfq-y-1`) | `0.000001475726 XMR` — [`baed5cc4…`](https://xmrchain.net/tx/baed5cc4521438adc9347a63dafb30eb0ad864459d2b8ca7136e1d44e407b6b1) (`#3830534`, `ringSize 16`, `10/10` confs BFT-settled, `10/10` & `15/15` KEK-encrypted keys) |
 | **Monero FROST-CLSAG** | `ADA → XMR` (Cluster #5 `evrPanel`) | `1.5 ADA` — [`54777440…`](https://cardanoscan.io/transaction/547774402b894b9cd693f526ffee9a109dc298cdb96289aae2a7bb672078c99f) (Conway CBOR) | `0.00081834375 XMR` — [`a3bd24cc…`](https://xmrchain.net/tx/a3bd24cc0f9cf8f3b8f3004a086a2ea158505dfc639785e71b0dd818dd45a8d9) (`#3830414`, `3-of-4` `FROST-CLSAG` + `Bulletproofs+`, `ringSize 16`) |
 | **Monero `8…` Subaddresses** | `XMR → ADA` & `XMR → RLUSD` | `0.001 XMR` [`b67a87e4…`](https://xmrchain.net/tx/b67a87e4e6d1dbf565243a9ef2754e552e80ba0b5e4509317b722b13a4543f65) (`#3830404`) · [`7f4b738d…`](https://xmrchain.net/tx/7f4b738d0a62b91bdabba945e7dd355bf58d5b3c321329acded346c1bad27ff1) (`#3830366`) | `1.5 ADA` [`914c619f…`](https://cardanoscan.io/transaction/914c619f8f234a0eab13c8f6797ce039326ba8276f0a089aef9cc40d7cd929dd) (`3-of-4` `ed25519_FROST`) · `0.05 RLUSD` [`99CC75C0…`](https://xrpscan.com/tx/99CC75C0EA7537D51F612189B37578E6AA2BB5D19F63A052C17631E98BE0B772) (`3-of-4` MultiSign) |
@@ -100,48 +101,55 @@ Full verification walkthrough and secret-free JSON receipts: [docs/proof.md](doc
 
 ## Quickstart
 
+### Spin Up Your Own All-in-One SuperDex on Evernode Mainnet (1 Command)
+
+Anyone can clone this repository and launch a complete, sovereign cross-chain SuperDex on Evernode Mainnet — **including the Website Trading Terminal (`/`), Private Operator Dashboard (`/operator`), Safe Enclave encrypted custody, Shared Solver Federation (`/api/federation/*`), and the autonomous 12-chain Zero-Prefund JIT Liquidity Aggregator Solver** — hosted directly on your Evernode validators over Let's Encrypt HTTPS (no external web servers or third-party hosting required):
+
+```bash
+git clone https://github.com/XRPLNick/superdex.git
+cd superdex
+npm install
+npm run up -- --mode evernode
+```
+
+1. **First run**: Automatically generates encrypted `0o600` operator wallets and prints **one single Xahau Mainnet funding address** (`~4 XAH` recommended — no separate `EVR`, `XMR`, `BTC`, or `SOL` vault pre-funding required).
+2. **Second run (`npm run up -- --mode evernode`)**:
+   - Auto-sets your `EVR` trustline, auto-activates your Xahau entry vault, and automatically buys required `EVR` on the Xahau Mainnet Native DEX.
+   - Leases **5 BGP-ASN-diverse PKI-verified `evrPanel` Safe Enclave hosts (`4-of-5` production BFT quorum by default, `--quorum-profile sovereign` for `5-of-7`, `--quorum-profile standard` for `3-of-4`, or `--quorum-profile canary` for `2-of-2`)**, verifies CA-trusted TLS and `gp_tcp_port`, uploads the all-in-one bundle, seals per-validator 32-byte KEKs directly into kernel `tmpfs` (`/dev/shm`), and locks private BFT quorum.
+   - Serves the full **Public Trading UI** (`https://<evernode-host>:<gp_tcp_port>/`) with offline SVG QR codes & atomic Xahau `Remit` (`XLS-55d`) wallet onboarding, plus your SHA-256 token-gated **Railway-style Private Operator Dashboard** (`https://<evernode-host>:<gp_tcp_port>/operator` — interactive Architecture topology canvas, Service Inspector drawer, Observability metrics, live Logs, and `⌘K` Command Palette).
+   - Starts the built-in **Zero-Prefund JIT Liquidity Aggregator & Shared Solver Federation Mesh** (`SuperDexJitSolver` / `FederatedSolverMesh`) exposing `/api/federation/rfqs` & Ed25519-verified `/api/federation/announce` so external solvers can competitively bid (`lock_rfq_intent` / `bid_rfq_intent`) and settle cross-chain swaps across Xahau DEX, XRPL DEX, NEAR Intents 1Click, THORChain, Solana Jupiter, and Kraken/Bitrue Spot (including native Monero RingCT v2 & atomic Xahau `XLS-55d Remit`).
+
+```bash
+# Optional flags & operator commands
+npm run up -- --mode evernode --quorum-profile sovereign          # 5-of-7 institutional BFT quorum (f=2 fault tolerance)
+npm run up -- --mode evernode --quorum-profile canary             # 2-of-2 low-reserve dev canary
+npm run up -- --mode evernode --federation-peers https://peer1:30333,https://peer2:34231
+npm run up -- --mode evernode --teardown                          # Terminate leases & reclaim XAH reserves
+npm run up                                                        # Instant local sandbox terminal (< 2s)
+npm run operator                                                  # Local Private Operator Dashboard (/operator)
+npm run check-update                                              # Check XRPLNick/superdex for GitHub updates
+npm run update                                                    # Pull latest commit & rebuild sealed contract + web UI
+```
+
 ### Install, Test & Build
 
 ```bash
 npm install
-npm test                  # 60/60 unit, 10-chain crypto (incl. Monero FROST-CLSAG + Bulletproofs+), Zero-Prefund JIT Aggregator, Everlink ILP/STREAM, Sovereign Mesh, Safe Enclave, Keeper, SDK & red-team tests
+npm test                  # Full unit, 12-chain crypto (incl. Monero FROST-CLSAG + Bulletproofs+, ZEC, DASH), Xahau Remit, QR SVG, Zero-Prefund JIT Aggregator, Safe Enclave & red-team suite
 npm run demo              # End-to-end 5-of-7 deterministic simulation
-npm run keeper -- --quote RLUSD/XMR --amount 100000000       # Multi-venue 16-asset aggregator quote dry-run
-npm run keeper -- --solve-rfq --cluster deploy/mainnet/out/cluster.mainnet.json --dry-run
+npm run keeper -- --quote EVR/XMR --amount 100000000         # Multi-venue 18-asset aggregator quote dry-run
+npm run keeper -- --solve-rfq --cluster deploy/mainnet/out/cluster.mainnet.json --wallets deploy/mainnet/out/wallets.mainnet.json --auto-source
 npm run build:sashimono   # Sealed Node-20 bundle + deterministic Sashimono bundle.zip
 npm run build:web         # Zero-Node-polyfill browser bundle -> web/superdex-browser.js
 ```
 
-### Launch the Serverless Web Trading Terminal
-
-Host [`web/`](web/) on IPFS, GitHub Pages, or locally — zero API server required:
-
-```bash
-python3 -m http.server 8420 --directory web
-# Open http://127.0.0.1:8420 (runs the authentic pure-BigInt 9-chain engine in-browser
-# or connects directly to Evernode HotPocket validator wss:// endpoints via BFT quorum)
-```
-
-### Local & Testnet Cluster
+### Local, Testnet & Advanced Staged Deployments
 
 ```bash
 npm run deploy:local                                    # Real 5-node C++ hpcore Podman cluster E2E
 npm run deploy:testnet:verify                           # 5-node hpcore + bitcoind + XRPL/Xahau/Stellar Testnets
 npm run evernode:hosts -- --network mainnet --count 7           # Xahau Registry discovery + BGP ASN/subnet audit
 npm run evernode:hosts:enclave -- --network mainnet --count 7   # Filter strictly to RSA-PSS attested Safe Enclave hosts
-```
-
-### Deploy to Evernode Mainnet (Standard & Safe Enclave)
-
-```bash
-npm run mainnet:init            # Generate local wallets & ASN-diverse host plan (gitignored output)
-npm run mainnet:preflight       # Verify balances, trust lines, host diversity & bundle SHA-256
-npm run mainnet:deploy          # Lease Evernode Mainnet instances & lock BFT cluster
-npm run mainnet:deploy:enclave            # Deploy on evrPanel Safe Enclave (hpcore-0.6.6, --seclevel--high, --vol--keys, --extend--all)
-npm run mainnet:deploy:enclave:autonomous # Autonomous Safe Enclave (--seclevel--mid reboot auto-unlock + --enclave-only host filter)
-npm run mainnet:unlock                    # Verify RSA-PSS AppArmor/Yama Integrity Check, unseal SWMKEY & rotate superdex_kek
-npm run mainnet:retire          # Apply SignerListSet & permanently disable vault master keys
-npm run mainnet:teardown        # Cleanly terminate Evernode Mainnet leases & reclaim reserves
 ```
 
 ## Packages
@@ -162,6 +170,7 @@ npm run mainnet:teardown        # Cleanly terminate Evernode Mainnet leases & re
 | Guide | Topics |
 |---|---|
 | [Mainnet Verification](docs/proof.md) | Validator rosters, retired vault proofs, and explorer links across Monero, Xahau, XRPL, Cardano, and Bitcoin |
+| [Cluster #7 Bidirectional Evernode-Hosted UI + `XLS-55d Remit` Receipt](proofs/mainnet-cluster7-bidirectional-evr-xmr-proof.json) | Machine-readable Cluster #7 JSON receipt (both `0.004 EVR → XMR` and `0.000158 XMR → EVR` initiated through the Evernode-hosted UI with `$0` vaults, `10/10` Monero confs, and atomic `XLS-55d Remit` activating `0 XAH` wallet `rf5m7rgeck5eEkbcAUb8us6Xe6iER46r9f`) |
 | [Cluster #6 Safe Enclave + Zero-Prefund `EVR → XMR` Receipt](proofs/mainnet-cluster6-enclave-zero-prefund-evr-xmr-proof.json) | Machine-readable Cluster #6 JSON receipt (`100%` mandatory KEK + isolated Docker volumes + `AES-256-GCM-HKDF-SHA256` encrypted key files, `evrPanel v3.1` AppArmor/Yama verification, and live zero-prefund `EVR → XMR` Mainnet swap with `vaultTotals.XMR = 0`) |
 | [Cluster #5 Monero FROST-CLSAG Receipt](proofs/mainnet-cluster5-enclave-monero-frost-clsag-proof.json) | Machine-readable Cluster #5 JSON receipt (`evrPanel` Safe Enclave, `ADA → XMR` `3-of-4` `FROST-CLSAG` + `Bulletproofs+`, `XMR → ADA` `ed25519_FROST`, and `XMR → RLUSD` `3-of-4` MultiSign) |
 | [Cluster #4 Enclave + ILP + Keeper Receipt](proofs/mainnet-cluster4-enclave-everlink-keeper-proof.json) | Machine-readable Cluster #4 JSON receipt (`evrPanel` Safe Enclave, Everlink `ILP/STREAM` `XRP → ADA`, `PayChannelClaim` sweeps, and `SuperDexKeeper` `XRP/RLUSD` arbitrage) |

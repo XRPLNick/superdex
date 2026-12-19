@@ -2,17 +2,18 @@
 'use strict';
 
 /**
- * SuperDex Permissionless Native-DEX Arbitrage & Market-Maker Keeper CLI
+ * SuperDex Permissionless Native-DEX Arbitrage, Aggregator & JIT Solver CLI
  *
- * Connects to a live SuperDex HotPocket cluster (`wss://...`) and XRPL/Xahau native L1
- * orderbook (`book_offers`), quoting two-sided `POST_ONLY` maker spreads and capturing
- * cross-venue arbitrage with zero external price oracles.
+ * Connects to a live SuperDex HotPocket cluster (`wss://...`) and external cross-chain
+ * liquidity venues (XRPL/Xahau native L1 DEX, NEAR Intents 1Click, THORChain/Maya,
+ * Solana Jupiter, Kraken & Bitrue Spot) with zero external price oracles inside src/.
  *
  * Usage:
+ *   node scripts/run-keeper.js --help
+ *   node scripts/run-keeper.js --quote EVR/XMR --amount 5000000000
+ *   node scripts/run-keeper.js --solve-rfq --cluster cluster.json --wallets wallets.json --auto-source --auto-rebalance
+ *   node scripts/run-keeper.js --rebalance-targets '{"XMR":"500000000000"}' --wallets wallets.json --dry-run
  *   node scripts/run-keeper.js --pair XRP/RLUSD --endpoints wss://h1:26201,wss://h2:26201 --dry-run
- *   node scripts/run-keeper.js --pair EVR/XAH --cluster deploy/mainnet/out/cluster.mainnet.json --once
- *   node scripts/run-keeper.js --quote RLUSD/XMR --amount 100000000
- *   node scripts/run-keeper.js --solve-rfq --cluster deploy/mainnet/out/cluster.mainnet.json --dry-run
  */
 
 const fs = require('fs');
@@ -24,22 +25,87 @@ const {
   NearIntents1ClickVenue,
   ThorchainMayaVenue,
   SolanaJupiterVenue,
+  KrakenSpotPrivateClient,
+  BitrueSpotPrivateClient,
   PublicSpotOrderbookVenue,
+  resolveSolverWallets,
+  SolverChainStateProvider,
+  createDefaultBroadcasters,
+  DirectL1DeliveryExecutor,
   LiquidityAggregatorRouter,
   SuperDexJitSolver,
+  FederatedSolverMesh,
   SuperDexKeeper,
 } = require('../sdk/keeper');
 
 const ROOT = path.resolve(__dirname, '..');
 
+function printHelp() {
+  console.log([
+    'SuperDex External Liquidity Aggregator, JIT Solver & Market-Maker Keeper CLI',
+    '',
+    'Commands:',
+    '  --quote <IN/OUT> --amount <ATOMIC>   Quote best 1-leg or 2-leg external route across all 6 venues',
+    '  --solve-rfq                          Run autonomous 0-prefund JIT RFQ solver loop',
+    '  --rebalance-targets <FILE|JSON>      Rebalance solver L1 inventory to target atomic balances',
+    '  --pair <BASE/QUOTE>                  Run XRPL/Xahau native DEX maker + arbitrage keeper (default)',
+    '',
+    'Solver & Aggregator Options:',
+    '  --cluster <FILE>                     Cluster manifest JSON with HotPocket wss:// endpoints',
+    '  --endpoints <URL1,URL2,...>          Comma-separated HotPocket wss:// node URLs',
+    '  --federation-peers <URL1,URL2,...>   Comma-separated peer SuperDex HTTPS URLs for Shared Solver Federation',
+    '  --min-remote-quorum <N>              Minimum BFT quorum threshold required on remote federation clusters (default: 3)',
+    '  --config <FILE>                      SuperDex config JSON (default: config/superdex.config.example.json)',
+    '  --wallets <FILE|JSON>                Per-chain solver L1 wallets JSON ({ BTC, LTC, XMR, SOL, ALGO, NEAR, ADA, XRP, XAH, XLM })',
+    '  --auto-source                        Pre-delivery JIT upstream sourcing when solver L1 balance is below required amount',
+    '  --auto-rebalance                     Post-fill automatic upstream hedge/replenishment after delivering from float',
+    '  --withdraw-spot                      Withdraw sourced Kraken/Bitrue spot proceeds directly to solver L1 wallet',
+    '  --poll-upstream                      Wait for upstream venue settlement confirmation (NEAR 1Click / THORChain / Jupiter)',
+    '  --min-edge-bps <BPS>                 Minimum solver edge in basis points (default: 25)',
+    '  --interval-ms <MS>                   Polling interval in milliseconds (default: 10000, min: 2000)',
+    '  --dry-run                            Plan/simulate without broadcasting L1 or cluster transactions (implies --once)',
+    '  --once                               Run a single cycle and exit',
+    '  -h, --help                           Show this help text',
+    '',
+    'Environment Variables:',
+    '  SUPERDEX_KEEPER_TRADER               Solver/keeper trader ID (optional if SUPERDEX_KEEPER_SECRET_HEX is set)',
+    '  SUPERDEX_KEEPER_SECRET_HEX           Ed25519 32-byte hex secret key for signed HotPocket submissions',
+    '  KRAKEN_API_KEY / KRAKEN_API_SECRET   Optional Kraken private API credentials (HMAC-SHA512) for automated spot fills',
+    '  KRAKEN_WITHDRAW_KEYS_JSON            Optional JSON map of asset -> pre-whitelisted Kraken withdrawal key label',
+    '  BITRUE_API_KEY / BITRUE_API_SECRET   Optional Bitrue private API credentials (HMAC-SHA256) for EVR/XAH spot fills',
+  ].join('\n'));
+}
+
+function loadJsonArg(spec, label = 'JSON argument') {
+  if (!spec) return null;
+  const trimmed = String(spec).trim();
+  if (fs.existsSync(trimmed)) {
+    return JSON.parse(fs.readFileSync(trimmed, 'utf8'));
+  }
+  try {
+    return JSON.parse(trimmed);
+  } catch (err) {
+    throw new Error(`Invalid ${label}: neither an existing file nor valid JSON (${err.message})`);
+  }
+}
+
 function parseCli(argv) {
   const opts = {
+    help: false,
     pair: 'XRP/RLUSD',
     chain: null,
     rpcUrl: null,
     endpoints: [],
+    federationPeers: [],
+    minRemoteQuorum: 3,
     clusterFile: null,
     configPath: path.join(ROOT, 'config', 'superdex.config.example.json'),
+    walletsFile: null,
+    rebalanceTargets: null,
+    autoSource: false,
+    autoRebalance: false,
+    withdrawSpot: false,
+    pollUpstream: false,
     trader: process.env.SUPERDEX_KEEPER_TRADER || null,
     secretKeyHex: process.env.SUPERDEX_KEEPER_SECRET_HEX || null,
     l1Address: process.env.SUPERDEX_L1_ADDRESS || null,
@@ -56,12 +122,21 @@ function parseCli(argv) {
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--pair' && argv[i + 1]) opts.pair = argv[++i].toUpperCase();
+    if (a === '--help' || a === '-h') opts.help = true;
+    else if (a === '--pair' && argv[i + 1]) opts.pair = argv[++i].toUpperCase();
     else if (a === '--chain' && argv[i + 1]) opts.chain = argv[++i].toUpperCase();
     else if (a === '--rpc' && argv[i + 1]) opts.rpcUrl = argv[++i];
     else if (a === '--endpoints' && argv[i + 1]) opts.endpoints = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
+    else if (a === '--federation-peers' && argv[i + 1]) opts.federationPeers = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
+    else if (a === '--min-remote-quorum' && argv[i + 1]) opts.minRemoteQuorum = Math.max(1, Number(argv[++i]));
     else if (a === '--cluster' && argv[i + 1]) opts.clusterFile = argv[++i];
     else if (a === '--config' && argv[i + 1]) opts.configPath = argv[++i];
+    else if (a === '--wallets' && argv[i + 1]) opts.walletsFile = argv[++i];
+    else if (a === '--rebalance-targets' && argv[i + 1]) opts.rebalanceTargets = argv[++i];
+    else if (a === '--auto-source') opts.autoSource = true;
+    else if (a === '--auto-rebalance') opts.autoRebalance = true;
+    else if (a === '--withdraw-spot') opts.withdrawSpot = true;
+    else if (a === '--poll-upstream') opts.pollUpstream = true;
     else if (a === '--half-spread-bps' && argv[i + 1]) opts.halfSpreadBps = Number(argv[++i]);
     else if (a === '--order-size' && argv[i + 1]) opts.orderSizeBaseAtomic = argv[++i];
     else if (a === '--min-edge-bps' && argv[i + 1]) opts.minEdgeBps = Number(argv[++i]);
@@ -75,21 +150,48 @@ function parseCli(argv) {
   return opts;
 }
 
-function buildDefaultAggregatorRouter(config) {
+function buildDefaultAggregatorRouter(config, { env = process.env } = {}) {
+  let krakenClient = null;
+  if (env.KRAKEN_API_KEY && env.KRAKEN_API_SECRET) {
+    let withdrawalKeys = {};
+    if (env.KRAKEN_WITHDRAW_KEYS_JSON) {
+      withdrawalKeys = JSON.parse(env.KRAKEN_WITHDRAW_KEYS_JSON);
+    }
+    krakenClient = new KrakenSpotPrivateClient({
+      apiKey: env.KRAKEN_API_KEY,
+      apiSecret: env.KRAKEN_API_SECRET,
+      withdrawalKeys,
+    });
+  }
+  let bitrueClient = null;
+  if (env.BITRUE_API_KEY && env.BITRUE_API_SECRET) {
+    bitrueClient = new BitrueSpotPrivateClient({
+      apiKey: env.BITRUE_API_KEY,
+      apiSecret: env.BITRUE_API_SECRET,
+    });
+  }
+
   const venues = [
-    new XrplNativeDexVenue({ chain: 'XRP', rpcUrl: 'https://xrplcluster.com', config }),
-    new XrplNativeDexVenue({ chain: 'XAH', rpcUrl: 'https://xahau.network', config }),
+    new XrplNativeDexVenue({ chain: 'XRP', rpcUrl: config?.rpcUrls?.XRP || 'https://xrplcluster.com', config }),
+    new XrplNativeDexVenue({ chain: 'XAH', rpcUrl: config?.rpcUrls?.XAH || 'https://xahau.network', config }),
     new NearIntents1ClickVenue({ config }),
     new ThorchainMayaVenue({ config }),
     new SolanaJupiterVenue({ config }),
-    new PublicSpotOrderbookVenue({ config }),
+    new PublicSpotOrderbookVenue({ config, krakenClient, bitrueClient }),
   ];
   return new LiquidityAggregatorRouter({ config, venues });
 }
 
 async function main() {
   const opts = parseCli(process.argv.slice(2));
+  if (opts.help) {
+    printHelp();
+    return;
+  }
+
   const config = JSON.parse(fs.readFileSync(opts.configPath, 'utf8'));
+  const rawWallets = opts.walletsFile ? (loadJsonArg(opts.walletsFile, '--wallets') || {}) : {};
+  const wallets = resolveSolverWallets(rawWallets);
 
   if (opts.clusterFile && fs.existsSync(opts.clusterFile)) {
     const cluster = JSON.parse(fs.readFileSync(opts.clusterFile, 'utf8'));
@@ -130,19 +232,103 @@ async function main() {
     return;
   }
 
-  if (opts.solveRfq) {
-    if (opts.endpoints.length === 0) {
-      throw new Error('--solve-rfq requires --endpoints or --cluster');
-    }
-    const trader = opts.trader || (opts.secretKeyHex ? deriveTraderIdentity(opts.secretKeyHex).traderId : 'solver-readonly');
-    const superdexClient = new SuperDexQuorumClient({ endpoints: opts.endpoints });
+  if (opts.rebalanceTargets) {
+    const targets = loadJsonArg(opts.rebalanceTargets, '--rebalance-targets');
     const router = buildDefaultAggregatorRouter(config);
+    const chainStateProvider = new SolverChainStateProvider({ config, wallets });
+    const broadcasters = createDefaultBroadcasters({ config });
+    const deliveryExecutor = new DirectL1DeliveryExecutor({
+      config,
+      wallets,
+      broadcasters,
+      chainStateProvider,
+    });
+    const trader = opts.trader || (opts.secretKeyHex ? deriveTraderIdentity(opts.secretKeyHex).traderId : 'solver-rebalancer');
+    const superdexClient = opts.endpoints.length > 0
+      ? new SuperDexQuorumClient({ endpoints: opts.endpoints })
+      : { query: async () => ({ intents: [] }), submit: async () => ({ ok: true }) };
     const solver = new SuperDexJitSolver({
       config,
       trader,
       secretKeyHex: opts.secretKeyHex,
       superdexClient,
       router,
+      wallets,
+      chainStateProvider,
+      deliveryExecutor,
+      pollUpstreamSettlement: opts.pollUpstream,
+      withdrawSpotToL1: opts.withdrawSpot,
+      minEdgeBps: opts.minEdgeBps,
+      logger: (msg) => console.log(msg),
+    });
+    const report = await solver.rebalanceInventory({
+      targetBalancesByAsset: targets,
+      dryRun: opts.dryRun,
+    });
+    console.log(JSON.stringify({ mode: 'inventory_rebalance', ...report }, null, 2));
+    return;
+  }
+
+  if (opts.solveRfq) {
+    if (opts.endpoints.length === 0 && opts.federationPeers.length === 0) {
+      throw new Error('--solve-rfq requires --endpoints, --cluster, or --federation-peers');
+    }
+    const trader = opts.trader || (opts.secretKeyHex ? deriveTraderIdentity(opts.secretKeyHex).traderId : 'solver-readonly');
+    const router = buildDefaultAggregatorRouter(config);
+    const chainStateProvider = new SolverChainStateProvider({ config, wallets });
+    const broadcasters = createDefaultBroadcasters({ config });
+    const deliveryExecutor = Object.keys(wallets).length > 0 || !opts.dryRun
+      ? new DirectL1DeliveryExecutor({ config, wallets, broadcasters, chainStateProvider })
+      : null;
+
+    if (opts.federationPeers.length > 0) {
+      const localClusters = opts.endpoints.length > 0
+        ? [{ clusterId: config.clusterId || 'local', endpoints: opts.endpoints, quorumThreshold: opts.endpoints.length, isLocal: true }]
+        : [];
+      const mesh = new FederatedSolverMesh({
+        trader,
+        secretKeyHex: opts.secretKeyHex,
+        router,
+        wallets,
+        chainStateProvider,
+        deliveryExecutor,
+        clusters: localClusters,
+        peerUrls: opts.federationPeers,
+        minRemoteQuorumThreshold: opts.minRemoteQuorum,
+        autoSourceOnShortfall: opts.autoSource,
+        autoRebalanceAfterFill: opts.autoRebalance,
+        pollUpstreamSettlement: opts.pollUpstream,
+        withdrawSpotToL1: opts.withdrawSpot,
+        minEdgeBps: opts.minEdgeBps,
+        logger: (msg) => console.log(msg),
+      });
+      const runMesh = async () => {
+        const report = await mesh.runCycle({ dryRun: opts.dryRun });
+        console.log(JSON.stringify(report, null, 2));
+      };
+      await runMesh();
+      if (!opts.once) {
+        setInterval(() => {
+          runMesh().catch((err) => console.error('[federation-mesh] cycle error:', err.message));
+        }, opts.intervalMs);
+      }
+      return;
+    }
+
+    const superdexClient = new SuperDexQuorumClient({ endpoints: opts.endpoints });
+    const solver = new SuperDexJitSolver({
+      config,
+      trader,
+      secretKeyHex: opts.secretKeyHex,
+      superdexClient,
+      router,
+      wallets,
+      chainStateProvider,
+      deliveryExecutor,
+      autoSourceOnShortfall: opts.autoSource,
+      autoRebalanceAfterFill: opts.autoRebalance,
+      pollUpstreamSettlement: opts.pollUpstream,
+      withdrawSpotToL1: opts.withdrawSpot,
       minEdgeBps: opts.minEdgeBps,
       logger: (msg) => console.log(msg),
     });
@@ -221,4 +407,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { parseCli };
+module.exports = { parseCli, buildDefaultAggregatorRouter, loadJsonArg };

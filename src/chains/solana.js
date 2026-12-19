@@ -506,6 +506,116 @@ function parseSignedSolanaTx(wireBase64OrBuf) {
   };
 }
 
+/**
+ * Verifies & signs an externally constructed Solana wire transaction (Legacy OR Versioned v0
+ * with Address Lookup Tables, e.g. Jupiter `/swap/v1/swap`) using pure Ed25519 without `@solana/web3.js`.
+ *
+ * Security invariants enforced before signing:
+ *   - Envelope `numSignatures` MUST strictly equal message header `numRequiredSignatures`.
+ *   - Message format MUST be Legacy or Versioned `v0` (unknown message versions rejected).
+ *   - Signer's 32-byte public key MUST match a required signer slot in static account keys,
+ *     and MUST be slot 0 (fee payer) when `requireFeePayer === true`.
+ *   - Any pre-populated co-signatures in other slots are preserved byte-for-byte.
+ */
+function signSolanaWireTransaction({
+  wireBase64,
+  signerPriv32,
+  expectedSignerPub32 = null,
+  requireFeePayer = true,
+}) {
+  if (!wireBase64 || typeof wireBase64 !== 'string') {
+    throw new Error('wireBase64 must be a non-empty base64 string');
+  }
+  const buf = Buffer.from(wireBase64.trim(), 'base64');
+  if (buf.length < 70) {
+    throw new Error(`Solana wire transaction too short: ${buf.length} bytes`);
+  }
+
+  const sigCount = readCompactU16(buf, 0);
+  const numSigs = sigCount.value;
+  const msgOffset = sigCount.size + numSigs * 64;
+  if (numSigs < 1 || msgOffset >= buf.length) {
+    throw new Error(`Invalid Solana signature envelope: numSigs=${numSigs}, len=${buf.length}`);
+  }
+
+  const messageBytes = buf.subarray(msgOffset);
+  if (messageBytes.length < 40) {
+    throw new Error(`Solana message too short: ${messageBytes.length} bytes`);
+  }
+
+  let version = 'legacy';
+  let hdrOff = 0;
+  if ((messageBytes[0] & 0x80) !== 0) {
+    const versionNum = messageBytes[0] & 0x7f;
+    if (versionNum !== 0) {
+      throw new Error(`Unsupported Solana versioned message format: v${versionNum}`);
+    }
+    version = 'v0';
+    hdrOff = 1;
+  }
+
+  const numRequiredSignatures = messageBytes[hdrOff];
+  if (numRequiredSignatures !== numSigs) {
+    throw new Error(
+      `Solana signature count mismatch: envelope=${numSigs}, messageHeader=${numRequiredSignatures}`
+    );
+  }
+
+  const acctCount = readCompactU16(messageBytes, hdrOff + 3);
+  if (acctCount.value < numRequiredSignatures) {
+    throw new Error(`Solana static account count (${acctCount.value}) < required signatures (${numRequiredSignatures})`);
+  }
+  const acctsStart = hdrOff + 3 + acctCount.size;
+  if (acctsStart + numRequiredSignatures * 32 > messageBytes.length) {
+    throw new RangeError('Solana message truncated before static signer keys');
+  }
+
+  const priv32 = Buffer.isBuffer(signerPriv32)
+    ? signerPriv32
+    : signerPriv32 instanceof Uint8Array
+      ? Buffer.from(signerPriv32)
+      : Buffer.from(String(signerPriv32 || '').trim(), 'hex');
+  if (priv32.length !== 32) {
+    throw new Error(`Solana signerPriv32 must be 32 bytes (got ${priv32.length})`);
+  }
+  const pub32 = Buffer.from(ed25519.getPublicKey(Uint8Array.from(priv32)));
+  if (expectedSignerPub32 !== null && expectedSignerPub32 !== undefined) {
+    const exp = decodeSolanaPubkey32(expectedSignerPub32);
+    if (!exp.equals(pub32)) {
+      throw new Error('Solana expectedSignerPub32 does not match signerPriv32');
+    }
+  }
+
+  let signerIndex = -1;
+  for (let i = 0; i < numRequiredSignatures; i++) {
+    const keyStart = acctsStart + i * 32;
+    const key32 = messageBytes.subarray(keyStart, keyStart + 32);
+    if (key32.equals(pub32)) {
+      signerIndex = i;
+      break;
+    }
+  }
+  if (signerIndex < 0) {
+    throw new Error('Solana signer public key not found among required signers in message');
+  }
+  if (requireFeePayer && signerIndex !== 0) {
+    throw new Error(`Solana fee payer mismatch: expected slot 0, matched slot ${signerIndex}`);
+  }
+
+  const sig64 = Buffer.from(ed25519.sign(Uint8Array.from(messageBytes), Uint8Array.from(priv32)));
+  const outBuf = Buffer.from(buf);
+  sig64.copy(outBuf, sigCount.size + signerIndex * 64);
+
+  const txid = encodeSolanaBase58(outBuf.subarray(sigCount.size, sigCount.size + 64));
+  return {
+    txid,
+    signedBase64: outBuf.toString('base64'),
+    version,
+    signerIndex,
+    numRequiredSignatures,
+  };
+}
+
 module.exports = {
   SYSTEM_PROGRAM_ID,
   SPL_TOKEN_PROGRAM_ID,
@@ -525,4 +635,5 @@ module.exports = {
   buildSolanaSplTransferMessage,
   assembleSignedSolanaTx,
   parseSignedSolanaTx,
+  signSolanaWireTransaction,
 };

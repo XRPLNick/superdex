@@ -138,6 +138,7 @@ const TX_TYPES = {
   PaymentChannelFund: 14,
   PaymentChannelClaim: 15,
   TrustSet: 20,
+  Remit: 95,
 };
 
 // Field definitions: [typeCode, fieldCode, kind, isSigningField]
@@ -176,9 +177,11 @@ const FIELD_DEFS = {
   Memo: [14, 10, 'object', true],
   SignerEntry: [14, 11, 'object', true],
   Signer: [14, 16, 'object', true],
+  AmountEntry: [14, 91, 'object', true],
   Signers: [15, 3, 'array', false],
   SignerEntries: [15, 4, 'array', true],
   Memos: [15, 9, 'array', true],
+  Amounts: [15, 92, 'array', true],
 };
 
 function encodeFieldHeader(typeCode, fieldCode) {
@@ -340,6 +343,58 @@ function buildXrplPayment({
   if (lastLedgerSequence !== undefined) tx.LastLedgerSequence = lastLedgerSequence;
   if (networkId !== undefined) tx.NetworkID = networkId;
   if (destinationTag !== undefined) tx.DestinationTag = destinationTag;
+  if (memoText) {
+    tx.Memos = [{
+      Memo: {
+        MemoType: Buffer.from('text/plain', 'utf8').toString('hex').toUpperCase(),
+        MemoData: Buffer.from(memoText, 'utf8').toString('hex').toUpperCase(),
+      },
+    }];
+  }
+  return tx;
+}
+
+/**
+ * Builds an atomic Xahau XLS-55d `Remit` transaction (TransactionType = 95).
+ * Can simultaneously activate a brand-new 0 XAH recipient account, auto-create the
+ * destination EVR/IOU trustline with zero prior recipient TrustSet, and deliver
+ * both starter XAH + EVR in a single atomic ~4s Xahau transaction.
+ */
+function buildXahauRemit({
+  account,
+  destination,
+  amounts = [],
+  feeDrops = '500',
+  sequence,
+  lastLedgerSequence,
+  networkId = 21337,
+  destinationTag,
+  memoText,
+  signingPubKeyHex = '',
+}) {
+  const normalizedAmounts = (Array.isArray(amounts) ? amounts : []).map((entry) => {
+    if (entry && typeof entry === 'object' && entry.AmountEntry) return entry;
+    return {
+      AmountEntry: {
+        Amount: typeof entry === 'bigint' ? entry.toString() : entry,
+      },
+    };
+  });
+  if (normalizedAmounts.length === 0) {
+    throw new Error('buildXahauRemit requires at least one AmountEntry');
+  }
+  const tx = {
+    TransactionType: 'Remit',
+    Account: account,
+    Destination: destination,
+    Amounts: normalizedAmounts,
+    Fee: String(feeDrops),
+    Sequence: sequence,
+    SigningPubKey: signingPubKeyHex,
+  };
+  if (lastLedgerSequence !== undefined && lastLedgerSequence !== null) tx.LastLedgerSequence = lastLedgerSequence;
+  if (networkId !== undefined && networkId !== null) tx.NetworkID = networkId;
+  if (destinationTag !== undefined && destinationTag !== null) tx.DestinationTag = destinationTag;
   if (memoText) {
     tx.Memos = [{
       Memo: {
@@ -863,9 +918,72 @@ function decodeXrplCurrencyCode(code) {
   return code;
 }
 
-function extractDeliveredAmount(tx, meta, { nativeAsset = 'XAH', iouDecimals = 6 } = {}) {
-  if (!tx || tx.TransactionType !== 'Payment') return null;
-  if (!meta || meta.TransactionResult !== 'tesSUCCESS') return null;
+function parseSingleXrplAmount(effective, { nativeAsset = 'XAH', iouDecimals = 6, isPartialPayment = false, isRemit = false } = {}) {
+  if (effective === undefined || effective === null) return null;
+
+  if (typeof effective === 'string') {
+    if (!/^\d+$/.test(effective)) return null;
+    const atomic = BigInt(effective);
+    if (atomic <= 0n) return null;
+    return { asset: nativeAsset, currency: nativeAsset, issuer: null, atomic, isPartialPayment, ...(isRemit ? { isRemit: true } : {}) };
+  }
+
+  if (typeof effective === 'object' && effective.currency && effective.issuer && effective.value !== undefined) {
+    const atomic = parseDecimalStrictToBigInt(effective.value, iouDecimals);
+    if (atomic === null || atomic <= 0n) return null;
+    const normCurrency = decodeXrplCurrencyCode(effective.currency);
+    return {
+      asset: normCurrency,
+      currency: normCurrency,
+      issuer: effective.issuer,
+      atomic,
+      isPartialPayment,
+      ...(isRemit ? { isRemit: true } : {}),
+    };
+  }
+  return null;
+}
+
+function extractRemitDeliveredAmounts(tx, meta, { nativeAsset = 'XAH', iouDecimals = 6 } = {}) {
+  if (!tx || tx.TransactionType !== 'Remit') return [];
+  if (!meta || meta.TransactionResult !== 'tesSUCCESS') return [];
+  if (!Array.isArray(tx.Amounts) || tx.Amounts.length === 0) return [];
+  const list = [];
+  for (const entry of tx.Amounts) {
+    const rawAmt = entry && typeof entry === 'object' && entry.AmountEntry
+      ? entry.AmountEntry.Amount
+      : entry?.Amount;
+    const parsed = parseSingleXrplAmount(rawAmt, { nativeAsset, iouDecimals, isPartialPayment: false, isRemit: true });
+    if (parsed) list.push(parsed);
+  }
+  return list;
+}
+
+function extractDeliveredAmount(
+  tx,
+  meta,
+  { nativeAsset = 'XAH', iouDecimals = 6, desiredCurrency = null, desiredIssuer = undefined } = {}
+) {
+  if (!tx || !meta || meta.TransactionResult !== 'tesSUCCESS') return null;
+
+  if (tx.TransactionType === 'Remit') {
+    const all = extractRemitDeliveredAmounts(tx, meta, { nativeAsset, iouDecimals });
+    if (all.length === 0) return null;
+    if (desiredCurrency !== null && desiredCurrency !== undefined) {
+      const targetCur = decodeXrplCurrencyCode(String(desiredCurrency));
+      const targetIssuer = desiredIssuer === undefined ? null : desiredIssuer;
+      const matched = all.find(
+        (d) => d.currency === targetCur && (d.issuer || null) === (targetIssuer || null)
+      );
+      return matched || null;
+    }
+    if (desiredIssuer !== undefined && desiredIssuer !== null) {
+      return all.find((d) => d.issuer === desiredIssuer) || null;
+    }
+    return all.find((d) => d.issuer !== null) || all[0];
+  }
+
+  if (tx.TransactionType !== 'Payment') return null;
 
   const delivered = meta.delivered_amount !== undefined
     ? meta.delivered_amount
@@ -882,28 +1000,7 @@ function extractDeliveredAmount(tx, meta, { nativeAsset = 'XAH', iouDecimals = 6
   }
 
   const effective = delivered !== undefined && delivered !== null ? delivered : tx.Amount;
-  if (effective === undefined || effective === null) return null;
-
-  if (typeof effective === 'string') {
-    if (!/^\d+$/.test(effective)) return null;
-    const atomic = BigInt(effective);
-    if (atomic <= 0n) return null;
-    return { asset: nativeAsset, currency: nativeAsset, issuer: null, atomic, isPartialPayment };
-  }
-
-  if (typeof effective === 'object' && effective.currency && effective.issuer && effective.value !== undefined) {
-    const atomic = parseDecimalStrictToBigInt(effective.value, iouDecimals);
-    if (atomic === null || atomic <= 0n) return null;
-    const normCurrency = decodeXrplCurrencyCode(effective.currency);
-    return {
-      asset: normCurrency,
-      currency: normCurrency,
-      issuer: effective.issuer,
-      atomic,
-      isPartialPayment,
-    };
-  }
-  return null;
+  return parseSingleXrplAmount(effective, { nativeAsset, iouDecimals, isPartialPayment });
 }
 
 // ---------------------------------------------------------------------------
@@ -1243,6 +1340,7 @@ module.exports = {
   deriveXrplKeypairFromSecret,
   serializeXrplObject,
   buildXrplPayment,
+  buildXahauRemit,
   buildXrplPayChannelCreate,
   buildXrplPayChannelClaim,
   buildXrplOfferCreate,
@@ -1265,6 +1363,7 @@ module.exports = {
   computeEverlinkChannelBindMessage,
   signEverlinkChannelBind,
   verifyEverlinkChannelBind,
+  extractRemitDeliveredAmounts,
   extractDeliveredAmount,
   encodeStellarPublicKey,
   decodeStellarPublicKey,

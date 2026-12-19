@@ -1,0 +1,2308 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SuperDex — Operator Console</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Crect width='128' height='128' rx='26' fill='%23181622'/%3E%3Cpath d='M54 22H74L86 34L34 86L12 64L30 46V68L61 37H39Z' fill='%23F7F7F8'/%3E%3Cpath d='M74 106H54L42 94L94 42L116 64L98 82V60L67 91H89Z' fill='%23A855F7'/%3E%3C/svg%3E" />
+  <style>
+    @font-face {
+      font-family: 'Inter';
+      src: url('/fonts/InterVariable.woff2') format('woff2');
+      font-weight: 100 900;
+      font-style: normal;
+      font-display: swap;
+    }
+    @font-face {
+      font-family: 'JetBrains Mono';
+      src: url('/fonts/JetBrainsMonoVariable.woff2') format('woff2');
+      font-weight: 100 800;
+      font-style: normal;
+      font-display: swap;
+    }
+
+    :root {
+      --rw-bg: #110F18;
+      --rw-surface: #181622;
+      --rw-card: #1E1C2A;
+      --rw-card-2: #252234;
+      --rw-card-hover: #292539;
+      --rw-border: rgba(255, 255, 255, 0.08);
+      --rw-border-strong: rgba(255, 255, 255, 0.14);
+      --rw-purple: #9333EA;
+      --rw-purple-bright: #A855F7;
+      --rw-purple-soft: rgba(168, 85, 247, 0.14);
+      --rw-purple-border: rgba(168, 85, 247, 0.42);
+      --rw-green: #22C55E;
+      --rw-green-soft: rgba(34, 197, 94, 0.14);
+      --rw-green-border: rgba(34, 197, 94, 0.34);
+      --rw-amber: #F59E0B;
+      --rw-amber-soft: rgba(245, 158, 11, 0.14);
+      --rw-amber-border: rgba(245, 158, 11, 0.34);
+      --rw-red: #EF4444;
+      --rw-red-soft: rgba(239, 68, 68, 0.14);
+      --rw-red-border: rgba(239, 68, 68, 0.36);
+      --rw-text: #F7F7F8;
+      --rw-muted: #9B99A9;
+      --rw-dim: #6E6C7E;
+      --rw-topbar-h: 48px;
+      --rw-drawer-w: 520px;
+    }
+
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; padding: 0; }
+    body {
+      background: var(--rw-bg);
+      color: var(--rw-text);
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      font-size: 13px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .mono {
+      font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-variant-numeric: tabular-nums;
+    }
+    .tabular { font-variant-numeric: tabular-nums; }
+    a { color: inherit; }
+
+    /* ======================== 48px RAILWAY TOPBAR ======================== */
+    .rw-topbar {
+      height: var(--rw-topbar-h);
+      flex: 0 0 var(--rw-topbar-h);
+      background: var(--rw-surface);
+      border-bottom: 1px solid var(--rw-border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 14px;
+      gap: 12px;
+      z-index: 40;
+      user-select: none;
+    }
+    .rw-top-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .rw-logo-btn {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      background: var(--rw-card-2);
+      border: 1px solid var(--rw-border);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      text-decoration: none;
+      flex-shrink: 0;
+      transition: border-color 0.15s ease;
+    }
+    .rw-logo-btn:hover { border-color: var(--rw-purple-border); }
+    .rw-slash { color: var(--rw-dim); font-size: 14px; font-weight: 400; }
+    .rw-project-name {
+      font-weight: 600;
+      font-size: 13px;
+      color: var(--rw-text);
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 210px;
+    }
+    .rw-env-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 9px;
+      border-radius: 6px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid var(--rw-border);
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--rw-text);
+      white-space: nowrap;
+    }
+    .rw-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      background: var(--rw-green);
+      box-shadow: 0 0 8px rgba(34, 197, 94, 0.65);
+      flex-shrink: 0;
+    }
+    .rw-dot.warn { background: var(--rw-amber); box-shadow: 0 0 8px rgba(245, 158, 11, 0.65); }
+    .rw-dot.purple { background: var(--rw-purple-bright); box-shadow: 0 0 8px rgba(168, 85, 247, 0.65); }
+    .rw-dot.err { background: var(--rw-red); box-shadow: 0 0 8px rgba(239, 68, 68, 0.65); }
+
+    .rw-nav-tabs {
+      display: flex;
+      align-items: stretch;
+      height: 100%;
+      gap: 4px;
+    }
+    .rw-nav-tab {
+      position: relative;
+      background: transparent;
+      border: 0;
+      color: var(--rw-muted);
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 500;
+      padding: 0 12px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      transition: color 0.14s ease;
+    }
+    .rw-nav-tab:hover { color: var(--rw-text); }
+    .rw-nav-tab.active { color: var(--rw-text); }
+    .rw-nav-tab.active::after {
+      content: '';
+      position: absolute;
+      left: 10px;
+      right: 10px;
+      bottom: 0;
+      height: 2px;
+      background: var(--rw-purple-bright);
+      border-radius: 2px 2px 0 0;
+    }
+    .rw-tab-count {
+      font-size: 10.5px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: rgba(255, 255, 255, 0.06);
+      color: var(--rw-muted);
+    }
+
+    .rw-top-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .rw-cmdk-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      height: 28px;
+      padding: 0 9px;
+      border-radius: 6px;
+      background: var(--rw-bg);
+      border: 1px solid var(--rw-border);
+      color: var(--rw-muted);
+      font-family: inherit;
+      font-size: 12px;
+      cursor: pointer;
+      transition: border-color 0.15s ease, color 0.15s ease;
+    }
+    .rw-cmdk-btn:hover { border-color: var(--rw-border-strong); color: var(--rw-text); }
+    .rw-kbd {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 10.5px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--rw-card-2);
+      border: 1px solid var(--rw-border);
+      color: var(--rw-muted);
+    }
+    .rw-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 28px;
+      padding: 0 10px;
+      border-radius: 6px;
+      background: var(--rw-card);
+      border: 1px solid var(--rw-border);
+      color: var(--rw-text);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      text-decoration: none;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.14s ease, border-color 0.14s ease;
+    }
+    .rw-btn:hover { background: var(--rw-card-2); border-color: var(--rw-border-strong); }
+    .rw-btn-purple {
+      background: var(--rw-purple);
+      border-color: var(--rw-purple);
+      color: #FFFFFF;
+      font-weight: 600;
+    }
+    .rw-btn-purple:hover { background: var(--rw-purple-bright); border-color: var(--rw-purple-bright); }
+    .rw-btn-subtle { background: transparent; border-color: var(--rw-border); color: var(--rw-muted); }
+    .rw-btn-subtle:hover { color: var(--rw-text); background: rgba(255, 255, 255, 0.04); }
+
+    /* ======================== WORKSPACE SHELL ======================== */
+    .rw-main {
+      position: relative;
+      flex: 1 1 auto;
+      min-height: 0;
+      display: flex;
+      overflow: hidden;
+    }
+    .rw-view {
+      display: none;
+      width: 100%;
+      height: 100%;
+      min-height: 0;
+    }
+    .rw-view.active { display: flex; flex-direction: column; }
+
+    /* ======================== ARCHITECTURE CANVAS ======================== */
+    .rw-canvas-wrap {
+      position: relative;
+      flex: 1 1 auto;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: var(--rw-bg);
+      background-image: radial-gradient(rgba(255, 255, 255, 0.095) 1px, transparent 1px);
+      background-size: 20px 20px;
+      cursor: grab;
+    }
+    .rw-canvas-wrap.panning { cursor: grabbing; }
+
+    .rw-canvas-hud-top {
+      position: absolute;
+      top: 14px;
+      left: 16px;
+      right: 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      pointer-events: none;
+      z-index: 12;
+      gap: 12px;
+      flex-wrap: wrap;
+      transition: right 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .rw-canvas-wrap.drawer-open .rw-canvas-hud-top {
+      right: calc(var(--rw-drawer-w) + 16px);
+    }
+    .rw-hud-pill {
+      pointer-events: auto;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      border-radius: 8px;
+      background: rgba(24, 22, 34, 0.92);
+      backdrop-filter: blur(8px);
+      border: 1px solid var(--rw-border);
+      font-size: 12px;
+      color: var(--rw-text);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+    }
+    .rw-hud-pill.warn { border-color: var(--rw-amber-border); }
+    .rw-hud-pill.ok { border-color: var(--rw-green-border); }
+
+    .rw-canvas-stage {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 1320px;
+      height: 820px;
+      transform-origin: 0 0;
+    }
+    .rw-edges-svg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      overflow: visible;
+    }
+    .rw-edge-base {
+      fill: none;
+      stroke: rgba(255, 255, 255, 0.13);
+      stroke-width: 1.75;
+    }
+    .rw-edge-flow {
+      fill: none;
+      stroke: rgba(168, 85, 247, 0.72);
+      stroke-width: 1.75;
+      stroke-dasharray: 5 11;
+      animation: rwFlow 2.6s linear infinite;
+    }
+    .rw-edge-flow.emerald { stroke: rgba(34, 197, 94, 0.7); }
+    @keyframes rwFlow {
+      from { stroke-dashoffset: 32; }
+      to { stroke-dashoffset: 0; }
+    }
+
+    /* Railway Service Node Card */
+    .rw-node {
+      position: absolute;
+      width: 292px;
+      background: var(--rw-surface);
+      border: 1px solid var(--rw-border);
+      border-radius: 10px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.44);
+      cursor: pointer;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.12s ease;
+      user-select: none;
+    }
+    .rw-node:hover {
+      border-color: rgba(168, 85, 247, 0.45);
+      box-shadow: 0 16px 38px rgba(0, 0, 0, 0.56);
+    }
+    .rw-node.selected {
+      border-color: var(--rw-purple-bright);
+      box-shadow: 0 0 0 1px var(--rw-purple-bright), 0 16px 40px rgba(147, 51, 234, 0.22);
+    }
+    .rw-node-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 12px 14px 10px;
+    }
+    .rw-node-ident {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .rw-node-icon {
+      width: 30px;
+      height: 30px;
+      border-radius: 7px;
+      background: var(--rw-card-2);
+      border: 1px solid var(--rw-border);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--rw-text);
+      flex-shrink: 0;
+    }
+    .rw-node-icon.purple { color: #C084FC; background: var(--rw-purple-soft); border-color: var(--rw-purple-border); }
+    .rw-node-icon.emerald { color: #4ADE80; background: var(--rw-green-soft); border-color: var(--rw-green-border); }
+    .rw-node-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--rw-text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .rw-node-sub {
+      font-size: 11px;
+      color: var(--rw-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      margin-top: 1px;
+    }
+    .rw-node-body {
+      padding: 0 14px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .rw-node-status-line {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11.5px;
+      color: var(--rw-muted);
+      gap: 8px;
+    }
+    .rw-status-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: #4ADE80;
+      font-weight: 500;
+      font-size: 11.5px;
+    }
+    .rw-status-tag.warn { color: #FBBF24; }
+    .rw-status-tag.purple { color: #C084FC; }
+
+    .rw-node-meta-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .rw-mini-tag {
+      font-size: 10.5px;
+      padding: 2px 6px;
+      border-radius: 4px;
+      background: rgba(255, 255, 255, 0.045);
+      border: 1px solid var(--rw-border);
+      color: var(--rw-muted);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .rw-mini-tag.ok { color: #4ADE80; background: var(--rw-green-soft); border-color: var(--rw-green-border); }
+    .rw-mini-tag.purple { color: #C084FC; background: var(--rw-purple-soft); border-color: var(--rw-purple-border); }
+    .rw-mini-tag.warn { color: #FBBF24; background: var(--rw-amber-soft); border-color: var(--rw-amber-border); }
+
+    /* Docked Railway Persistent Volume Sub-Card */
+    .rw-volume-dock {
+      margin: 0 10px 10px;
+      padding: 8px 10px;
+      border-radius: 7px;
+      background: var(--rw-bg);
+      border: 1px dashed rgba(255, 255, 255, 0.13);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+    }
+    .rw-volume-left {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+      color: var(--rw-muted);
+    }
+    .rw-volume-path {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      color: var(--rw-text);
+      font-weight: 500;
+    }
+
+    /* Bottom-Left Canvas Zoom Controls */
+    .rw-canvas-controls {
+      position: absolute;
+      bottom: 16px;
+      left: 16px;
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      padding: 3px;
+      border-radius: 8px;
+      background: rgba(24, 22, 34, 0.94);
+      border: 1px solid var(--rw-border);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+      z-index: 14;
+    }
+    .rw-zoom-btn {
+      width: 28px;
+      height: 26px;
+      border: 0;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--rw-muted);
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .rw-zoom-btn:hover { background: var(--rw-card-2); color: var(--rw-text); }
+    .rw-zoom-label {
+      padding: 0 6px;
+      font-size: 11px;
+      color: var(--rw-muted);
+    }
+
+    /* ======================== SLIDE-OVER SERVICE DRAWER ======================== */
+    .rw-drawer {
+      position: absolute;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      width: var(--rw-drawer-w);
+      max-width: 100vw;
+      background: var(--rw-surface);
+      border-left: 1px solid var(--rw-border-strong);
+      box-shadow: -18px 0 48px rgba(0, 0, 0, 0.55);
+      display: flex;
+      flex-direction: column;
+      z-index: 25;
+      transform: translateX(100%);
+      transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .rw-drawer.open { transform: translateX(0); }
+    .rw-drawer-head {
+      padding: 14px 18px 0;
+      border-bottom: 1px solid var(--rw-border);
+      background: var(--rw-surface);
+      flex-shrink: 0;
+    }
+    .rw-drawer-title-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .rw-drawer-ident {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .rw-drawer-title {
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .rw-drawer-sub {
+      font-size: 11.5px;
+      color: var(--rw-muted);
+    }
+    .rw-icon-close {
+      width: 28px;
+      height: 28px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--rw-muted);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .rw-icon-close:hover { background: var(--rw-card-2); color: var(--rw-text); border-color: var(--rw-border); }
+
+    .rw-drawer-tabs {
+      display: flex;
+      gap: 2px;
+    }
+    .rw-dtab {
+      position: relative;
+      background: transparent;
+      border: 0;
+      padding: 8px 11px 10px;
+      color: var(--rw-muted);
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .rw-dtab:hover { color: var(--rw-text); }
+    .rw-dtab.active { color: var(--rw-text); }
+    .rw-dtab.active::after {
+      content: '';
+      position: absolute;
+      left: 8px;
+      right: 8px;
+      bottom: 0;
+      height: 2px;
+      background: var(--rw-purple-bright);
+      border-radius: 2px 2px 0 0;
+    }
+
+    .rw-drawer-body {
+      flex: 1 1 auto;
+      overflow-y: auto;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    /* ======================== SHARED PANELS, CARDS & TABLES ======================== */
+    .rw-scroll-page {
+      flex: 1 1 auto;
+      overflow-y: auto;
+      padding: 22px 28px 64px;
+      background: var(--rw-bg);
+    }
+    .rw-page-inner {
+      max-width: 1240px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    .rw-page-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .rw-page-head h2 {
+      margin: 0;
+      font-size: 17px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+    }
+    .rw-page-desc { font-size: 12.5px; color: var(--rw-muted); margin-top: 2px; }
+
+    .rw-panel {
+      background: var(--rw-surface);
+      border: 1px solid var(--rw-border);
+      border-radius: 10px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .rw-panel-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .rw-panel-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--rw-text);
+      margin: 0;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .rw-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+    .rw-grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+    @media (max-width: 1020px) {
+      .rw-grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .rw-grid-2 { grid-template-columns: 1fr; }
+    }
+
+    .rw-stat-box {
+      background: var(--rw-card);
+      border: 1px solid var(--rw-border);
+      border-radius: 8px;
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .rw-stat-lbl {
+      font-size: 11px;
+      color: var(--rw-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .rw-stat-val {
+      font-size: 18px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      color: var(--rw-text);
+    }
+    .rw-stat-sub { font-size: 11.5px; color: var(--rw-muted); }
+
+    .rw-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid var(--rw-border);
+      color: var(--rw-muted);
+    }
+    .rw-badge.ok { background: var(--rw-green-soft); color: #4ADE80; border-color: var(--rw-green-border); }
+    .rw-badge.purple { background: var(--rw-purple-soft); color: #C084FC; border-color: var(--rw-purple-border); }
+    .rw-badge.warn { background: var(--rw-amber-soft); color: #FBBF24; border-color: var(--rw-amber-border); }
+    .rw-badge.err { background: var(--rw-red-soft); color: #FCA5A5; border-color: var(--rw-red-border); }
+
+    .rw-deploy-card {
+      background: var(--rw-card);
+      border: 1px solid var(--rw-border);
+      border-radius: 8px;
+      padding: 13px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .rw-deploy-card.active-deploy { border-color: var(--rw-green-border); }
+    .rw-deploy-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .rw-kv-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 9px 11px;
+      border-bottom: 1px solid var(--rw-border);
+      gap: 10px;
+      font-size: 12px;
+    }
+    .rw-kv-row:last-child { border-bottom: 0; }
+    .rw-kv-key { color: var(--rw-muted); font-weight: 500; flex-shrink: 0; }
+    .rw-kv-val {
+      color: var(--rw-text);
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .rw-table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--rw-border); }
+    th {
+      color: var(--rw-dim);
+      font-size: 10.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    tr:last-child td { border-bottom: 0; }
+    tbody tr:hover td { background: rgba(255, 255, 255, 0.02); }
+
+    /* Terminal Log Viewer */
+    .rw-log-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .rw-input {
+      flex: 1;
+      min-width: 180px;
+      height: 32px;
+      padding: 0 11px;
+      border-radius: 6px;
+      border: 1px solid var(--rw-border);
+      background: var(--rw-bg);
+      color: var(--rw-text);
+      font-family: inherit;
+      font-size: 12.5px;
+      outline: none;
+    }
+    .rw-input:focus { border-color: var(--rw-purple); box-shadow: 0 0 0 2px rgba(147, 51, 234, 0.22); }
+    .rw-terminal {
+      background: #0C0A12;
+      border: 1px solid var(--rw-border);
+      border-radius: 8px;
+      padding: 8px 0;
+      overflow-y: auto;
+      max-height: 460px;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 11.5px;
+    }
+    .rw-log-line {
+      display: grid;
+      grid-template-columns: 82px 54px 128px 1fr;
+      gap: 10px;
+      padding: 4px 12px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.03);
+      align-items: baseline;
+    }
+    .rw-log-line:hover { background: rgba(255, 255, 255, 0.03); }
+    .rw-log-ts { color: var(--rw-dim); }
+    .rw-log-lvl { font-weight: 600; text-transform: uppercase; font-size: 10.5px; }
+    .rw-log-lvl.info { color: #60A5FA; }
+    .rw-log-lvl.warn { color: #FBBF24; }
+    .rw-log-lvl.error { color: #F87171; }
+    .rw-log-svc { color: #C084FC; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .rw-log-msg { color: #E2E0EC; word-break: break-word; }
+
+    /* Sparkline SVG Container */
+    .rw-chart-box {
+      width: 100%;
+      height: 76px;
+      margin-top: 6px;
+    }
+
+    /* Security Banner */
+    .rw-alert-banner {
+      padding: 12px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--rw-border);
+      background: var(--rw-card);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .rw-alert-banner.warn { background: rgba(245, 158, 11, 0.09); border-color: var(--rw-amber-border); }
+    .rw-alert-banner.ok { background: rgba(34, 197, 94, 0.08); border-color: var(--rw-green-border); }
+
+    /* File Chips */
+    .rw-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+    .rw-chip {
+      font-size: 11px;
+      padding: 4px 8px;
+      border-radius: 6px;
+      background: var(--rw-bg);
+      border: 1px solid var(--rw-border);
+      color: var(--rw-muted);
+    }
+    .rw-chip.sealed { border-color: var(--rw-green-border); color: #4ADE80; }
+
+    /* ======================== MODALS (⌘K & ADD PEER) ======================== */
+    .rw-modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(8, 6, 14, 0.72);
+      backdrop-filter: blur(4px);
+      display: none;
+      align-items: flex-start;
+      justify-content: center;
+      padding-top: 12vh;
+      z-index: 60;
+    }
+    .rw-modal-backdrop.open { display: flex; }
+    .rw-modal {
+      width: 540px;
+      max-width: 92vw;
+      background: var(--rw-surface);
+      border: 1px solid var(--rw-border-strong);
+      border-radius: 12px;
+      box-shadow: 0 28px 80px rgba(0, 0, 0, 0.7);
+      overflow: hidden;
+    }
+    .rw-cmdk-input-wrap {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--rw-border);
+    }
+    .rw-cmdk-input {
+      flex: 1;
+      background: transparent;
+      border: 0;
+      color: var(--rw-text);
+      font-family: inherit;
+      font-size: 14px;
+      outline: none;
+    }
+    .rw-cmdk-list { max-height: 320px; overflow-y: auto; padding: 6px; }
+    .rw-cmdk-item {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 9px 10px;
+      border: 0;
+      border-radius: 7px;
+      background: transparent;
+      color: var(--rw-text);
+      font-family: inherit;
+      font-size: 13px;
+      text-align: left;
+      cursor: pointer;
+    }
+    .rw-cmdk-item:hover, .rw-cmdk-item.active {
+      background: var(--rw-purple-soft);
+      color: #FFFFFF;
+    }
+    .rw-cmdk-item-hint { font-size: 11px; color: var(--rw-muted); }
+
+    .rw-toast {
+      position: fixed;
+      bottom: 18px;
+      right: 18px;
+      padding: 9px 14px;
+      border-radius: 8px;
+      background: var(--rw-card-2);
+      border: 1px solid var(--rw-purple-border);
+      color: var(--rw-text);
+      font-size: 12.5px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+      opacity: 0;
+      transform: translateY(8px);
+      pointer-events: none;
+      transition: opacity 0.16s ease, transform 0.16s ease;
+      z-index: 80;
+    }
+    .rw-toast.show { opacity: 1; transform: translateY(0); }
+
+    .rw-link { color: #C084FC; text-decoration: none; }
+    .rw-link:hover { text-decoration: underline; }
+    .rw-copy-btn {
+      border: 1px solid var(--rw-border);
+      background: var(--rw-bg);
+      color: var(--rw-muted);
+      border-radius: 5px;
+      padding: 2px 6px;
+      font-size: 10.5px;
+      cursor: pointer;
+      font-family: inherit;
+    }
+    .rw-copy-btn:hover { color: var(--rw-text); border-color: var(--rw-border-strong); }
+  </style>
+</head>
+<body>
+  <!-- ======================== 48px RAILWAY TOPBAR ======================== -->
+  <header class="rw-topbar">
+    <div class="rw-top-left">
+      <a href="/" class="rw-logo-btn" title="Open Public Trading Terminal">
+        <svg width="16" height="16" viewBox="0 0 128 128" fill="none" aria-hidden="true">
+          <path d="M54 22H74L86 34L34 86L12 64L30 46V68L61 37H39Z" fill="#F7F7F8"/>
+          <path d="M74 106H54L42 94L94 42L116 64L98 82V60L67 91H89Z" fill="#A855F7"/>
+        </svg>
+      </a>
+      <span class="rw-slash">/</span>
+      <span class="rw-project-name mono" id="rw-cluster-name">superdex-mainnet</span>
+      <span class="rw-slash">/</span>
+      <span class="rw-env-pill" id="rw-env-pill">
+        <span class="rw-dot" id="rw-env-dot"></span>
+        <span id="rw-env-label">production</span>
+        <span class="rw-mini-tag mono" id="rw-env-quorum">BFT</span>
+      </span>
+    </div>
+
+    <nav class="rw-nav-tabs" role="tablist" aria-label="Operator Workspace">
+      <button type="button" class="rw-nav-tab active" data-rw-tab="architecture" role="tab" aria-selected="true">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><path d="M10 6.5h4M17.5 10v4"/></svg>
+        Architecture
+      </button>
+      <button type="button" class="rw-nav-tab" data-rw-tab="observability" role="tab" aria-selected="false">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>
+        Observability
+        <span class="rw-tab-count mono" id="rw-tab-rfq-count">0</span>
+      </button>
+      <button type="button" class="rw-nav-tab" data-rw-tab="logs" role="tab" aria-selected="false">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+        Logs
+      </button>
+      <button type="button" class="rw-nav-tab" data-rw-tab="settings" role="tab" aria-selected="false">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        Settings
+      </button>
+    </nav>
+
+    <div class="rw-top-right">
+      <button type="button" class="rw-cmdk-btn" id="btn-open-cmdk" title="Open Command Palette">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.65" y2="16.65"/></svg>
+        <span>Jump to...</span>
+        <span class="rw-kbd">Ctrl K</span>
+      </button>
+      <button type="button" class="rw-btn" id="btn-top-gh-sync">
+        <span class="rw-dot purple" id="top-gh-dot"></span>
+        <span id="top-gh-label">Sync GitHub</span>
+      </button>
+      <button type="button" class="rw-btn rw-btn-purple" id="btn-open-peer-modal">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        Add Peer
+      </button>
+      <a href="/" class="rw-btn rw-btn-subtle" title="Open Public Trading Terminal">DEX &#8599;</a>
+      <a href="/operator/logout" class="rw-btn rw-btn-subtle" title="Sign Out">Sign Out</a>
+    </div>
+  </header>
+
+  <!-- ======================== MAIN WORKSPACE ======================== -->
+  <main class="rw-main" aria-label="SuperDex Private Operator Dashboard">
+    <!-- TAB 1: ARCHITECTURE CANVAS -->
+    <section class="rw-view active" id="view-architecture">
+      <div class="rw-canvas-wrap" id="rw-canvas-viewport">
+        <div class="rw-canvas-hud-top">
+          <div class="rw-hud-pill" id="rw-quorum-hud">
+            <span class="rw-dot" id="rw-quorum-hud-dot"></span>
+            <span id="rw-quorum-hud-text">Loading Evernode BFT topology...</span>
+          </div>
+          <div class="rw-hud-pill">
+            <span class="mono" id="rw-round-hud">Round #—</span>
+            <span style="color:var(--rw-dim);">|</span>
+            <span class="mono" id="rw-enclave-hud">Enclave —</span>
+            <span style="color:var(--rw-dim);">|</span>
+            <button type="button" class="rw-copy-btn" id="btn-refresh-canvas">Refresh</button>
+          </div>
+        </div>
+
+        <div class="rw-canvas-stage" id="rw-canvas-stage">
+          <svg class="rw-edges-svg" id="rw-canvas-edges"></svg>
+          <div id="rw-canvas-nodes"></div>
+        </div>
+
+        <div class="rw-canvas-controls">
+          <button type="button" class="rw-zoom-btn" id="rw-zoom-out" title="Zoom Out">&minus;</button>
+          <span class="rw-zoom-label mono" id="rw-zoom-pct">100%</span>
+          <button type="button" class="rw-zoom-btn" id="rw-zoom-in" title="Zoom In">+</button>
+          <button type="button" class="rw-zoom-btn" id="rw-zoom-fit" title="Reset View" style="width:auto;padding:0 7px;font-size:11px;">Fit</button>
+        </div>
+
+        <!-- 1:1 RAILWAY SLIDE-OVER SERVICE INSPECTOR DRAWER -->
+        <aside class="rw-drawer" id="rw-drawer" aria-label="Service Inspector Drawer">
+          <div class="rw-drawer-head">
+            <div class="rw-drawer-title-row">
+              <div class="rw-drawer-ident">
+                <div class="rw-node-icon purple" id="drawer-icon"></div>
+                <div style="min-width:0;">
+                  <div class="rw-drawer-title mono" id="drawer-title">superdex-bft-core</div>
+                  <div class="rw-drawer-sub" id="drawer-subtitle">Evernode HotPocket BFT Service</div>
+                </div>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <span class="rw-badge ok" id="drawer-status-badge">ONLINE</span>
+                <button type="button" class="rw-icon-close" id="btn-close-drawer" aria-label="Close Drawer">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                </button>
+              </div>
+            </div>
+            <div class="rw-drawer-tabs" role="tablist">
+              <button type="button" class="rw-dtab active" data-dtab="deployments">Deployments</button>
+              <button type="button" class="rw-dtab" data-dtab="variables">Variables</button>
+              <button type="button" class="rw-dtab" data-dtab="metrics">Metrics</button>
+              <button type="button" class="rw-dtab" data-dtab="logs">Logs</button>
+              <button type="button" class="rw-dtab" data-dtab="settings">Settings</button>
+            </div>
+          </div>
+          <div class="rw-drawer-body" id="rw-drawer-body"></div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- TAB 2: OBSERVABILITY -->
+    <section class="rw-view" id="view-observability">
+      <div class="rw-scroll-page">
+        <div class="rw-page-inner">
+          <div class="rw-page-head">
+            <div>
+              <h2>Observability &amp; Settlement Telemetry</h2>
+              <div class="rw-page-desc">Real-time BFT quorum fault tolerance, Safe Enclave custody posture, runtime resource sparklines, and federated RFQ fills.</div>
+            </div>
+            <button type="button" class="rw-btn" id="btn-refresh-obs">Refresh Telemetry</button>
+          </div>
+
+          <div class="rw-alert-banner" id="obs-quorum-banner">
+            <div style="display:flex;align-items:center;gap:10px;">
+              <span class="rw-dot" id="obs-quorum-dot"></span>
+              <div>
+                <div style="font-weight:600;" id="obs-quorum-title">Evaluating BFT Quorum Posture...</div>
+                <div style="font-size:12px;color:var(--rw-muted);" id="obs-quorum-rec"></div>
+              </div>
+            </div>
+            <span class="rw-badge mono" id="obs-quorum-tier-pill">—</span>
+          </div>
+
+          <div class="rw-grid-4">
+            <div class="rw-stat-box">
+              <span class="rw-stat-lbl">Process RSS Memory</span>
+              <span class="rw-stat-val mono" id="obs-rss-val">— MB</span>
+              <span class="rw-stat-sub mono" id="obs-heap-sub">Heap — MB</span>
+              <div class="rw-chart-box" id="chart-rss"></div>
+            </div>
+            <div class="rw-stat-box">
+              <span class="rw-stat-lbl">CPU Load (1m)</span>
+              <span class="rw-stat-val mono" id="obs-cpu-val">—</span>
+              <span class="rw-stat-sub mono" id="obs-uptime-sub">Uptime —</span>
+              <div class="rw-chart-box" id="chart-cpu"></div>
+            </div>
+            <div class="rw-stat-box">
+              <span class="rw-stat-lbl">BFT Consensus Round</span>
+              <span class="rw-stat-val mono" id="obs-round-val">#—</span>
+              <span class="rw-stat-sub mono" id="obs-asn-sub">ASNs: — · Sealed: —</span>
+              <div class="rw-chart-box" id="chart-round"></div>
+            </div>
+            <div class="rw-stat-box">
+              <span class="rw-stat-lbl">Self-Funding EVR Treasury</span>
+              <span class="rw-stat-val mono" id="obs-treasury-val">0.000000 EVR</span>
+              <span class="rw-stat-sub mono" id="obs-rfq-sub">0 Settled · 0 Open</span>
+              <div class="rw-chart-box" id="chart-rfq"></div>
+            </div>
+          </div>
+
+          <!-- Shared Solver Federation Directory -->
+          <div class="rw-panel">
+            <div class="rw-panel-head">
+              <h3 class="rw-panel-title">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#C084FC" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="5" r="3"/><circle cx="5" cy="19" r="3"/><circle cx="19" cy="19" r="3"/><line x1="10.4" y1="7.5" x2="6.6" y2="16.5"/><line x1="13.6" y1="7.5" x2="17.4" y2="16.5"/><line x1="8" y1="19" x2="16" y2="19"/></svg>
+                Shared Solver Federation Mesh
+              </h3>
+              <span class="rw-badge purple mono" id="obs-fed-pill">0 Solvers · 0 Peers</span>
+            </div>
+            <div class="rw-table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Solver ID</th>
+                    <th>Label / Source</th>
+                    <th>Verification</th>
+                    <th>Assets / Venues</th>
+                    <th>Settled Fills</th>
+                    <th>Outbid Wins</th>
+                  </tr>
+                </thead>
+                <tbody id="obs-solvers-tbody">
+                  <tr><td colspan="6" style="color:var(--rw-muted);">No federated solvers announced yet. External solvers can POST signed Ed25519 heartbeats to /api/federation/announce.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Live Cross-Chain RFQ Settlement Explorer -->
+          <div class="rw-panel">
+            <div class="rw-panel-head">
+              <h3 class="rw-panel-title">Cross-Chain RFQ Settlement Feed</h3>
+              <span class="rw-badge ok mono" id="obs-rfq-summary-pill">0 Total</span>
+            </div>
+            <div class="rw-table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Intent ID</th>
+                    <th>Pair</th>
+                    <th>Amount In</th>
+                    <th>Status</th>
+                    <th>Settlement Rail</th>
+                    <th>Bids</th>
+                    <th>Delivery TXID</th>
+                  </tr>
+                </thead>
+                <tbody id="obs-rfq-tbody">
+                  <tr><td colspan="7" style="color:var(--rw-muted);">No cross-chain RFQ intents observed yet.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: LOGS -->
+    <section class="rw-view" id="view-logs">
+      <div class="rw-scroll-page">
+        <div class="rw-page-inner">
+          <div class="rw-page-head">
+            <div>
+              <h2>Unified Runtime Logs</h2>
+              <div class="rw-page-desc">Filter across BFT consensus, Safe Enclave key custody, Shared Solver Federation heartbeats, L1 broadcasts, and GitHub sync events.</div>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <button type="button" class="rw-btn" id="btn-toggle-autorefresh">Auto-Refresh: ON</button>
+              <button type="button" class="rw-btn" id="btn-refresh-logs">Reload</button>
+            </div>
+          </div>
+          <div class="rw-panel">
+            <div class="rw-log-bar">
+              <input type="text" class="rw-input mono" id="rw-log-search" placeholder="Filter logs (e.g. service:solver-federation, level:warn, enclave, remit...)" />
+              <button type="button" class="rw-btn rw-btn-purple" data-log-lvl="all">All</button>
+              <button type="button" class="rw-btn" data-log-lvl="info">Info</button>
+              <button type="button" class="rw-btn" data-log-lvl="warn">Warn</button>
+              <button type="button" class="rw-btn" data-log-lvl="error">Error</button>
+            </div>
+            <div class="rw-terminal" id="rw-logs-terminal" style="max-height:560px;"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: SETTINGS -->
+    <section class="rw-view" id="view-settings">
+      <div class="rw-scroll-page">
+        <div class="rw-page-inner">
+          <div class="rw-page-head">
+            <div>
+              <h2>Cluster Settings, Releases &amp; Federation Policy</h2>
+              <div class="rw-page-desc">Manage upstream GitHub release notifications, webhook alerts, BFT quorum profiles, and Shared Solver Federation peers.</div>
+            </div>
+          </div>
+
+          <div class="rw-grid-2">
+            <!-- Upstream GitHub Release Notifier -->
+            <div class="rw-panel">
+              <div class="rw-panel-head">
+                <h3 class="rw-panel-title">Upstream GitHub Update Notifier</h3>
+                <span class="rw-badge mono" id="set-gh-pill">Not Checked</span>
+              </div>
+              <div style="border:1px solid var(--rw-border);border-radius:8px;overflow:hidden;">
+                <div class="rw-kv-row"><span class="rw-kv-key">Repository</span><span class="rw-kv-val mono" id="set-gh-repo">XRPLNick/superdex@main</span></div>
+                <div class="rw-kv-row"><span class="rw-kv-key">Local Commit SHA</span><span class="rw-kv-val mono" id="set-gh-local">—</span></div>
+                <div class="rw-kv-row"><span class="rw-kv-key">Remote HEAD SHA</span><span class="rw-kv-val mono" id="set-gh-remote">—</span></div>
+                <div class="rw-kv-row"><span class="rw-kv-key">Upgrade CLI</span><span class="rw-kv-val mono"><span>npm run update</span><button type="button" class="rw-copy-btn" data-copy="npm run update">Copy</button></span></div>
+              </div>
+              <div style="font-size:12px;color:var(--rw-muted);" id="set-gh-msg">Click Check Now to compare this Evernode cluster against upstream GitHub commits and releases.</div>
+              <div class="rw-log-bar">
+                <button type="button" class="rw-btn rw-btn-purple" id="btn-set-check-gh">Check Now</button>
+                <input type="url" class="rw-input mono" id="set-webhook-url" placeholder="https://discord.com/api/webhooks/... or Slack URL" />
+                <button type="button" class="rw-btn" id="btn-set-test-webhook">Test Webhook</button>
+              </div>
+              <div style="font-size:11.5px;color:var(--rw-muted);" id="set-webhook-msg"></div>
+            </div>
+
+            <!-- Shared Solver Federation Peer Manager -->
+            <div class="rw-panel">
+              <div class="rw-panel-head">
+                <h3 class="rw-panel-title">Shared Solver Federation Peers</h3>
+                <span class="rw-badge purple mono" id="set-peers-pill">0 Peers</span>
+              </div>
+              <div style="font-size:12px;color:var(--rw-muted);">
+                Connect peer Evernode SuperDex clusters so external solvers share zero-prefund liquidity across clusters with BFT quorum verification and direct L1 settlement (<span class="mono">solverPayoutMode=l1</span>).
+              </div>
+              <div class="rw-log-bar">
+                <input type="url" class="rw-input mono" id="set-peer-url" placeholder="https://peer-validator.evernode.info:34231" />
+                <button type="button" class="rw-btn rw-btn-purple" id="btn-set-add-peer">Add Peer</button>
+              </div>
+              <div id="set-peers-list" style="display:flex;flex-direction:column;gap:6px;"></div>
+            </div>
+          </div>
+
+          <!-- BFT Quorum Security Profile Matrix -->
+          <div class="rw-panel">
+            <div class="rw-panel-head">
+              <h3 class="rw-panel-title">BFT Quorum Security Profiles</h3>
+              <span class="rw-badge ok mono">Default: 4-of-5 Production BFT</span>
+            </div>
+            <div class="rw-table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Profile</th>
+                    <th>Quorum</th>
+                    <th>Crash Tolerance</th>
+                    <th>Byzantine (f)</th>
+                    <th>ASN Collusion Bound</th>
+                    <th>Launch Command</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><span class="rw-badge ok">production (default)</span></td>
+                    <td class="mono">4-of-5 (80%)</td>
+                    <td class="mono">1 offline host</td>
+                    <td class="mono">f = 1</td>
+                    <td class="mono">4 independent ASNs</td>
+                    <td class="mono">npm run up -- --mode evernode</td>
+                  </tr>
+                  <tr>
+                    <td><span class="rw-badge purple">sovereign</span></td>
+                    <td class="mono">5-of-7 (72%)</td>
+                    <td class="mono">2 offline hosts</td>
+                    <td class="mono">f = 2</td>
+                    <td class="mono">5 independent ASNs</td>
+                    <td class="mono">npm run up -- --mode evernode --quorum-profile sovereign</td>
+                  </tr>
+                  <tr>
+                    <td><span class="rw-badge">standard</span></td>
+                    <td class="mono">3-of-4 (75%)</td>
+                    <td class="mono">1 offline host</td>
+                    <td class="mono">f = 1</td>
+                    <td class="mono">3 independent ASNs</td>
+                    <td class="mono">npm run up -- --mode evernode --quorum-profile standard</td>
+                  </tr>
+                  <tr>
+                    <td><span class="rw-badge warn">canary</span></td>
+                    <td class="mono">2-of-2 (80%)</td>
+                    <td class="mono">0 (dev only)</td>
+                    <td class="mono">f = 0</td>
+                    <td class="mono">2 independent ASNs</td>
+                    <td class="mono">npm run up -- --mode evernode --quorum-profile canary</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ======================== ⌘K COMMAND PALETTE MODAL ======================== -->
+  <div class="rw-modal-backdrop" id="rw-cmdk-modal" role="dialog" aria-modal="true" aria-label="Command Palette">
+    <div class="rw-modal">
+      <div class="rw-cmdk-input-wrap">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#9B99A9" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.65" y2="16.65"/></svg>
+        <input type="text" class="rw-cmdk-input" id="rw-cmdk-input" placeholder="Type a command or jump to a service..." autocomplete="off" />
+        <span class="rw-kbd">Esc</span>
+      </div>
+      <div class="rw-cmdk-list" id="rw-cmdk-list"></div>
+    </div>
+  </div>
+
+  <!-- ======================== ADD FEDERATION PEER MODAL ======================== -->
+  <div class="rw-modal-backdrop" id="rw-peer-modal" role="dialog" aria-modal="true" aria-label="Add Federation Peer">
+    <div class="rw-modal" style="width:440px;">
+      <div style="padding:16px 18px;border-bottom:1px solid var(--rw-border);display:flex;align-items:center;justify-content:space-between;">
+        <span style="font-weight:600;font-size:14px;">Connect Federation Peer Cluster</span>
+        <button type="button" class="rw-icon-close" id="btn-close-peer-modal">&times;</button>
+      </div>
+      <form id="rw-peer-modal-form" style="padding:18px;display:flex;flex-direction:column;gap:12px;">
+        <div style="font-size:12.5px;color:var(--rw-muted);">Enter the HTTPS origin of another Evernode-hosted SuperDex cluster to share RFQ liquidity over the Shared Solver Federation.</div>
+        <input type="url" class="rw-input mono" id="modal-peer-url" placeholder="https://validator.evernode.info:34231" required />
+        <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px;">
+          <button type="button" class="rw-btn" id="btn-cancel-peer-modal">Cancel</button>
+          <button type="submit" class="rw-btn rw-btn-purple">Add Federation Peer</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="rw-toast" id="rw-toast"></div>
+
+  <script>
+    (function () {
+      var state = {
+        overview: null,
+        ghCheck: null,
+        activeTab: 'architecture',
+        selectedServiceId: null,
+        drawerTab: 'deployments',
+        revealedVars: {},
+        logLevelFilter: 'all',
+        logQuery: '',
+        autoRefresh: true,
+        zoom: 1,
+        panX: 24,
+        panY: 58,
+        initialFitDone: false,
+        cmdkIdx: 0,
+      };
+
+      function esc(s) {
+        return String(s == null ? '' : s)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
+      }
+
+      function shortHex(v, n) {
+        var s = String(v || '');
+        if (!s) return '—';
+        var max = n || 18;
+        if (s.length <= max) return s;
+        var half = Math.floor(max / 2);
+        return s.slice(0, half) + '...' + s.slice(-half);
+      }
+
+      function fmtUptime(sec) {
+        var s = Math.max(0, Number(sec || 0));
+        var h = Math.floor(s / 3600);
+        var m = Math.floor((s % 3600) / 60);
+        var r = s % 60;
+        if (h > 0) return h + 'h ' + m + 'm';
+        if (m > 0) return m + 'm ' + r + 's';
+        return r + 's';
+      }
+
+      function showToast(msg) {
+        var el = document.getElementById('rw-toast');
+        el.textContent = msg;
+        el.classList.add('show');
+        clearTimeout(showToast._t);
+        showToast._t = setTimeout(function () { el.classList.remove('show'); }, 2600);
+      }
+
+      function copyText(text, label) {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(String(text || '')).then(function () {
+            showToast('Copied ' + (label || 'to clipboard'));
+          }).catch(function () {});
+        }
+      }
+
+      function renderSparklineSvg(values, color, id) {
+        var pts = Array.isArray(values) && values.length > 0 ? values : [0, 0];
+        if (pts.length === 1) pts = [pts[0], pts[0]];
+        var w = 240;
+        var h = 70;
+        var pad = 5;
+        var min = Math.min.apply(null, pts);
+        var max = Math.max.apply(null, pts);
+        if (max === min) { min = Math.max(0, min - 1); max = max + 1; }
+        var coords = pts.map(function (v, idx) {
+          var x = pad + (idx / Math.max(1, pts.length - 1)) * (w - pad * 2);
+          var y = h - pad - ((v - min) / (max - min)) * (h - pad * 2);
+          return [x.toFixed(1), y.toFixed(1)];
+        });
+        var lineD = coords.map(function (c, i) { return (i === 0 ? 'M' : 'L') + c[0] + ',' + c[1]; }).join(' ');
+        var areaD = lineD + ' L' + coords[coords.length - 1][0] + ',' + (h - pad) + ' L' + coords[0][0] + ',' + (h - pad) + ' Z';
+        var last = coords[coords.length - 1];
+        return '<svg viewBox="0 0 ' + w + ' ' + h + '" width="100%" height="100%" preserveAspectRatio="none">' +
+          '<defs><linearGradient id="' + id + '" x1="0" y1="0" x2="0" y2="1">' +
+          '<stop offset="0%" stop-color="' + color + '" stop-opacity="0.32"/>' +
+          '<stop offset="100%" stop-color="' + color + '" stop-opacity="0.01"/>' +
+          '</linearGradient></defs>' +
+          '<path d="' + areaD + '" fill="url(#' + id + ')"/>' +
+          '<path d="' + lineD + '" fill="none" stroke="' + color + '" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>' +
+          '<circle cx="' + last[0] + '" cy="' + last[1] + '" r="3" fill="' + color + '"/>' +
+          '</svg>';
+      }
+
+      function buildServicesModel(d) {
+        var nodes = Array.isArray(d.nodes) && d.nodes.length > 0
+          ? d.nodes
+          : [{ index: 1, domain: 'local-validator', asn: 'LOCAL', country: '--', evrPanelVersion: 'local', wsUrl: 'wss://127.0.0.1:8081', webUrl: window.location.origin, expiryMoment: '—' }];
+        var se = d.safeEnclave || {};
+        var qs = d.quorumSecurity || { quorumSize: nodes.length, quorumThreshold: d.quorumThreshold || nodes.length, tier: 'production', productionGrade: true };
+        var rfq = d.rfqSummary || { total: 0, settled: 0, open: 0, intents: [] };
+        var fed = d.federation || { enabled: true, activeSolvers: [], knownPeers: [], solverRegistry: [] };
+
+        var services = [];
+        var nodeHeight = 148;
+        var gapY = 26;
+        var totalH = nodes.length * nodeHeight + Math.max(0, nodes.length - 1) * gapY;
+        var centerY = Math.max(40, Math.round(totalH / 2 - 78));
+
+        nodes.forEach(function (n, idx) {
+          services.push({
+            id: 'validator-' + (n.index || (idx + 1)),
+            kind: 'validator',
+            title: n.domain || ('validator-' + (idx + 1)),
+            subtitle: 'Evernode Safe Enclave Validator #' + (n.index || (idx + 1)),
+            x: 34,
+            y: 28 + idx * (nodeHeight + gapY),
+            status: 'ONLINE',
+            statusTone: 'ok',
+            iconType: 'server',
+            node: n,
+            volumePath: se.keyDir || '/var/tmp/superdex-keys',
+            volumeBadge: (se.filesSealed || 0) + '/' + (se.filesTotal || 0) + ' AES-256-GCM',
+            volumeSealed: Boolean(se.allSealed),
+          });
+        });
+
+        services.push({
+          id: 'superdex-bft-core',
+          kind: 'core',
+          title: 'superdex-bft-core',
+          subtitle: 'HotPocket Consensus + Web Terminal',
+          x: 418,
+          y: centerY,
+          status: d.clusterLocked ? 'BFT LOCKED' : 'SYNCING',
+          statusTone: d.clusterLocked ? 'ok' : 'warn',
+          iconType: 'core',
+          quorumLabel: qs.quorumThreshold + '-of-' + qs.quorumSize + ' (' + qs.tier + ')',
+          roundLabel: 'Round #' + (d.lastRound != null ? d.lastRound : '—'),
+          treasuryEvr: (Number(d.treasuryBalances?.EVR || 0) / 1e6).toFixed(6) + ' EVR',
+          sealedLabel: (se.filesSealed || 0) + '/' + (se.filesTotal || 0) + ' Sealed',
+          volumePath: se.kekSource || '/run/secrets/superdex_kek',
+          volumeBadge: se.kekPresent ? 'tmpfs KEK' : 'KEK Pending',
+          volumeSealed: Boolean(se.kekPresent),
+        });
+
+        var totalSolvers = Math.max((fed.activeSolvers || []).length, (fed.solverRegistry || []).length);
+        services.push({
+          id: 'solver-federation-mesh',
+          kind: 'federation',
+          title: 'solver-federation-mesh',
+          subtitle: 'Zero-Prefund JIT + Shared Federation',
+          x: 804,
+          y: centerY,
+          status: fed.enabled ? 'FEDERATED' : 'LOCAL ONLY',
+          statusTone: 'purple',
+          iconType: 'mesh',
+          solversCount: totalSolvers,
+          peersCount: (fed.knownPeers || []).length,
+          rfqSettled: rfq.settled || 0,
+          rfqOpen: rfq.open || 0,
+          volumePath: '/api/federation/rfqs',
+          volumeBadge: 'XLS-55d Remit',
+          volumeSealed: true,
+        });
+
+        return services;
+      }
+
+      function iconSvg(kind) {
+        if (kind === 'server') {
+          return '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><line x1="6" y1="6.5" x2="6.01" y2="6.5"/><line x1="6" y1="17.5" x2="6.01" y2="17.5"/></svg>';
+        }
+        if (kind === 'core') {
+          return '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>';
+        }
+        return '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5" r="3"/><circle cx="5" cy="19" r="3"/><circle cx="19" cy="19" r="3"/><line x1="10.4" y1="7.5" x2="6.6" y2="16.5"/><line x1="13.6" y1="7.5" x2="17.4" y2="16.5"/><line x1="8" y1="19" x2="16" y2="19"/></svg>';
+      }
+
+      function volumeSvg() {
+        return '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>';
+      }
+
+      function computeFitZoom() {
+        var count = (state.overview && Array.isArray(state.overview.nodes)) ? state.overview.nodes.length : 1;
+        if (count >= 7) return 0.76;
+        if (count >= 5) return 0.88;
+        return 1;
+      }
+
+      function fitCanvasToViewport() {
+        state.zoom = computeFitZoom();
+        state.panX = 24;
+        state.panY = 58;
+        applyCanvasTransform();
+      }
+
+      function applyCanvasTransform() {
+        var stage = document.getElementById('rw-canvas-stage');
+        stage.style.transform = 'translate(' + state.panX + 'px, ' + state.panY + 'px) scale(' + state.zoom + ')';
+        document.getElementById('rw-zoom-pct').textContent = Math.round(state.zoom * 100) + '%';
+      }
+
+      function renderArchitectureCanvas() {
+        var d = state.overview;
+        if (!d) return;
+        if (!state.initialFitDone) {
+          state.initialFitDone = true;
+          state.zoom = computeFitZoom();
+        }
+        var services = buildServicesModel(d);
+        var container = document.getElementById('rw-canvas-nodes');
+        var edgesSvg = document.getElementById('rw-canvas-edges');
+
+        container.innerHTML = services.map(function (svc) {
+          var selectedCls = state.selectedServiceId === svc.id ? ' selected' : '';
+          var iconCls = svc.kind === 'federation' ? 'purple' : (svc.kind === 'core' ? 'emerald' : '');
+          var bodyHtml = '';
+          if (svc.kind === 'validator') {
+            var n = svc.node;
+            bodyHtml =
+              '<div class="rw-node-status-line">' +
+                '<span class="rw-status-tag"><span class="rw-dot"></span>Active · ' + esc(n.evrPanelVersion || 'evrPanel') + '</span>' +
+                '<span class="mono" style="font-size:11px;">Moment ' + esc(n.expiryMoment || '—') + '</span>' +
+              '</div>' +
+              '<div class="rw-node-meta-row">' +
+                '<span class="rw-mini-tag mono">' + esc(n.asn || 'ASN') + ' · ' + esc(n.country || '--') + '</span>' +
+                '<span class="rw-mini-tag mono">HTTPS + WSS</span>' +
+              '</div>';
+          } else if (svc.kind === 'core') {
+            bodyHtml =
+              '<div class="rw-node-status-line">' +
+                '<span class="rw-status-tag ' + (svc.statusTone === 'warn' ? 'warn' : '') + '"><span class="rw-dot ' + (svc.statusTone === 'warn' ? 'warn' : '') + '"></span>' + esc(svc.status) + '</span>' +
+                '<span class="mono" style="font-size:11px;color:var(--rw-text);">' + esc(svc.roundLabel) + '</span>' +
+              '</div>' +
+              '<div class="rw-node-meta-row">' +
+                '<span class="rw-mini-tag ok mono">' + esc(svc.quorumLabel) + '</span>' +
+                '<span class="rw-mini-tag mono">' + esc(svc.treasuryEvr) + '</span>' +
+              '</div>';
+          } else {
+            bodyHtml =
+              '<div class="rw-node-status-line">' +
+                '<span class="rw-status-tag purple"><span class="rw-dot purple"></span>' + esc(svc.status) + '</span>' +
+                '<span class="mono" style="font-size:11px;color:var(--rw-text);">' + svc.rfqSettled + ' Settled · ' + svc.rfqOpen + ' Open</span>' +
+              '</div>' +
+              '<div class="rw-node-meta-row">' +
+                '<span class="rw-mini-tag purple mono">' + svc.solversCount + ' Solvers</span>' +
+                '<span class="rw-mini-tag mono">' + svc.peersCount + ' Peers</span>' +
+                '<span class="rw-mini-tag mono">12 L1s / 18 Assets</span>' +
+              '</div>';
+          }
+
+          return '<div class="rw-node' + selectedCls + '" data-service-id="' + esc(svc.id) + '" style="left:' + svc.x + 'px;top:' + svc.y + 'px;">' +
+            '<div class="rw-node-head">' +
+              '<div class="rw-node-ident">' +
+                '<div class="rw-node-icon ' + iconCls + '">' + iconSvg(svc.iconType) + '</div>' +
+                '<div style="min-width:0;">' +
+                  '<div class="rw-node-title mono">' + esc(svc.title) + '</div>' +
+                  '<div class="rw-node-sub">' + esc(svc.subtitle) + '</div>' +
+                '</div>' +
+              '</div>' +
+            '</div>' +
+            '<div class="rw-node-body">' + bodyHtml + '</div>' +
+            '<div class="rw-volume-dock">' +
+              '<div class="rw-volume-left">' + volumeSvg() + '<span class="rw-volume-path mono">' + esc(svc.volumePath) + '</span></div>' +
+              '<span class="rw-mini-tag ' + (svc.volumeSealed ? 'ok' : 'warn') + ' mono">' + esc(svc.volumeBadge) + '</span>' +
+            '</div>' +
+          '</div>';
+        }).join('');
+
+        // Draw crisp cubic-bezier connection wires between cards
+        var coreSvc = services.find(function (s) { return s.id === 'superdex-bft-core'; });
+        var fedSvc = services.find(function (s) { return s.id === 'solver-federation-mesh'; });
+        var validators = services.filter(function (s) { return s.kind === 'validator'; });
+        var cardW = 292;
+        var cardMidY = 72;
+        var paths = [];
+
+        validators.forEach(function (v) {
+          var x1 = v.x + cardW;
+          var y1 = v.y + cardMidY;
+          var x2 = coreSvc.x;
+          var y2 = coreSvc.y + cardMidY;
+          var cx = Math.round((x1 + x2) / 2);
+          var dAttr = 'M ' + x1 + ' ' + y1 + ' C ' + cx + ' ' + y1 + ', ' + cx + ' ' + y2 + ', ' + x2 + ' ' + y2;
+          paths.push('<path class="rw-edge-base" d="' + dAttr + '"/>');
+          paths.push('<path class="rw-edge-flow emerald" d="' + dAttr + '"/>');
+        });
+        if (coreSvc && fedSvc) {
+          var fx1 = coreSvc.x + cardW;
+          var fy1 = coreSvc.y + cardMidY;
+          var fx2 = fedSvc.x;
+          var fy2 = fedSvc.y + cardMidY;
+          var fcx = Math.round((fx1 + fx2) / 2);
+          var fdAttr = 'M ' + fx1 + ' ' + fy1 + ' C ' + fcx + ' ' + fy1 + ', ' + fcx + ' ' + fy2 + ', ' + fx2 + ' ' + fy2;
+          paths.push('<path class="rw-edge-base" d="' + fdAttr + '"/>');
+          paths.push('<path class="rw-edge-flow" d="' + fdAttr + '"/>');
+        }
+        edgesSvg.innerHTML = paths.join('');
+
+        container.querySelectorAll('.rw-node').forEach(function (el) {
+          el.addEventListener('click', function (ev) {
+            ev.stopPropagation();
+            openServiceDrawer(el.getAttribute('data-service-id'));
+          });
+        });
+
+        applyCanvasTransform();
+      }
+
+      function openServiceDrawer(serviceId) {
+        state.selectedServiceId = serviceId;
+        var drawer = document.getElementById('rw-drawer');
+        drawer.classList.add('open');
+        document.getElementById('rw-canvas-viewport').classList.add('drawer-open');
+        document.querySelectorAll('.rw-node').forEach(function (el) {
+          el.classList.toggle('selected', el.getAttribute('data-service-id') === serviceId);
+        });
+        renderServiceDrawer();
+      }
+
+      function closeServiceDrawer() {
+        state.selectedServiceId = null;
+        document.getElementById('rw-drawer').classList.remove('open');
+        document.getElementById('rw-canvas-viewport').classList.remove('drawer-open');
+        document.querySelectorAll('.rw-node.selected').forEach(function (el) { el.classList.remove('selected'); });
+      }
+
+      function renderServiceDrawer() {
+        var d = state.overview;
+        if (!d || !state.selectedServiceId) return;
+        var services = buildServicesModel(d);
+        var svc = services.find(function (s) { return s.id === state.selectedServiceId; }) || services[0];
+        if (!svc) return;
+
+        var iconEl = document.getElementById('drawer-icon');
+        iconEl.className = 'rw-node-icon ' + (svc.kind === 'federation' ? 'purple' : (svc.kind === 'core' ? 'emerald' : ''));
+        iconEl.innerHTML = iconSvg(svc.iconType);
+        document.getElementById('drawer-title').textContent = svc.title;
+        document.getElementById('drawer-subtitle').textContent = svc.subtitle;
+        var stBadge = document.getElementById('drawer-status-badge');
+        stBadge.textContent = svc.status;
+        stBadge.className = 'rw-badge ' + svc.statusTone;
+
+        document.querySelectorAll('.rw-dtab').forEach(function (b) {
+          b.classList.toggle('active', b.getAttribute('data-dtab') === state.drawerTab);
+        });
+
+        var body = document.getElementById('rw-drawer-body');
+        var se = d.safeEnclave || {};
+        var qs = d.quorumSecurity || {};
+        var rfq = d.rfqSummary || { intents: [] };
+        var fed = d.federation || { activeSolvers: [], knownPeers: [], solverRegistry: [] };
+
+        if (state.drawerTab === 'deployments') {
+          var ghBadge = state.ghCheck
+            ? (state.ghCheck.upToDate ? '<span class="rw-badge ok">UP TO DATE</span>' : '<span class="rw-badge warn">UPDATE AVAILABLE</span>')
+            : '<span class="rw-badge">ACTIVE</span>';
+          var recentIntents = (rfq.intents || []).slice(0, 6);
+          body.innerHTML =
+            '<div class="rw-deploy-card active-deploy">' +
+              '<div class="rw-deploy-top">' +
+                '<div style="display:flex;align-items:center;gap:8px;"><span class="rw-dot"></span><strong style="font-size:13px;">Active Evernode Deployment</strong></div>' +
+                ghBadge +
+              '</div>' +
+              '<div class="mono" style="font-size:11.5px;color:var(--rw-muted);">' +
+                esc((d.repo || 'XRPLNick/superdex') + '@' + (d.branch || 'main')) + ' · commit ' + esc((d.commitSha || 'local').slice(0, 12)) +
+              '</div>' +
+              '<div class="mono" style="font-size:11px;color:var(--rw-dim);">codeHash: ' + esc(shortHex(d.codeHash || 'sealed', 24)) + '</div>' +
+              '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:2px;">' +
+                '<button type="button" class="rw-btn rw-btn-purple" id="btn-drawer-check-gh">Check GitHub Update</button>' +
+                '<button type="button" class="rw-btn mono" data-copy="npm run update">Copy npm run update</button>' +
+              '</div>' +
+            '</div>' +
+            '<div class="rw-panel" style="padding:12px;">' +
+              '<div class="rw-panel-head"><h4 class="rw-panel-title">Recent Cross-Chain Settlements</h4><span class="rw-badge mono">' + (rfq.settled || 0) + ' / ' + (rfq.total || 0) + '</span></div>' +
+              (recentIntents.length === 0
+                ? '<div style="font-size:12px;color:var(--rw-muted);">No RFQ intents settled yet on this cluster.</div>'
+                : recentIntents.map(function (it) {
+                    var txid = it.settledTxid || it.deliveryClaim?.txid || '—';
+                    return '<div class="rw-kv-row" style="padding:8px 2px;">' +
+                      '<div><div class="mono" style="font-weight:600;">' + esc(it.id) + ' · ' + esc(it.inputAsset + ' -> ' + it.outputAsset) + '</div>' +
+                      '<div class="mono" style="font-size:11px;color:var(--rw-muted);">' + (it.activateXahAccount ? 'XLS-55d Remit · ' : '') + shortHex(txid, 18) + '</div></div>' +
+                      '<span class="rw-badge ' + (it.status === 'settled' ? 'ok' : 'warn') + '">' + esc(it.status) + '</span>' +
+                    '</div>';
+                  }).join('')) +
+            '</div>';
+          var ghBtn = document.getElementById('btn-drawer-check-gh');
+          if (ghBtn) ghBtn.addEventListener('click', checkGithubUpdates);
+        } else if (state.drawerTab === 'variables') {
+          var vars = [
+            { k: 'CLUSTER_ID', v: d.clusterId || 'superdex', masked: false },
+            { k: 'QUORUM_PROFILE', v: (qs.quorumThreshold || d.quorumThreshold || 1) + '-of-' + (qs.quorumSize || 1) + ' (' + (qs.tier || 'production') + ')', masked: false },
+            { k: 'ENCLAVE_KEK_MOUNT', v: se.kekPresent ? (se.kekSource + ' [IN_RAM_TMPFS_NEVER_EXPORTED]') : 'NOT_MOUNTED', masked: true },
+            { k: 'ENCLAVE_KEY_VOLUME', v: (se.keyDir || '/var/tmp/superdex-keys') + ' (' + (se.filesSealed || 0) + '/' + (se.filesTotal || 0) + ' AES-256-GCM)', masked: true },
+            { k: 'SEALED_CODE_HASH', v: d.codeHash || 'local', masked: true },
+            { k: 'FEDERATION_RFQ_FEED', v: window.location.origin + '/api/federation/rfqs', masked: false },
+            { k: 'FEDERATION_ANNOUNCE', v: window.location.origin + '/api/federation/announce', masked: false },
+            { k: 'XAHAU_REMIT_XLS55D', v: 'ENABLED (0-XAH Atomic Wallet Activation)', masked: false },
+            { k: 'OPERATOR_AUTH_MODE', v: 'SHA-256 Constant-Time + HttpOnly SameSite=Strict', masked: true },
+          ];
+          body.innerHTML =
+            '<div style="font-size:12px;color:var(--rw-muted);">Runtime configuration &amp; Safe Enclave references. Private keys, seeds, KEKs, and operator tokens are never exported over HTTP.</div>' +
+            '<div style="border:1px solid var(--rw-border);border-radius:8px;overflow:hidden;background:var(--rw-card);">' +
+              vars.map(function (row) {
+                var isRev = !row.masked || Boolean(state.revealedVars[row.k]);
+                var shown = isRev ? row.v : '••••••••••••••••••••••••';
+                return '<div class="rw-kv-row">' +
+                  '<span class="rw-kv-key mono" style="font-size:11.5px;">' + esc(row.k) + '</span>' +
+                  '<div class="rw-kv-val mono" style="font-size:11.5px;">' +
+                    '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:210px;" title="' + esc(isRev ? row.v : 'Masked') + '">' + esc(shown) + '</span>' +
+                    (row.masked ? '<button type="button" class="rw-copy-btn" data-toggle-var="' + esc(row.k) + '">' + (isRev ? 'Hide' : 'Show') + '</button>' : '') +
+                    '<button type="button" class="rw-copy-btn" data-copy="' + esc(row.v) + '">Copy</button>' +
+                  '</div>' +
+                '</div>';
+              }).join('') +
+            '</div>';
+          body.querySelectorAll('[data-toggle-var]').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+              var k = btn.getAttribute('data-toggle-var');
+              state.revealedVars[k] = !state.revealedVars[k];
+              renderServiceDrawer();
+            });
+          });
+        } else if (state.drawerTab === 'metrics') {
+          var hist = Array.isArray(d.metricsHistory) ? d.metricsHistory : [];
+          var rm = d.runtimeMetrics || {};
+          body.innerHTML =
+            '<div class="rw-stat-box">' +
+              '<span class="rw-stat-lbl">Process RSS Memory</span>' +
+              '<span class="rw-stat-val mono">' + esc(rm.rssMb != null ? rm.rssMb : '—') + ' MB</span>' +
+              '<span class="rw-stat-sub mono">Heap Used: ' + esc(rm.heapUsedMb != null ? rm.heapUsedMb : '—') + ' MB / ' + esc(rm.heapTotalMb != null ? rm.heapTotalMb : '—') + ' MB</span>' +
+              '<div class="rw-chart-box">' + renderSparklineSvg(hist.map(function (h) { return h.rssMb; }), '#A855F7', 'drRss') + '</div>' +
+            '</div>' +
+            '<div class="rw-stat-box">' +
+              '<span class="rw-stat-lbl">Host CPU Load (1m)</span>' +
+              '<span class="rw-stat-val mono">' + esc(rm.cpuLoad1m != null ? rm.cpuLoad1m : '—') + '</span>' +
+              '<span class="rw-stat-sub mono">Node ' + esc(rm.nodeVersion || '') + ' · Uptime ' + fmtUptime(rm.uptimeSec) + '</span>' +
+              '<div class="rw-chart-box">' + renderSparklineSvg(hist.map(function (h) { return h.cpuLoad1m; }), '#22C55E', 'drCpu') + '</div>' +
+            '</div>' +
+            '<div class="rw-stat-box">' +
+              '<span class="rw-stat-lbl">BFT Consensus Round Progression</span>' +
+              '<span class="rw-stat-val mono">Round #' + esc(d.lastRound != null ? d.lastRound : '—') + '</span>' +
+              '<span class="rw-stat-sub mono">HTTP Requests: ' + esc(rm.httpRequestsTotal || 0) + ' · Federation Heartbeats: ' + esc(rm.federationAnnouncementsTotal || 0) + '</span>' +
+              '<div class="rw-chart-box">' + renderSparklineSvg(hist.map(function (h) { return h.lastRound; }), '#38BDF8', 'drRnd') + '</div>' +
+            '</div>';
+        } else if (state.drawerTab === 'logs') {
+          var filterSvc = svc.kind === 'federation' ? 'solver-federation' : (svc.kind === 'validator' ? 'safe-enclave' : '');
+          var logs = (d.recentLogs || []).filter(function (l) {
+            return !filterSvc || l.service === filterSvc || l.service === 'bft-core';
+          });
+          body.innerHTML =
+            '<div style="display:flex;justify-content:space-between;align-items:center;">' +
+              '<span style="font-size:12px;color:var(--rw-muted);">Scoped service runtime stream (' + logs.length + ' events)</span>' +
+              '<button type="button" class="rw-btn" id="btn-drawer-all-logs">Open Full Logs</button>' +
+            '</div>' +
+            '<div class="rw-terminal">' + renderLogRowsHtml(logs) + '</div>';
+          var allBtn = document.getElementById('btn-drawer-all-logs');
+          if (allBtn) allBtn.addEventListener('click', function () { setActiveTab('logs'); });
+        } else if (state.drawerTab === 'settings') {
+          var filesHtml = (se.files || []).map(function (f) {
+            return '<span class="rw-chip ' + (f.sealed ? 'sealed' : '') + ' mono">' + esc(f.name) + ' (' + (f.sealed ? 'AES-256-GCM' : 'plain') + ')</span>';
+          }).join('') || '<span style="color:var(--rw-muted);font-size:12px;">No local key files in process context.</span>';
+
+          var nodeSection = '';
+          if (svc.kind === 'validator' && svc.node) {
+            var nd = svc.node;
+            nodeSection =
+              '<div class="rw-panel" style="padding:12px;">' +
+                '<div class="rw-panel-head"><h4 class="rw-panel-title">Validator Networking &amp; Lease</h4></div>' +
+                '<div style="border:1px solid var(--rw-border);border-radius:8px;overflow:hidden;">' +
+                  '<div class="rw-kv-row"><span class="rw-kv-key">Public HTTPS</span><span class="rw-kv-val mono"><a class="rw-link" href="' + esc(nd.webUrl || '#') + '" target="_blank" rel="noopener">' + esc(nd.webUrl || '—') + '</a></span></div>' +
+                  '<div class="rw-kv-row"><span class="rw-kv-key">HotPocket WSS</span><span class="rw-kv-val mono">' + esc(nd.wsUrl || '—') + '</span></div>' +
+                  '<div class="rw-kv-row"><span class="rw-kv-key">BGP ASN / Country</span><span class="rw-kv-val mono">' + esc((nd.asn || '—') + ' / ' + (nd.country || '--')) + '</span></div>' +
+                  '<div class="rw-kv-row"><span class="rw-kv-key">Lease Expiry Moment</span><span class="rw-kv-val mono">' + esc(nd.expiryMoment || '—') + '</span></div>' +
+                '</div>' +
+              '</div>';
+          }
+
+          body.innerHTML =
+            nodeSection +
+            '<div class="rw-panel" style="padding:12px;">' +
+              '<div class="rw-panel-head"><h4 class="rw-panel-title">Safe Enclave Sealed Key Files</h4><span class="rw-badge ' + (se.allSealed ? 'ok' : 'warn') + ' mono">' + (se.filesSealed || 0) + '/' + (se.filesTotal || 0) + ' Sealed</span></div>' +
+              '<div class="rw-chips">' + filesHtml + '</div>' +
+            '</div>' +
+            '<div class="rw-panel" style="padding:12px;">' +
+              '<div class="rw-panel-head"><h4 class="rw-panel-title">Shared Solver Federation</h4><span class="rw-badge purple mono">' + (fed.knownPeers || []).length + ' Peers</span></div>' +
+              '<div style="font-size:12px;color:var(--rw-muted);">Public RFQ Feed: <span class="mono">' + esc(fed.rfqFeedUrl || '/api/federation/rfqs') + '</span></div>' +
+              '<button type="button" class="rw-btn rw-btn-purple" id="btn-drawer-add-peer" style="align-self:flex-start;">+ Add Federation Peer</button>' +
+            '</div>';
+          var addPeerBtn = document.getElementById('btn-drawer-add-peer');
+          if (addPeerBtn) addPeerBtn.addEventListener('click', openPeerModal);
+        }
+
+        body.querySelectorAll('[data-copy]').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            copyText(btn.getAttribute('data-copy'), 'value');
+          });
+        });
+      }
+
+      function renderLogRowsHtml(logs) {
+        if (!Array.isArray(logs) || logs.length === 0) {
+          return '<div style="padding:14px;color:var(--rw-muted);">No matching log events recorded.</div>';
+        }
+        return logs.map(function (l) {
+          var t = String(l.ts || '').slice(11, 19) || '00:00:00';
+          return '<div class="rw-log-line">' +
+            '<span class="rw-log-ts">' + esc(t) + '</span>' +
+            '<span class="rw-log-lvl ' + esc(l.level || 'info') + '">' + esc(l.level || 'info') + '</span>' +
+            '<span class="rw-log-svc">' + esc(l.service || 'bft-core') + '</span>' +
+            '<span class="rw-log-msg">' + esc(l.msg || '') + '</span>' +
+          '</div>';
+        }).join('');
+      }
+
+      function renderObservabilityView() {
+        var d = state.overview;
+        if (!d) return;
+        var qs = d.quorumSecurity || { quorumSize: 1, quorumThreshold: 1, crashFaultTolerance: 0, byzantineFaultTolerance: 0, uniqueAsns: 0, tier: 'canary', productionGrade: false, recommendation: '' };
+        var rm = d.runtimeMetrics || {};
+        var se = d.safeEnclave || {};
+        var rfq = d.rfqSummary || { total: 0, settled: 0, open: 0, intents: [] };
+        var fed = d.federation || { activeSolvers: [], knownPeers: [], solverRegistry: [] };
+        var hist = Array.isArray(d.metricsHistory) ? d.metricsHistory : [];
+
+        var banner = document.getElementById('obs-quorum-banner');
+        banner.className = 'rw-alert-banner ' + (qs.productionGrade ? 'ok' : 'warn');
+        document.getElementById('obs-quorum-dot').className = 'rw-dot ' + (qs.productionGrade ? '' : 'warn');
+        document.getElementById('obs-quorum-title').textContent =
+          'BFT Quorum ' + qs.quorumThreshold + '-of-' + qs.quorumSize + ' · Crash Tolerance: ' + qs.crashFaultTolerance +
+          ' · Byzantine (f=' + qs.byzantineFaultTolerance + ') · Unique BGP ASNs: ' + qs.uniqueAsns;
+        document.getElementById('obs-quorum-rec').textContent = qs.recommendation || '';
+        var tierPill = document.getElementById('obs-quorum-tier-pill');
+        tierPill.textContent = String(qs.tier || 'production').toUpperCase();
+        tierPill.className = 'rw-badge mono ' + (qs.productionGrade ? 'ok' : 'warn');
+
+        document.getElementById('obs-rss-val').textContent = (rm.rssMb != null ? rm.rssMb : '—') + ' MB';
+        document.getElementById('obs-heap-sub').textContent = 'Heap ' + (rm.heapUsedMb != null ? rm.heapUsedMb : '—') + ' MB';
+        document.getElementById('chart-rss').innerHTML = renderSparklineSvg(hist.map(function (h) { return h.rssMb; }), '#A855F7', 'obsRss');
+
+        document.getElementById('obs-cpu-val').textContent = rm.cpuLoad1m != null ? String(rm.cpuLoad1m) : '—';
+        document.getElementById('obs-uptime-sub').textContent = 'Uptime ' + fmtUptime(rm.uptimeSec);
+        document.getElementById('chart-cpu').innerHTML = renderSparklineSvg(hist.map(function (h) { return h.cpuLoad1m; }), '#22C55E', 'obsCpu');
+
+        document.getElementById('obs-round-val').textContent = '#' + (d.lastRound != null ? d.lastRound : '—');
+        document.getElementById('obs-asn-sub').textContent = 'ASNs: ' + qs.uniqueAsns + ' · Sealed: ' + (se.filesSealed || 0) + '/' + (se.filesTotal || 0);
+        document.getElementById('chart-round').innerHTML = renderSparklineSvg(hist.map(function (h) { return h.lastRound; }), '#38BDF8', 'obsRnd');
+
+        var evrAtomic = Number(d.treasuryBalances?.EVR || 0);
+        document.getElementById('obs-treasury-val').textContent = (evrAtomic / 1e6).toFixed(6) + ' EVR';
+        document.getElementById('obs-rfq-sub').textContent = (rfq.settled || 0) + ' Settled · ' + (rfq.open || 0) + ' Open';
+        document.getElementById('chart-rfq').innerHTML = renderSparklineSvg(hist.map(function (h) { return h.settledRfqs; }), '#F59E0B', 'obsRfq');
+
+        // Merge live announced solvers + on-ledger solverRegistry
+        var mergedSolvers = new Map();
+        (fed.solverRegistry || []).forEach(function (s) {
+          mergedSolvers.set(s.solverId, {
+            solverId: s.solverId,
+            label: s.label || 'on-ledger',
+            verified: 'BFT Ledger',
+            assets: (s.supportedAssets || []).length,
+            venues: (s.venues || []).length,
+            fillsSettled: Number(s.fillsSettled || 0),
+            outbids: Number(s.totalOutbidImprovements || 0),
+          });
+        });
+        (fed.activeSolvers || []).forEach(function (s) {
+          var prev = mergedSolvers.get(s.solverId) || { fillsSettled: 0, outbids: 0 };
+          mergedSolvers.set(s.solverId, {
+            solverId: s.solverId,
+            label: s.label || prev.label || 'federated-mesh',
+            verified: s.verifiedEd25519 ? 'Ed25519 Live' : 'Announced',
+            assets: (s.supportedAssets || []).length || prev.assets || 0,
+            venues: (s.venues || []).length || prev.venues || 0,
+            fillsSettled: prev.fillsSettled || 0,
+            outbids: prev.outbids || 0,
+          });
+        });
+        var solverList = Array.from(mergedSolvers.values());
+        document.getElementById('obs-fed-pill').textContent = solverList.length + ' Solvers · ' + (fed.knownPeers || []).length + ' Peers';
+        var stbody = document.getElementById('obs-solvers-tbody');
+        if (solverList.length === 0) {
+          stbody.innerHTML = '<tr><td colspan="6" style="color:var(--rw-muted);">No federated solvers announced yet. External solvers can POST signed Ed25519 heartbeats to /api/federation/announce.</td></tr>';
+        } else {
+          stbody.innerHTML = solverList.map(function (s) {
+            return '<tr>' +
+              '<td class="mono">' + esc(s.solverId) + '</td>' +
+              '<td class="mono">' + esc(s.label) + '</td>' +
+              '<td><span class="rw-badge ok">' + esc(s.verified) + '</span></td>' +
+              '<td class="mono">' + s.assets + ' assets · ' + s.venues + ' venues</td>' +
+              '<td class="mono">' + s.fillsSettled + '</td>' +
+              '<td class="mono">' + s.outbids + '</td>' +
+            '</tr>';
+          }).join('');
+        }
+
+        document.getElementById('obs-rfq-summary-pill').textContent =
+          (rfq.total || 0) + ' Total · ' + (rfq.settled || 0) + ' Settled · ' + (rfq.open || 0) + ' Open';
+        var rtbody = document.getElementById('obs-rfq-tbody');
+        var intents = Array.isArray(rfq.intents) ? rfq.intents : [];
+        if (intents.length === 0) {
+          rtbody.innerHTML = '<tr><td colspan="7" style="color:var(--rw-muted);">No cross-chain RFQ intents observed yet.</td></tr>';
+        } else {
+          rtbody.innerHTML = intents.map(function (it) {
+            var stCls = it.status === 'settled' ? 'ok' : (it.status === 'delivery_submitted' || it.status === 'locked' ? 'warn' : '');
+            var txid = it.settledTxid || it.deliveryClaim?.txid || '—';
+            var railHtml = it.activateXahAccount
+              ? '<span class="rw-badge purple mono">XLS-55d Remit</span>'
+              : '<span class="rw-badge mono">Standard</span>';
+            return '<tr>' +
+              '<td class="mono">' + esc(it.id) + '</td>' +
+              '<td class="mono">' + esc(it.inputAsset + ' -> ' + it.outputAsset) + '</td>' +
+              '<td class="mono">' + esc(it.amountIn) + '</td>' +
+              '<td><span class="rw-badge ' + stCls + '">' + esc(it.status) + '</span></td>' +
+              '<td>' + railHtml + '</td>' +
+              '<td class="mono">' + esc(it.bidCount || 1) + '</td>' +
+              '<td class="mono" title="' + esc(txid) + '">' + esc(shortHex(txid, 20)) + (txid !== '—' ? ' <button type="button" class="rw-copy-btn" data-copy="' + esc(txid) + '">Copy</button>' : '') + '</td>' +
+            '</tr>';
+          }).join('');
+          rtbody.querySelectorAll('[data-copy]').forEach(function (b) {
+            b.addEventListener('click', function () { copyText(b.getAttribute('data-copy'), 'TXID'); });
+          });
+        }
+      }
+
+      function renderLogsView() {
+        var d = state.overview;
+        var logs = (d && Array.isArray(d.recentLogs)) ? d.recentLogs : [];
+        var q = String(state.logQuery || '').trim().toLowerCase();
+        var filtered = logs.filter(function (l) {
+          if (state.logLevelFilter !== 'all' && l.level !== state.logLevelFilter) return false;
+          if (!q) return true;
+          if (q.startsWith('service:')) return String(l.service || '').toLowerCase().includes(q.slice(8).trim());
+          if (q.startsWith('level:')) return String(l.level || '').toLowerCase() === q.slice(6).trim();
+          return (String(l.service) + ' ' + String(l.level) + ' ' + String(l.msg)).toLowerCase().includes(q);
+        });
+        document.getElementById('rw-logs-terminal').innerHTML = renderLogRowsHtml(filtered);
+      }
+
+      function renderSettingsView() {
+        var d = state.overview;
+        if (!d) return;
+        document.getElementById('set-gh-repo').textContent = (d.repo || 'XRPLNick/superdex') + '@' + (d.branch || 'main');
+        document.getElementById('set-gh-local').textContent = d.commitSha ? d.commitSha.slice(0, 12) : 'local';
+        if (state.ghCheck) {
+          document.getElementById('set-gh-remote').textContent = state.ghCheck.remoteSha ? state.ghCheck.remoteSha.slice(0, 12) : '—';
+          var gp = document.getElementById('set-gh-pill');
+          gp.textContent = state.ghCheck.upToDate ? 'UP TO DATE' : 'UPDATE AVAILABLE';
+          gp.className = 'rw-badge mono ' + (state.ghCheck.upToDate ? 'ok' : 'warn');
+        }
+        var peers = (d.federation && Array.isArray(d.federation.knownPeers)) ? d.federation.knownPeers : [];
+        document.getElementById('set-peers-pill').textContent = peers.length + ' Peers';
+        var plist = document.getElementById('set-peers-list');
+        if (peers.length === 0) {
+          plist.innerHTML = '<div style="font-size:12px;color:var(--rw-muted);padding:8px 0;">No peer SuperDex clusters added yet. Add any Evernode-hosted SuperDex HTTPS origin above.</div>';
+        } else {
+          plist.innerHTML = peers.map(function (p) {
+            return '<div class="rw-kv-row" style="border:1px solid var(--rw-border);border-radius:7px;background:var(--rw-card);">' +
+              '<span class="mono" style="font-size:12px;">' + esc(p) + '</span>' +
+              '<button type="button" class="rw-copy-btn" data-remove-peer="' + esc(p) + '">Remove</button>' +
+            '</div>';
+          }).join('');
+          plist.querySelectorAll('[data-remove-peer]').forEach(function (btn) {
+            btn.addEventListener('click', function () { mutateFederationPeer('remove', btn.getAttribute('data-remove-peer')); });
+          });
+        }
+      }
+
+      function renderAll() {
+        var d = state.overview;
+        if (!d) return;
+        var qs = d.quorumSecurity || { quorumSize: 1, quorumThreshold: 1, tier: 'production', productionGrade: true };
+        var se = d.safeEnclave || {};
+        var rfq = d.rfqSummary || { total: 0, settled: 0, open: 0 };
+
+        document.getElementById('rw-cluster-name').textContent = d.clusterId || 'superdex-mainnet';
+        document.getElementById('rw-env-label').textContent = d.mode === 'evernode' ? 'production' : (d.mode || 'local');
+        document.getElementById('rw-env-quorum').textContent = qs.quorumThreshold + '-of-' + qs.quorumSize + ' BFT';
+        document.getElementById('rw-env-dot').className = 'rw-dot ' + (d.clusterLocked ? '' : 'warn');
+        document.getElementById('rw-tab-rfq-count').textContent = String(rfq.total || 0);
+
+        var qHud = document.getElementById('rw-quorum-hud');
+        qHud.className = 'rw-hud-pill ' + (qs.productionGrade ? 'ok' : 'warn');
+        document.getElementById('rw-quorum-hud-dot').className = 'rw-dot ' + (qs.productionGrade ? '' : 'warn');
+        document.getElementById('rw-quorum-hud-text').textContent =
+          qs.quorumThreshold + '-of-' + qs.quorumSize + ' ' + String(qs.tier || '').toUpperCase() +
+          ' BFT · f=' + (qs.byzantineFaultTolerance || 0) + ' · ' + (qs.uniqueAsns || 0) + ' BGP ASNs';
+        document.getElementById('rw-round-hud').textContent = 'Round #' + (d.lastRound != null ? d.lastRound : '—');
+        document.getElementById('rw-enclave-hud').textContent = 'Enclave ' + (se.filesSealed || 0) + '/' + (se.filesTotal || 0) + ' Sealed';
+
+        renderArchitectureCanvas();
+        if (state.selectedServiceId) renderServiceDrawer();
+        renderObservabilityView();
+        renderLogsView();
+        renderSettingsView();
+      }
+
+      async function loadOverview() {
+        try {
+          var res = await fetch('/api/operator/overview', { cache: 'no-store' });
+          if (res.status === 401) {
+            window.location.reload();
+            return;
+          }
+          var d = await res.json();
+          if (!d.ok) return;
+          state.overview = d;
+          renderAll();
+        } catch (err) {
+          showToast('Telemetry refresh failed: ' + err.message);
+        }
+      }
+
+      async function checkGithubUpdates() {
+        var topLbl = document.getElementById('top-gh-label');
+        var topDot = document.getElementById('top-gh-dot');
+        topLbl.textContent = 'Checking...';
+        try {
+          var res = await fetch('/api/operator/check-update', { cache: 'no-store' });
+          var d = await res.json();
+          if (!d.ok) throw new Error(d.error || 'lookup_failed');
+          state.ghCheck = d;
+          topLbl.textContent = d.upToDate ? 'Up to Date' : 'Update Available';
+          topDot.className = 'rw-dot ' + (d.upToDate ? '' : 'warn');
+          document.getElementById('set-gh-msg').textContent =
+            (d.upToDate ? 'Cluster matches upstream HEAD: ' : 'New upstream commit detected: ') +
+            '"' + (d.latestCommitMessage || 'n/a') + '"';
+          renderSettingsView();
+          if (state.selectedServiceId) renderServiceDrawer();
+          showToast(d.upToDate ? 'Cluster is up to date with GitHub' : 'Upstream GitHub update available');
+          await loadOverview();
+        } catch (err) {
+          topLbl.textContent = 'Check Failed';
+          topDot.className = 'rw-dot err';
+          showToast('GitHub check failed: ' + err.message);
+        }
+      }
+
+      async function mutateFederationPeer(action, peerUrl) {
+        var url = String(peerUrl || '').trim();
+        if (!url) return;
+        try {
+          var res = await fetch('/api/operator/federation-peers', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: action, peerUrl: url }),
+          });
+          var d = await res.json();
+          if (!d.ok) throw new Error(d.error || 'peer_update_failed');
+          showToast(action === 'remove' ? 'Removed federation peer' : 'Added federation peer');
+          await loadOverview();
+        } catch (err) {
+          showToast('Peer error: ' + err.message);
+        }
+      }
+
+      async function testWebhook() {
+        var url = (document.getElementById('set-webhook-url').value || '').trim();
+        var msg = document.getElementById('set-webhook-msg');
+        if (!url) { msg.textContent = 'Enter a Discord or Slack HTTPS webhook URL first.'; return; }
+        msg.textContent = 'Sending test notification...';
+        try {
+          var res = await fetch('/api/operator/test-webhook', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ webhookUrl: url }),
+          });
+          var d = await res.json();
+          msg.textContent = d.ok ? ('Webhook delivered (HTTP ' + d.statusCode + ').') : ('Webhook failed: ' + (d.error || d.statusCode));
+        } catch (err) {
+          msg.textContent = 'Webhook error: ' + err.message;
+        }
+      }
+
+      function setActiveTab(tab) {
+        state.activeTab = tab;
+        document.querySelectorAll('.rw-nav-tab').forEach(function (b) {
+          var active = b.getAttribute('data-rw-tab') === tab;
+          b.classList.toggle('active', active);
+          b.setAttribute('aria-selected', active ? 'true' : 'false');
+        });
+        document.querySelectorAll('.rw-view').forEach(function (v) {
+          v.classList.toggle('active', v.id === 'view-' + tab);
+        });
+      }
+
+      // ======================== COMMAND PALETTE (⌘K) ========================
+      function getCmdkCommands() {
+        var cmds = [
+          { label: 'Go to Architecture Canvas', hint: 'Tab', run: function () { setActiveTab('architecture'); } },
+          { label: 'Go to Observability & Metrics', hint: 'Tab', run: function () { setActiveTab('observability'); } },
+          { label: 'Go to Unified Runtime Logs', hint: 'Tab', run: function () { setActiveTab('logs'); } },
+          { label: 'Go to Settings & Webhooks', hint: 'Tab', run: function () { setActiveTab('settings'); } },
+          { label: 'Check Upstream GitHub Updates', hint: 'Action', run: checkGithubUpdates },
+          { label: 'Connect Federation Peer Cluster', hint: 'Federation', run: openPeerModal },
+          { label: 'Copy Upgrade Command (npm run update)', hint: 'CLI', run: function () { copyText('npm run update', 'npm run update'); } },
+          { label: 'Open Public SuperDex Trading Terminal', hint: 'Link', run: function () { window.location.href = '/'; } },
+        ];
+        if (state.overview) {
+          buildServicesModel(state.overview).forEach(function (svc) {
+            cmds.push({
+              label: 'Inspect Service: ' + svc.title,
+              hint: svc.kind,
+              run: function () { setActiveTab('architecture'); openServiceDrawer(svc.id); },
+            });
+          });
+        }
+        return cmds;
+      }
+
+      function renderCmdkList() {
+        var q = (document.getElementById('rw-cmdk-input').value || '').trim().toLowerCase();
+        var list = getCmdkCommands().filter(function (c) { return !q || c.label.toLowerCase().includes(q) || c.hint.toLowerCase().includes(q); });
+        if (state.cmdkIdx >= list.length) state.cmdkIdx = 0;
+        var el = document.getElementById('rw-cmdk-list');
+        el.innerHTML = list.map(function (c, i) {
+          return '<button type="button" class="rw-cmdk-item' + (i === state.cmdkIdx ? ' active' : '') + '" data-cmdk-idx="' + i + '">' +
+            '<span>' + esc(c.label) + '</span>' +
+            '<span class="rw-cmdk-item-hint mono">' + esc(c.hint) + '</span>' +
+          '</button>';
+        }).join('') || '<div style="padding:14px;color:var(--rw-muted);font-size:12.5px;">No matching commands.</div>';
+        el.querySelectorAll('.rw-cmdk-item').forEach(function (btn, i) {
+          btn.addEventListener('click', function () {
+            closeCmdk();
+            list[i].run();
+          });
+        });
+        el._currentList = list;
+      }
+
+      function openCmdk() {
+        state.cmdkIdx = 0;
+        var modal = document.getElementById('rw-cmdk-modal');
+        modal.classList.add('open');
+        var inp = document.getElementById('rw-cmdk-input');
+        inp.value = '';
+        renderCmdkList();
+        inp.focus();
+      }
+      function closeCmdk() { document.getElementById('rw-cmdk-modal').classList.remove('open'); }
+      function openPeerModal() {
+        document.getElementById('rw-peer-modal').classList.add('open');
+        var inp = document.getElementById('modal-peer-url');
+        inp.value = '';
+        inp.focus();
+      }
+      function closePeerModal() { document.getElementById('rw-peer-modal').classList.remove('open'); }
+
+      // ======================== EVENT WIRING ========================
+      document.querySelectorAll('.rw-nav-tab').forEach(function (btn) {
+        btn.addEventListener('click', function () { setActiveTab(btn.getAttribute('data-rw-tab')); });
+      });
+      document.querySelectorAll('.rw-dtab').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          state.drawerTab = btn.getAttribute('data-dtab');
+          renderServiceDrawer();
+        });
+      });
+      document.getElementById('btn-close-drawer').addEventListener('click', closeServiceDrawer);
+      document.getElementById('btn-refresh-canvas').addEventListener('click', loadOverview);
+      document.getElementById('btn-refresh-obs').addEventListener('click', loadOverview);
+      document.getElementById('btn-refresh-logs').addEventListener('click', loadOverview);
+      document.getElementById('btn-top-gh-sync').addEventListener('click', checkGithubUpdates);
+      document.getElementById('btn-set-check-gh').addEventListener('click', checkGithubUpdates);
+      document.getElementById('btn-set-test-webhook').addEventListener('click', testWebhook);
+      document.getElementById('btn-open-cmdk').addEventListener('click', openCmdk);
+      document.getElementById('btn-open-peer-modal').addEventListener('click', openPeerModal);
+      document.getElementById('btn-close-peer-modal').addEventListener('click', closePeerModal);
+      document.getElementById('btn-cancel-peer-modal').addEventListener('click', closePeerModal);
+      document.getElementById('rw-peer-modal-form').addEventListener('submit', function (e) {
+        e.preventDefault();
+        var v = document.getElementById('modal-peer-url').value;
+        closePeerModal();
+        mutateFederationPeer('add', v);
+      });
+      document.getElementById('btn-set-add-peer').addEventListener('click', function () {
+        var inp = document.getElementById('set-peer-url');
+        mutateFederationPeer('add', inp.value);
+        inp.value = '';
+      });
+      document.querySelectorAll('[data-copy]').forEach(function (b) {
+        b.addEventListener('click', function () { copyText(b.getAttribute('data-copy'), 'command'); });
+      });
+
+      // Logs filtering
+      document.getElementById('rw-log-search').addEventListener('input', function (e) {
+        state.logQuery = e.target.value;
+        renderLogsView();
+      });
+      document.querySelectorAll('[data-log-lvl]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          state.logLevelFilter = btn.getAttribute('data-log-lvl');
+          document.querySelectorAll('[data-log-lvl]').forEach(function (b) {
+            b.className = b === btn ? 'rw-btn rw-btn-purple' : 'rw-btn';
+          });
+          renderLogsView();
+        });
+      });
+      document.getElementById('btn-toggle-autorefresh').addEventListener('click', function (e) {
+        state.autoRefresh = !state.autoRefresh;
+        e.target.textContent = 'Auto-Refresh: ' + (state.autoRefresh ? 'ON' : 'OFF');
+      });
+
+      // Canvas pan & zoom
+      var vp = document.getElementById('rw-canvas-viewport');
+      var dragging = false;
+      var dragStartX = 0;
+      var dragStartY = 0;
+      vp.addEventListener('mousedown', function (e) {
+        if (e.target.closest('.rw-node, .rw-drawer, .rw-canvas-controls, .rw-hud-pill')) return;
+        dragging = true;
+        dragStartX = e.clientX - state.panX;
+        dragStartY = e.clientY - state.panY;
+        vp.classList.add('panning');
+      });
+      window.addEventListener('mousemove', function (e) {
+        if (!dragging) return;
+        state.panX = e.clientX - dragStartX;
+        state.panY = e.clientY - dragStartY;
+        applyCanvasTransform();
+      });
+      window.addEventListener('mouseup', function () {
+        dragging = false;
+        vp.classList.remove('panning');
+      });
+      document.getElementById('rw-zoom-in').addEventListener('click', function () {
+        state.zoom = Math.min(1.5, Number((state.zoom + 0.1).toFixed(2)));
+        applyCanvasTransform();
+      });
+      document.getElementById('rw-zoom-out').addEventListener('click', function () {
+        state.zoom = Math.max(0.6, Number((state.zoom - 0.1).toFixed(2)));
+        applyCanvasTransform();
+      });
+      document.getElementById('rw-zoom-fit').addEventListener('click', fitCanvasToViewport);
+
+      // Modals & keyboard shortcuts
+      document.getElementById('rw-cmdk-modal').addEventListener('click', function (e) {
+        if (e.target.id === 'rw-cmdk-modal') closeCmdk();
+      });
+      document.getElementById('rw-peer-modal').addEventListener('click', function (e) {
+        if (e.target.id === 'rw-peer-modal') closePeerModal();
+      });
+      document.getElementById('rw-cmdk-input').addEventListener('input', function () {
+        state.cmdkIdx = 0;
+        renderCmdkList();
+      });
+      window.addEventListener('keydown', function (e) {
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+          e.preventDefault();
+          openCmdk();
+          return;
+        }
+        if (e.key === 'Escape') {
+          closeCmdk();
+          closePeerModal();
+          closeServiceDrawer();
+          return;
+        }
+        var cmdkOpen = document.getElementById('rw-cmdk-modal').classList.contains('open');
+        if (cmdkOpen) {
+          var list = document.getElementById('rw-cmdk-list')._currentList || [];
+          if (e.key === 'ArrowDown') { e.preventDefault(); state.cmdkIdx = (state.cmdkIdx + 1) % Math.max(1, list.length); renderCmdkList(); }
+          else if (e.key === 'ArrowUp') { e.preventDefault(); state.cmdkIdx = (state.cmdkIdx - 1 + Math.max(1, list.length)) % Math.max(1, list.length); renderCmdkList(); }
+          else if (e.key === 'Enter' && list[state.cmdkIdx]) { e.preventDefault(); closeCmdk(); list[state.cmdkIdx].run(); }
+        }
+      });
+
+      loadOverview();
+      setInterval(function () { if (state.autoRefresh) loadOverview(); }, 15000);
+    })();
+  </script>
+</body>
+</html>

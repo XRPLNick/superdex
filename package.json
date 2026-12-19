@@ -6,6 +6,12 @@
   "main": "src/index.js",
   "license": "MIT",
   "scripts": {
+    "up": "node scripts/superdex.js up",
+    "operator": "node scripts/superdex.js operator",
+    "check-update": "node scripts/superdex.js check-update",
+    "update": "node scripts/superdex.js update",
+    "sim:evr-xmr": "node sim/simulate-evr-xmr-live.js",
+    "mainnet:prove-evr-xmr-bidirectional": "node deploy/mainnet/prove-bidirectional-evr-xmr-mainnet.js",
     "test": "node --test --test-timeout=60000 test/*.test.js",
     "demo": "node sim/demo.js",
     "build": "node scripts/build-contract.js",
@@ -39,6 +45,7 @@
   },
   "devDependencies": {
     "esbuild": "^0.25.0",
+    "evernode-js-client": "^0.6.61",
     "hotpocket-js-client": "0.5.7"
   }
 }

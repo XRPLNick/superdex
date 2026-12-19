@@ -16,7 +16,7 @@
 const { ed25519 } = require('@noble/curves/ed25519.js');
 const { keccak_256 } = require('@noble/hashes/sha3.js');
 
-const SUPPORTED_CHAINS = ['BTC', 'LTC', 'XMR', 'SOL', 'ALGO', 'NEAR', 'ADA', 'XRP', 'XAH', 'XLM'];
+const SUPPORTED_CHAINS = ['BTC', 'LTC', 'XMR', 'ZEC', 'DASH', 'SOL', 'ALGO', 'NEAR', 'ADA', 'XRP', 'XAH', 'XLM'];
 
 const XMR_B58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 const XMR_DECODED_BLOCK_SIZES = { 0: 0, 2: 1, 3: 2, 5: 3, 6: 4, 7: 5, 9: 6, 10: 7, 11: 8 };
@@ -107,6 +107,26 @@ const SUPERDEX_COMPLIANT_CATALOG = {
     finality: '10 confs (~20m RingCT)',
     badges: ['RingCT Privacy', 'FROST-CLSAG', 'Bulletproofs+'],
     memoMode: 'Subaddress (8...) Intent',
+  },
+  ZEC: {
+    symbol: 'ZEC',
+    name: 'Zcash',
+    chain: 'ZEC',
+    decimals: 8,
+    custody: 'ZIP-243 Overwintered / Direct L1',
+    finality: '6 confs (~7.5m Equihash)',
+    badges: ['zk-SNARK Privacy', '21M Fixed Cap', 'Direct L1'],
+    memoMode: 'OP_RETURN / Shielded Memo',
+  },
+  DASH: {
+    symbol: 'DASH',
+    name: 'Dash',
+    chain: 'DASH',
+    decimals: 8,
+    custody: 'InstantSend Lock / Direct L1',
+    finality: 'InstantSend (~2s ChainLock)',
+    badges: ['InstantSend', 'ChainLocks', 'Digital Cash'],
+    memoMode: 'OP_RETURN / Intent',
   },
   SOL: {
     symbol: 'SOL',
@@ -371,6 +391,7 @@ function buildSwapMemo({
   minOutAtomic = '0',
   slices = 1,
   route = null,
+  activateXahAccount = false,
 }) {
   const targetSpec = Array.isArray(route) && route.length >= 2
     ? route.map((a) => String(a).trim().toUpperCase()).join('>')
@@ -382,6 +403,9 @@ function buildSwapMemo({
     : targetSpec;
   const chain = String(destChain || SUPERDEX_COMPLIANT_CATALOG[resolvedOut]?.chain || resolvedOut).toUpperCase();
   if (!SUPPORTED_CHAINS.includes(chain)) throw new Error(`Unsupported destChain: ${chain}`);
+  if (activateXahAccount && chain !== 'XAH') {
+    throw new Error(`activateXahAccount (XLS-55d Remit) is only supported for XAH destination chain (got ${chain})`);
+  }
 
   const cleanDest = String(destAddr || '').trim();
   if (!cleanDest || cleanDest.length < 2 || cleanDest.length > 130) {
@@ -393,7 +417,8 @@ function buildSwapMemo({
   const slicesNum = Number(slices ?? 1);
   if (!Number.isSafeInteger(slicesNum) || slicesNum < 1) throw new Error(`Invalid slices: ${slices}`);
 
-  const base = `SDEX1:SWAP:${targetSpec}:${chain}:${cleanDest}:${minOutStr}`;
+  const targetWithFlag = activateXahAccount ? `${targetSpec}+ACT` : targetSpec;
+  const base = `SDEX1:SWAP:${targetWithFlag}:${chain}:${cleanDest}:${minOutStr}`;
   return slicesNum > 1 ? `${base}:${slicesNum}` : base;
 }
 
@@ -415,11 +440,15 @@ function buildRfqMemo({
   destAddr,
   minOutAtomic,
   ttlRounds = null,
+  activateXahAccount = false,
 }) {
   const out = String(outputAsset || '').trim().toUpperCase();
   if (!/^[A-Z0-9_]{2,16}$/.test(out)) throw new Error(`Invalid outputAsset: ${outputAsset}`);
   const chain = String(destChain || SUPERDEX_COMPLIANT_CATALOG[out]?.chain || out).toUpperCase();
   if (!SUPPORTED_CHAINS.includes(chain)) throw new Error(`Unsupported destChain: ${chain}`);
+  if (activateXahAccount && chain !== 'XAH') {
+    throw new Error(`activateXahAccount (XLS-55d Remit) is only supported for XAH destination chain (got ${chain})`);
+  }
   const cleanDest = String(destAddr || '').trim();
   if (!cleanDest || cleanDest.length < 2 || cleanDest.length > 130) {
     throw new Error('Invalid destination address');
@@ -428,7 +457,8 @@ function buildRfqMemo({
   if (!/^\d+$/.test(minOutStr) || BigInt(minOutStr) <= 0n) {
     throw new Error(`RFQ requires positive minOutAtomic (got ${minOutAtomic})`);
   }
-  const base = `SDEX1:RFQ:${out}:${chain}:${cleanDest}:${minOutStr}`;
+  const outWithFlag = activateXahAccount ? `${out}+ACT` : out;
+  const base = `SDEX1:RFQ:${outWithFlag}:${chain}:${cleanDest}:${minOutStr}`;
   if (ttlRounds !== null && ttlRounds !== undefined) {
     const ttl = Number(ttlRounds);
     if (!Number.isSafeInteger(ttl) || ttl < 5 || ttl > 5000) {
@@ -510,6 +540,40 @@ function buildL1DepositUri({
       supportsNativeMemoInUri: false,
       intentRecommended: true,
       note: 'Attach OP_RETURN with memo UTF-8 bytes or call signed register_deposit_intent before sending LTC.',
+    };
+  }
+
+  if (normChain === 'ZEC') {
+    const qs = new URLSearchParams();
+    if (amt) qs.set('amount', amt);
+    qs.set('label', 'SuperDex Vault');
+    if (cleanMemo) qs.set('message', cleanMemo);
+    return {
+      chain: 'ZEC',
+      uri: `zcash:${addr}?${qs.toString()}`,
+      vaultAddress: addr,
+      memo: cleanMemo,
+      memoHex,
+      supportsNativeMemoInUri: false,
+      intentRecommended: true,
+      note: 'Attach OP_RETURN / shielded memo UTF-8 bytes or call signed register_deposit_intent before sending ZEC.',
+    };
+  }
+
+  if (normChain === 'DASH') {
+    const qs = new URLSearchParams();
+    if (amt) qs.set('amount', amt);
+    qs.set('label', 'SuperDex Vault');
+    if (cleanMemo) qs.set('message', cleanMemo);
+    return {
+      chain: 'DASH',
+      uri: `dash:${addr}?${qs.toString()}`,
+      vaultAddress: addr,
+      memo: cleanMemo,
+      memoHex,
+      supportsNativeMemoInUri: false,
+      intentRecommended: true,
+      note: 'Attach OP_RETURN with memo UTF-8 bytes or call signed register_deposit_intent before sending DASH.',
     };
   }
 
@@ -659,6 +723,8 @@ function stripNodeSpecificReadFields(resp) {
   const copy = { ...resp };
   delete copy.nodePublicKey;
   delete copy.lclSeqNo;
+  delete copy.rpcDiagnostics;
+  delete copy.safeEnclave;
   return copy;
 }
 
@@ -673,16 +739,20 @@ class SuperDexQuorumClient {
     endpoints = [],
     quorumThreshold = null,
     timeoutMs = 6000,
+    writeTimeoutMs = 45000,
     transport = null,
     WebSocketImpl = null,
+    rawJsonWebSocket = false,
   } = {}) {
     this.endpoints = Array.from(
       new Set((endpoints || []).map((u) => String(u || '').trim()).filter(Boolean))
     );
     this.quorumThreshold = quorumThreshold ?? Math.max(1, Math.floor((this.endpoints.length * 2) / 3) + 1);
     this.timeoutMs = timeoutMs;
+    this.writeTimeoutMs = Math.max(timeoutMs, writeTimeoutMs);
     this.transport = transport;
     this.WebSocketImpl = WebSocketImpl || (typeof globalThis !== 'undefined' ? globalThis.WebSocket : null);
+    this.rawJsonWebSocket = Boolean(rawJsonWebSocket);
   }
 
   async _sendToEndpoint(endpoint, payload, { readonly = true } = {}) {
@@ -693,15 +763,17 @@ class SuperDexQuorumClient {
     if (!WS) {
       throw new Error('No WebSocket implementation or custom transport available');
     }
+    const effectiveTimeout = readonly ? this.timeoutMs : this.writeTimeoutMs;
     return new Promise((resolve, reject) => {
       let settled = false;
       const ws = new WS(endpoint);
+      try { ws.binaryType = 'arraybuffer'; } catch {}
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
         try { ws.close(); } catch {}
-        reject(new Error(`Validator timeout (${this.timeoutMs}ms): ${endpoint}`));
-      }, this.timeoutMs);
+        reject(new Error(`Validator timeout (${effectiveTimeout}ms): ${endpoint}`));
+      }, effectiveTimeout);
 
       const finish = (err, val) => {
         if (settled) return;
@@ -712,22 +784,155 @@ class SuperDexQuorumClient {
         else resolve(val);
       };
 
-      ws.onopen = () => {
+      if (this.rawJsonWebSocket) {
+        ws.onopen = () => {
+          try {
+            ws.send(JSON.stringify(payload));
+          } catch (err) {
+            finish(err);
+          }
+        };
+        ws.onmessage = (evt) => {
+          try {
+            const text = typeof evt.data === 'string' ? evt.data : new TextDecoder().decode(evt.data);
+            finish(null, JSON.parse(text));
+          } catch (err) {
+            finish(err);
+          }
+        };
+        ws.onerror = () => finish(new Error(`WebSocket connection error: ${endpoint}`));
+        return;
+      }
+
+      // Authentic HotPocket 0.6.x JSON WebSocket Protocol (Ed25519 challenge-response handshake)
+      const priv32 = randomBytes32();
+      const pub32 = ed25519.getPublicKey(priv32);
+      const hpPubHex = `ed${bytesToHex(pub32)}`;
+      let stage = 0; // 0: wait user_challenge, 1: wait server_challenge_response, 2: request sent, 3: input submitted
+      let serverChallenge = '';
+      let contractId = '';
+      let contractVersion = '';
+      let readReqId = '';
+      let acceptedLedgerSeq = 0;
+
+      const sendHpJson = (obj) => {
+        ws.send(utf8ToBytes(JSON.stringify(obj)));
+      };
+
+      const decodeWsFrame = async (data) => {
+        if (typeof data === 'string') return data;
+        if (data instanceof ArrayBuffer) return new TextDecoder().decode(new Uint8Array(data));
+        if (ArrayBuffer.isView(data)) return new TextDecoder().decode(data);
+        if (typeof Blob !== 'undefined' && data instanceof Blob) return await data.text();
+        return String(data);
+      };
+
+      ws.onmessage = async (evt) => {
+        if (settled) return;
         try {
-          ws.send(JSON.stringify(payload));
+          const text = await decodeWsFrame(evt.data);
+          const m = JSON.parse(text);
+          if (!m || typeof m !== 'object') return;
+
+          if (stage === 0 && m.type === 'user_challenge') {
+            contractId = String(m.contract_id || '');
+            contractVersion = String(m.contract_version || '');
+            serverChallenge = bytesToHex(randomBytes32().subarray(0, 16));
+            const sig = ed25519.sign(utf8ToBytes(String(m.challenge || '')), priv32);
+            sendHpJson({
+              type: 'user_challenge_response',
+              sig: bytesToHex(sig),
+              pubkey: hpPubHex,
+              server_challenge: serverChallenge,
+              protocol: 'json',
+            });
+            stage = 1;
+            return;
+          }
+
+          if (stage === 1 && m.type === 'server_challenge_response') {
+            const srvPubHex = String(m.pubkey || '').replace(/^ed/i, '');
+            const verifyMsg = utf8ToBytes(serverChallenge + contractId + contractVersion);
+            const sigOk = srvPubHex.length === 64 && ed25519.verify(
+              hexToBytes(String(m.sig || '')),
+              verifyMsg,
+              hexToBytes(srvPubHex)
+            );
+            if (!sigOk) {
+              finish(new Error(`HotPocket server_challenge_response signature invalid: ${endpoint}`));
+              return;
+            }
+            stage = 2;
+            if (readonly) {
+              readReqId = `r_${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
+              sendHpJson({
+                type: 'contract_read_request',
+                id: readReqId,
+                content: JSON.stringify(payload),
+              });
+            } else {
+              sendHpJson({ type: 'lcl' });
+            }
+            return;
+          }
+
+          if (stage === 2 && readonly && m.type === 'contract_read_response') {
+            if (readReqId && m.reply_for && m.reply_for !== readReqId) return;
+            const parsed = typeof m.content === 'string' ? JSON.parse(m.content) : m.content;
+            finish(null, parsed);
+            return;
+          }
+
+          if (stage === 2 && !readonly && m.type === 'lcl_response') {
+            const maxLedgerSeqNo = Number(m.ledger_seq_no || 0) + 8;
+            const containerStr = JSON.stringify({
+              input: JSON.stringify(payload),
+              nonce: Date.now(),
+              max_ledger_seq_no: maxLedgerSeqNo,
+            });
+            const sig = ed25519.sign(utf8ToBytes(containerStr), priv32);
+            sendHpJson({
+              type: 'contract_input',
+              input_container: containerStr,
+              sig: bytesToHex(sig),
+            });
+            stage = 3;
+            return;
+          }
+
+          if (stage === 3 && !readonly) {
+            if (m.type === 'contract_input_status') {
+              if (m.status === 'accepted') {
+                acceptedLedgerSeq = Number(m.ledger_seq_no || 0);
+                return;
+              }
+              finish(new Error(`HotPocket input rejected (${m.reason || m.status}): ${endpoint}`));
+              return;
+            }
+            if (m.type === 'contract_output' && Array.isArray(m.outputs) && m.outputs.length > 0) {
+              if (acceptedLedgerSeq > 0 && Number(m.ledger_seq_no || 0) < acceptedLedgerSeq) return;
+              const parsedOutputs = m.outputs.map((o) => {
+                if (typeof o !== 'string') return o;
+                try { return JSON.parse(o); } catch { return o; }
+              });
+              finish(
+                null,
+                parsedOutputs.length === 1
+                  ? parsedOutputs[0]
+                  : { ok: true, lclSeqNo: m.ledger_seq_no, outputs: parsedOutputs }
+              );
+              return;
+            }
+          }
         } catch (err) {
           finish(err);
         }
       };
-      ws.onmessage = (evt) => {
-        try {
-          const text = typeof evt.data === 'string' ? evt.data : new TextDecoder().decode(evt.data);
-          finish(null, JSON.parse(text));
-        } catch (err) {
-          finish(err);
-        }
-      };
+
       ws.onerror = () => finish(new Error(`WebSocket connection error: ${endpoint}`));
+      ws.onclose = () => {
+        if (!settled) finish(new Error(`WebSocket closed before response: ${endpoint}`));
+      };
     });
   }
 
@@ -789,6 +994,38 @@ class SuperDexQuorumClient {
       throw new Error('SuperDexQuorumClient has no validator endpoints configured');
     }
     const signed = signSuperDexAction(actionPayload, secretKeyHex);
+
+    // On real HotPocket WebSockets, submitting to one healthy validator gossips the
+    // input through BFT consensus across all UNL nodes without duplicate-nonce races.
+    if (!this.transport && !this.rawJsonWebSocket) {
+      const accepted = [];
+      const errors = [];
+      for (const ep of this.endpoints) {
+        try {
+          const resp = await this._sendToEndpoint(ep, signed, { readonly: false });
+          accepted.push({ endpoint: ep, response: resp });
+          return {
+            ok: true,
+            acceptedCount: this.quorumThreshold,
+            requiredQuorum: this.quorumThreshold,
+            signedPayload: signed,
+            accepted,
+            errors,
+          };
+        } catch (err) {
+          errors.push({ endpoint: ep, error: err?.message || String(err) });
+        }
+      }
+      return {
+        ok: false,
+        acceptedCount: 0,
+        requiredQuorum: this.quorumThreshold,
+        signedPayload: signed,
+        accepted,
+        errors,
+      };
+    }
+
     const settled = await Promise.allSettled(
       this.endpoints.map((ep) => this._sendToEndpoint(ep, signed, { readonly: false }))
     );

@@ -1,5 +1,5 @@
 /* ============================================================================
-   Self-Hosted Variable Fonts (100% Local WOFF2 — Zero External CDN Calls)
+   Self-Hosted Variable Fonts (100% Local WOFF2)
    ============================================================================ */
 @font-face {
   font-family: "InterVar";
@@ -7744,4 +7744,160 @@ html.theme-switching *::after {
     bottom: 16px;
     max-width: none;
   }
+}
+
+/* ============================================================================
+   Xahau XLS-55d Remit Onboarding Card & Live Non-Custodial L1 Browser Checkout
+   ============================================================================ */
+.xah-remit-card {
+  margin-top: 8px;
+  padding: 12px 14px;
+  border-radius: 16px;
+  background: var(--bg-surface2);
+  border: 1px solid var(--border-subtle);
+}
+.xah-remit-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  cursor: pointer;
+}
+.xah-remit-check {
+  margin-top: 3px;
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.xah-remit-copy {
+  flex: 1;
+  min-width: 0;
+}
+.xah-remit-title {
+  font-size: 13px;
+  font-weight: 560;
+  color: var(--ink-primary);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.xah-remit-tag {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--accent-tint);
+  color: var(--accent);
+  border: 1px solid var(--accent-border);
+}
+.xah-remit-hint {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--ink-secondary);
+}
+.l1-checkout-card {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.l1-signer-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 12px;
+  border-radius: 14px;
+  background: var(--bg-surface1);
+  border: 1px solid var(--border-subtle);
+}
+.l1-signer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.l1-uri-link {
+  font-size: 11.5px;
+  color: var(--accent);
+  text-decoration: none;
+  font-weight: 550;
+}
+.l1-uri-link:hover { text-decoration: underline; }
+.l1-file-label {
+  display: block;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px dashed var(--border-hover);
+  background: var(--bg-surface2);
+  font-size: 12px;
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+.l1-file-input {
+  display: block;
+  width: 100%;
+  margin-bottom: 4px;
+  font-size: 12px;
+  color: var(--ink-primary);
+}
+.l1-sign-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.l1-receipt-box {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--bg-surface1);
+  border: 1px solid var(--accent-border);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--ink-primary);
+  word-break: break-all;
+}
+.qr-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.qr-mode-btn.active {
+  background: var(--accent-tint);
+  color: var(--accent);
+  border-color: var(--accent-border);
+}
+.qr-inline-panel {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 8px 4px;
+}
+.qr-inline-panel.hidden {
+  display: none;
+}
+.qr-svg-frame {
+  background: #ffffff;
+  padding: 10px;
+  border-radius: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
+}
+.qr-svg-frame svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+.qr-caption {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--ink-secondary);
+  text-align: center;
+  max-width: 100%;
+  word-break: break-word;
 }

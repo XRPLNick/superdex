@@ -11,12 +11,20 @@ const amounts = require('../src/core/amounts');
 const amm = require('../src/core/amm');
 const orderbook = require('../src/core/orderbook');
 const matcher = require('../src/core/matcher');
+const txCodecs = require('../src/chains/tx-codecs');
+const monero = require('../src/chains/monero');
 const client = require('./superdex-client');
+const aggregator = require('./aggregator-browser');
+const qr = require('./qrcode-svg');
 
 module.exports = {
   amounts,
   amm,
   orderbook,
   matcher,
+  txCodecs,
+  monero,
   client,
+  aggregator,
+  qr,
 };

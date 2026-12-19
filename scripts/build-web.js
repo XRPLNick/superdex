@@ -24,6 +24,10 @@ function buildWebBundle({ rootDir = path.resolve(__dirname, '..') } = {}) {
     target: 'es2020',
     format: 'iife',
     globalName: 'SuperDexSDK',
+    inject: [path.join(rootDir, 'sdk', 'browser-buffer.js')],
+    alias: {
+      crypto: path.join(rootDir, 'sdk', 'browser-crypto.js'),
+    },
     outfile: outFile,
     logLevel: 'silent',
   });

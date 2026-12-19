@@ -11,6 +11,7 @@ const { ed25519 } = require('@noble/curves/ed25519.js');
 
 const xmr = require('../src/chains/monero');
 const btc = require('../src/chains/bitcoin-taproot');
+const zcashDash = require('../src/chains/zcash-dash');
 const ada = require('../src/chains/cardano');
 const sol = require('../src/chains/solana');
 const algo = require('../src/chains/algorand');
@@ -25,8 +26,10 @@ const {
 const { createInitialState, processRound, getBalance } = require('../src/core/superdex');
 const { runHotPocketRound, handleReadRequest } = require('../src/hp-runtime');
 const {
+  httpRequest,
   BitcoindRpcAdapter,
   BitcoinEsploraBinaryAdapter,
+  ZcashDashRpcAdapter,
   XrplRpcAdapter,
   StellarHorizonAdapter,
   CardanoKoiosBinaryAdapter,
@@ -42,11 +45,17 @@ const {
   NearIntents1ClickVenue,
   ThorchainMayaVenue,
   SolanaJupiterVenue,
+  KrakenSpotPrivateClient,
+  BitrueSpotPrivateClient,
   PublicSpotOrderbookVenue,
+  SolverChainStateProvider,
   DirectL1DeliveryExecutor,
   LiquidityAggregatorRouter,
   SuperDexJitSolver,
 } = require('../sdk/keeper');
+const browserAgg = require('../sdk/aggregator-browser');
+const runKeeperCli = require('../scripts/run-keeper');
+const superdexCli = require('../scripts/superdex');
 
 const BASE_CONFIG = JSON.parse(
   fs.readFileSync(path.join(__dirname, '..', 'config', 'superdex.config.example.json'), 'utf8')
@@ -65,7 +74,7 @@ function startJsonHttpServer(handler) {
         json = null;
       }
       try {
-        const out = await handler({ method: req.method, url: req.url, bodyText, json });
+        const out = await handler({ method: req.method, url: req.url, headers: req.headers, bodyText, json });
         const status = out?.status ?? 200;
         if (out?.text !== undefined) {
           res.writeHead(status, { 'Content-Type': 'text/plain' });
@@ -1272,6 +1281,1924 @@ describe('Universal 10-Chain / 16-Asset Zero-Prefund JIT Liquidity Aggregator', 
       const built = exec.buildSignedDeliveryTx({ intentId: `rfq-z-${i + 1}`, ...all10Specs[i] });
       assert.ok(built.txid && built.txid.length >= 16, `Missing txid for ${all10Specs[i].outputAsset}`);
       assert.ok(built.rawHex || built.rawBase64, `Missing signed wire bytes for ${all10Specs[i].outputAsset}`);
+    }
+  });
+
+  it('signs Legacy and Versioned v0 Solana wire transactions, preserves co-signatures, and rejects tampering', () => {
+    const priv1 = Buffer.alloc(32, 0x81);
+    const pub1 = Buffer.from(ed25519.getPublicKey(Uint8Array.from(priv1)));
+    const priv2 = Buffer.alloc(32, 0x82);
+    const pub2 = Buffer.from(ed25519.getPublicKey(Uint8Array.from(priv2)));
+    const progId = Buffer.alloc(32, 0x05);
+    const blockhash = Buffer.alloc(32, 0xaa);
+    const prefilledCoSig = Buffer.alloc(64, 0xcd);
+
+    // 1. Legacy 2-signer transaction (slot 0 = blank, slot 1 = pre-filled co-signature)
+    const legacyMsg = Buffer.concat([
+      Buffer.from([2, 0, 1]), // numRequiredSignatures=2, roSigned=0, roUnsigned=1
+      Buffer.from([3]),       // 3 static account keys
+      pub1, pub2, progId,
+      blockhash,
+      Buffer.from([1, 2, 1, 0, 2, 0xde, 0xad]), // 1 instruction
+    ]);
+    const legacyWire = Buffer.concat([
+      Buffer.from([2]),
+      Buffer.alloc(64, 0x00),
+      prefilledCoSig,
+      legacyMsg,
+    ]);
+    const signedLegacy = sol.signSolanaWireTransaction({
+      wireBase64: legacyWire.toString('base64'),
+      signerPriv32: priv1,
+      expectedSignerPub32: pub1,
+      requireFeePayer: true,
+    });
+    assert.equal(signedLegacy.version, 'legacy');
+    assert.equal(signedLegacy.signerIndex, 0);
+    const decodedLegacy = Buffer.from(signedLegacy.signedBase64, 'base64');
+    const legacySig0 = decodedLegacy.subarray(1, 65);
+    assert.equal(legacySig0.length, 64);
+    assert.equal(ed25519.verify(Uint8Array.from(legacySig0), Uint8Array.from(legacyMsg), Uint8Array.from(pub1)), true);
+    assert.deepEqual(decodedLegacy.subarray(1 + 64, 1 + 128), prefilledCoSig, 'Must preserve existing co-signature slot');
+    assert.equal(signedLegacy.txid, sol.encodeSolanaBase58(legacySig0));
+
+    // 2. Versioned v0 (ALT) wire transaction (0x80 version prefix + 1 address table lookup)
+    const altAccount = Buffer.alloc(32, 0xef);
+    const v0Msg = Buffer.concat([
+      Buffer.from([0x80]),     // version 0
+      Buffer.from([2, 0, 1]),  // header
+      Buffer.from([3]),        // 3 static keys
+      pub1, pub2, progId,
+      blockhash,
+      Buffer.from([1, 2, 1, 0, 1, 0x42]), // 1 instruction
+      Buffer.from([1]),        // 1 ALT lookup
+      altAccount,
+      Buffer.from([1, 0]),     // writableIndexes=[0]
+      Buffer.from([1, 1]),     // readonlyIndexes=[1]
+    ]);
+    const v0Wire = Buffer.concat([
+      Buffer.from([2]),
+      Buffer.alloc(64, 0x00),
+      prefilledCoSig,
+      v0Msg,
+    ]);
+    const signedV0 = sol.signSolanaWireTransaction({
+      wireBase64: v0Wire.toString('base64'),
+      signerPriv32: priv1,
+      expectedSignerPub32: pub1,
+      requireFeePayer: true,
+    });
+    assert.equal(signedV0.version, 'v0');
+    const decodedV0 = Buffer.from(signedV0.signedBase64, 'base64');
+    const v0Sig0 = decodedV0.subarray(1, 65);
+    assert.equal(ed25519.verify(Uint8Array.from(v0Sig0), Uint8Array.from(v0Msg), Uint8Array.from(pub1)), true);
+    assert.deepEqual(decodedV0.subarray(1 + 64, 1 + 128), prefilledCoSig);
+
+    // 3. Reject fee-payer mismatch
+    assert.throws(() => sol.signSolanaWireTransaction({
+      wireBase64: v0Wire.toString('base64'),
+      signerPriv32: priv2,
+      expectedSignerPub32: pub2,
+      requireFeePayer: true,
+    }), /fee.?payer/i);
+
+    // 4. Reject signature count mismatch (envelope says 1, message header says 2)
+    const badCountWire = Buffer.concat([Buffer.from([1]), Buffer.alloc(64, 0), v0Msg]);
+    assert.throws(() => sol.signSolanaWireTransaction({
+      wireBase64: badCountWire.toString('base64'),
+      signerPriv32: priv1,
+    }), /mismatch/i);
+
+    // 5. Reject unsupported future version (0x81 = v1)
+    const v1Msg = Buffer.from(v0Msg);
+    v1Msg[0] = 0x81;
+    const v1Wire = Buffer.concat([Buffer.from([2]), Buffer.alloc(64, 0), prefilledCoSig, v1Msg]);
+    assert.throws(() => sol.signSolanaWireTransaction({
+      wireBase64: v1Wire.toString('base64'),
+      signerPriv32: priv1,
+    }), /unsupported/i);
+  });
+
+  it('executes upstream swaps across ALL 5 external venues (XRPL/Xahau DEX, Jupiter v0, THORChain, NEAR 1Click, Kraken HMAC-SHA512 & Bitrue HMAC-SHA256)', async () => {
+    const config = JSON.parse(JSON.stringify(BASE_CONFIG));
+    const priv = (b) => Buffer.alloc(32, b);
+
+    const xrplSeed = txCodecs.encodeXrplEd25519Seed(Buffer.alloc(16, 0x91));
+    const xrplKp = txCodecs.deriveXrplKeypairFromSecret(xrplSeed);
+    const btcSolver = btc.deriveSingleKeyTaprootWallet(priv(0x92), { network: 'mainnet' });
+    const btcInbound = btc.deriveSingleKeyTaprootWallet(priv(0x93), { network: 'mainnet' });
+    const solPriv = priv(0x94);
+    const solPub = Buffer.from(ed25519.getPublicKey(Uint8Array.from(solPriv)));
+    const solAddr = sol.solanaAddressFromEd25519Pub(solPub);
+
+    // 1. Mock XRPL/Xahau DEX RPC server
+    const xahSubmitted = [];
+    const xahServer = await startJsonHttpServer(({ json }) => {
+      if (json?.method === 'book_offers') {
+        return {
+          json: {
+            result: {
+              offers: [{
+                TakerGets: '250000000', // 250 XAH
+                TakerPays: { currency: 'EVR', issuer: config.assets.EVR.issuer, value: '1000' },
+              }],
+            },
+          },
+        };
+      }
+      if (json?.method === 'account_info') {
+        return { json: { result: { account_data: { Sequence: 42 }, ledger_index: 900000 } } };
+      }
+      if (json?.method === 'fee') {
+        return { json: { result: { drops: { open_ledger_fee: '12', base_fee: '10' } } } };
+      }
+      if (json?.method === 'submit') {
+        xahSubmitted.push(json.params[0].tx_blob);
+        return { json: { result: { engine_result: 'tesSUCCESS', tx_json: { hash: 'ab'.repeat(32) } } } };
+      }
+      if (json?.method === 'tx') {
+        return { json: { result: { validated: true, ledger_index: 900001, meta: { TransactionResult: 'tesSUCCESS' } } } };
+      }
+      return { status: 404, json: {} };
+    });
+
+    // 2. Mock Solana Jupiter v0 + Solana RPC server
+    const jupV0Msg = Buffer.concat([
+      Buffer.from([0x80, 1, 0, 1, 2]),
+      solPub,
+      Buffer.alloc(32, 0x07),
+      Buffer.alloc(32, 0xbb),
+      Buffer.from([1, 1, 1, 0, 1, 0x99, 0]),
+    ]);
+    const jupUnsignedWire = Buffer.concat([Buffer.from([1]), Buffer.alloc(64, 0), jupV0Msg]);
+    let sentSolTxBase64 = null;
+    const jupServer = await startJsonHttpServer(({ method, url, json }) => {
+      if (method === 'GET' && url.startsWith('/quote')) {
+        return { json: { outAmount: '95000000', inputMint: 'So11111111111111111111111111111111111111112' } };
+      }
+      if (method === 'POST' && url === '/swap') {
+        assert.equal(json.userPublicKey, solAddr);
+        return { json: { swapTransaction: jupUnsignedWire.toString('base64') } };
+      }
+      if (method === 'POST' && json?.method === 'sendTransaction') {
+        sentSolTxBase64 = json.params[0];
+        const raw = Buffer.from(sentSolTxBase64, 'base64');
+        const sig = raw.subarray(1, 65);
+        assert.equal(ed25519.verify(Uint8Array.from(sig), Uint8Array.from(jupV0Msg), Uint8Array.from(solPub)), true);
+        return { json: { result: sol.encodeSolanaBase58(sig) } };
+      }
+      if (method === 'POST' && json?.method === 'getSignatureStatuses') {
+        return { json: { result: { value: [{ confirmationStatus: 'confirmed', err: null }] } } };
+      }
+      return { status: 404, json: {} };
+    });
+
+    // 3. Mock THORChain server (supports normal, expired, and dust checks)
+    let thorMode = 'ok';
+    const thorServer = await startJsonHttpServer(({ url }) => {
+      if (url.startsWith('/thorchain/quote/swap')) {
+        const expSec = thorMode === 'expired' ? Math.floor(Date.now() / 1000) - 60 : Math.floor(Date.now() / 1000) + 600;
+        const dust = thorMode === 'dust' ? '1000000' : '10000';
+        return {
+          json: {
+            expected_amount_out: '200000000', // 2.0 SOL in 1e8
+            inbound_address: btcInbound.address,
+            memo: `=:SOL.SOL:${solAddr}`,
+            expiry: expSec,
+            dust_threshold: dust,
+          },
+        };
+      }
+      if (url.startsWith('/thorchain/tx/status/')) {
+        return { json: { stages: { outbound_signed: { completed: true } }, out_txs: [{ id: 'sol_out_tx_1' }] } };
+      }
+      return { status: 404, json: {} };
+    });
+
+    // 4. Mock NEAR Intents 1Click server
+    let nearDepositSubmitted = null;
+    const near1ClickServer = await startJsonHttpServer(({ method, url, json }) => {
+      if (method === 'POST' && url === '/v0/quote') {
+        assert.equal(json.dry, false);
+        return {
+          json: {
+            quote: {
+              amountOut: '2100000000', // 2.1 SOL
+              depositAddress: btcInbound.address,
+              depositMemo: null,
+            },
+          },
+        };
+      }
+      if (method === 'POST' && url === '/v0/deposit/submit') {
+        nearDepositSubmitted = json;
+        return { json: { ok: true } };
+      }
+      if (method === 'GET' && url.startsWith('/v0/status')) {
+        return { json: { status: 'SUCCESS', swapDetails: { destinationChainTxHashes: ['near1click_sol_dest_hash'] } } };
+      }
+      return { status: 404, json: {} };
+    });
+
+    // 5. Mock Kraken Private/Public + Bitrue Private/Public servers with REAL HMAC verification!
+    const krakenApiKey = 'kraken-test-key-001';
+    const krakenApiSecret = Buffer.from('super-secret-kraken-hmac-key-bytes-123456', 'utf8').toString('base64');
+    const krakenCalls = [];
+    const krakenServer = await startJsonHttpServer(({ method, url, headers, bodyText }) => {
+      if (method === 'GET' && url.startsWith('/0/public/Depth')) {
+        return {
+          json: {
+            error: [],
+            result: { XXMRZUSD: { bids: [['349.0', '50', 1]], asks: [['350.0', '50', 1]] } },
+          },
+        };
+      }
+      if (method === 'POST' && url.startsWith('/0/private/')) {
+        assert.equal(headers['api-key'], krakenApiKey);
+        const params = new URLSearchParams(bodyText);
+        const nonce = params.get('nonce');
+        const expectedSign = KrakenSpotPrivateClient.computeSignature(url, nonce, bodyText, krakenApiSecret);
+        assert.equal(headers['api-sign'], expectedSign, `Kraken API-Sign mismatch on ${url}`);
+        krakenCalls.push({ url, params: Object.fromEntries(params.entries()) });
+        if (url === '/0/private/Balance') return { json: { error: [], result: { ZUSD: '5000.00', XXMR: '12.5' } } };
+        if (url === '/0/private/AddOrder') return { json: { error: [], result: { txid: ['OKRK-12345'] } } };
+        if (url === '/0/private/Withdraw') return { json: { error: [], result: { refid: 'WDR-XMR-999' } } };
+      }
+      return { status: 404, json: {} };
+    });
+
+    const bitrueApiKey = 'bitrue-test-key-001';
+    const bitrueApiSecret = 'bitrue-hmac-sha256-secret-xyz';
+    const bitrueCalls = [];
+    const bitrueServer = await startJsonHttpServer(({ method, url, headers, bodyText }) => {
+      if (method === 'GET' && url.startsWith('/api/v1/depth')) {
+        return { json: { bids: [['0.14', '50000', []]], asks: [['0.142', '50000', []]] } };
+      }
+      const [apiPath, rawQs] = url.split('?');
+      const signedPayload = method === 'GET' ? rawQs : bodyText;
+      const idx = signedPayload.lastIndexOf('&signature=');
+      assert.ok(idx > 0, 'Missing Bitrue signature parameter');
+      assert.equal(headers['x-mbx-apikey'], bitrueApiKey);
+      const unsignedQs = signedPayload.slice(0, idx);
+      const sig = signedPayload.slice(idx + '&signature='.length);
+      assert.equal(sig, BitrueSpotPrivateClient.computeSignature(unsignedQs, bitrueApiSecret));
+      const parsed = Object.fromEntries(new URLSearchParams(unsignedQs).entries());
+      bitrueCalls.push({ method, apiPath, params: parsed });
+      if (apiPath === '/api/v1/account') return { json: { balances: [{ asset: 'EVR', free: '10000' }] } };
+      if (apiPath === '/api/v1/order') return { json: { orderId: 778899, status: 'FILLED' } };
+      if (apiPath === '/api/v1/withdraw/commit') return { json: { id: 'BTR-WDR-444' } };
+      return { status: 404, json: {} };
+    });
+
+    try {
+      const broadcastedL1 = [];
+      const deliveryExec = new DirectL1DeliveryExecutor({
+        config,
+        wallets: { BTC: btcSolver, XAH: { address: xrplKp.account, seed: xrplSeed }, SOL: { privKey32: solPriv, address: solAddr } },
+        broadcasters: {
+          BTC: async (built) => {
+            broadcastedL1.push({ chain: 'BTC', built });
+            return { ok: true, txid: built.txid };
+          },
+        },
+      });
+
+      // Execute Venue 1: Xahau L1 DEX
+      const xahVenue = new XrplNativeDexVenue({ chain: 'XAH', rpcUrl: xahServer.url, config });
+      assert.equal(xahVenue.name, 'xrpl_dex:XAH');
+      const xahRes = await xahVenue.executeSwap({
+        inputAsset: 'EVR',
+        outputAsset: 'XAH',
+        amountInAtomic: 100_000_000n, // 100 EVR -> 25 XAH
+        minOutAtomic: 20_000_000n,
+        wallet: { address: xrplKp.account, seed: xrplSeed },
+      });
+      assert.equal(xahRes.ok, true);
+      assert.equal(xahSubmitted.length, 1);
+
+      // Execute Venue 2: Solana Jupiter v0
+      const jupVenue = new SolanaJupiterVenue({ baseUrl: jupServer.url, config });
+      const jupRes = await jupVenue.executeSwap({
+        inputAsset: 'SOL',
+        outputAsset: 'USDC_SOL',
+        amountInAtomic: 1_000_000_000n,
+        minOutAtomic: 90_000_000n,
+        wallet: { privKey32: solPriv, address: solAddr },
+        solanaRpcUrl: jupServer.url,
+        confirm: true,
+        pollIntervalMs: 10,
+      });
+      assert.equal(jupRes.ok, true);
+      assert.equal(jupRes.version, 'v0');
+      assert.equal(jupRes.confirmed, true);
+      assert.ok(sentSolTxBase64);
+
+      // Execute Venue 3: THORChain (plus expiry & dust rejections)
+      const thorVenue = new ThorchainMayaVenue({ baseUrl: thorServer.url, config });
+      const thorRes = await thorVenue.executeSwap({
+        inputAsset: 'BTC',
+        outputAsset: 'SOL',
+        amountInAtomic: 200_000n,
+        minOutAtomic: 1_500_000_000n,
+        destinationAddress: solAddr,
+        deliveryExecutor: deliveryExec,
+        txParams: { utxos: [{ txid: '11'.repeat(32), vout: 0, valueSats: 500_000n }], feeSats: 600n },
+        pollSettlement: true,
+        pollIntervalMs: 10,
+      });
+      assert.equal(thorRes.ok, true);
+      assert.equal(thorRes.outboundCompleted, true);
+      assert.equal(thorRes.outboundTxid, 'sol_out_tx_1');
+      assert.equal(broadcastedL1[0].built.fillMemo, `=:SOL.SOL:${solAddr}`);
+      const parsedThorBtc = btc.parseRawBitcoinTx(broadcastedL1[0].built.rawHex);
+      assert.equal(parsedThorBtc.opReturns.length, 1);
+      assert.equal(parsedThorBtc.opReturns[0].toString('utf8'), `=:SOL.SOL:${solAddr}`);
+
+      thorMode = 'expired';
+      await assert.rejects(() => thorVenue.executeSwap({
+        inputAsset: 'BTC',
+        outputAsset: 'SOL',
+        amountInAtomic: 200_000n,
+        destinationAddress: solAddr,
+        deliveryExecutor: deliveryExec,
+        txParams: { utxos: [{ txid: '11'.repeat(32), vout: 0, valueSats: 500_000n }] },
+      }), /expired/i);
+
+      thorMode = 'dust';
+      await assert.rejects(() => thorVenue.executeSwap({
+        inputAsset: 'BTC',
+        outputAsset: 'SOL',
+        amountInAtomic: 200_000n,
+        destinationAddress: solAddr,
+        deliveryExecutor: deliveryExec,
+        txParams: { utxos: [{ txid: '11'.repeat(32), vout: 0, valueSats: 500_000n }] },
+      }), /dust/i);
+      thorMode = 'ok';
+
+      // Execute Venue 4: NEAR Intents 1Click (null depositMemo -> BTC tx with no OP_RETURN!)
+      const nearVenue = new NearIntents1ClickVenue({ baseUrl: near1ClickServer.url, config });
+      const nearRes = await nearVenue.executeSwap({
+        inputAsset: 'BTC',
+        outputAsset: 'SOL',
+        amountInAtomic: 200_000n,
+        minOutAtomic: 2_000_000_000n,
+        recipientAddress: solAddr,
+        refundAddress: btcSolver.address,
+        deliveryExecutor: deliveryExec,
+        txParams: { utxos: [{ txid: '22'.repeat(32), vout: 0, valueSats: 500_000n }], feeSats: 600n },
+        pollSettlement: true,
+        pollIntervalMs: 10,
+      });
+      assert.equal(nearRes.ok, true);
+      assert.equal(nearRes.status, 'SUCCESS');
+      assert.equal(nearDepositSubmitted.txHash, nearRes.inboundTxid);
+      assert.equal(broadcastedL1[1].built.fillMemo, null);
+      assert.equal(btc.parseRawBitcoinTx(broadcastedL1[1].built.rawHex).opReturns.length, 0);
+
+      // Execute Venue 5: Kraken HMAC-SHA512 + Bitrue HMAC-SHA256 Spot + Withdraw
+      const krakenClient = new KrakenSpotPrivateClient({
+        apiKey: krakenApiKey,
+        apiSecret: krakenApiSecret,
+        baseUrl: krakenServer.url,
+        withdrawalKeys: { XMR: 'solver-xmr-vault-key' },
+      });
+      const bitrueClient = new BitrueSpotPrivateClient({
+        apiKey: bitrueApiKey,
+        apiSecret: bitrueApiSecret,
+        baseUrl: bitrueServer.url,
+      });
+      assert.equal((await krakenClient.getBalances()).XXMR, '12.5');
+      assert.equal((await bitrueClient.getBalances()).balances[0].asset, 'EVR');
+
+      const spotVenue = new PublicSpotOrderbookVenue({
+        config,
+        baseUrl: krakenServer.url,
+        bitrueBaseUrl: bitrueServer.url,
+        krakenClient,
+        bitrueClient,
+      });
+      const spotRes = await spotVenue.executeSwap({
+        inputAsset: 'EVR',
+        outputAsset: 'XMR',
+        amountInAtomic: 1_000_000_000n, // 1000 EVR -> $140 -> ~0.398 XMR
+        minOutAtomic: 350_000_000_000n,
+        withdraw: true,
+      });
+      assert.equal(spotRes.ok, true);
+      assert.equal(spotRes.orders.length, 2);
+      assert.equal(spotRes.orders[0].exchange, 'bitrue');
+      assert.equal(spotRes.orders[0].symbol, 'EVRUSDT');
+      assert.equal(spotRes.orders[1].exchange, 'kraken');
+      assert.equal(spotRes.orders[1].pair, 'XMRUSD');
+      assert.equal(spotRes.withdrawal.refid, 'WDR-XMR-999');
+      assert.equal(krakenCalls.filter((c) => c.url === '/0/private/AddOrder').length, 1);
+      assert.equal(krakenCalls.filter((c) => c.url === '/0/private/Withdraw').length, 1);
+      assert.equal(bitrueCalls.filter((c) => c.apiPath === '/api/v1/order').length, 1);
+
+      // Direct Bitrue withdrawToL1 HMAC verification
+      const btrWdr = await bitrueClient.withdrawToL1({ coin: 'EVR', address: xrplKp.account, amount: '50' });
+      assert.equal(btrWdr.id, 'BTR-WDR-444');
+      assert.equal(bitrueCalls.filter((c) => c.apiPath === '/api/v1/withdraw/commit').length, 1);
+    } finally {
+      await Promise.all([
+        xahServer.close(),
+        jupServer.close(),
+        thorServer.close(),
+        near1ClickServer.close(),
+        krakenServer.close(),
+        bitrueServer.close(),
+      ]);
+    }
+  });
+
+  it('executes 2-leg cross-venue routes via LiquidityAggregatorRouter.executeRoute (EVR->XAH->XMR and BTC->SOL->EURC_SOL)', async () => {
+    const config = JSON.parse(JSON.stringify(BASE_CONFIG));
+    const trace = [];
+
+    const makeStubVenue = (name, supportsFn, outFn) => ({
+      name,
+      supportsPair: supportsFn,
+      quoteAssetPair: async ({ inputAsset, outputAsset, amountInAtomic }) => {
+        const out = outFn(inputAsset, outputAsset, BigInt(amountInAtomic));
+        return {
+          ok: true,
+          venue: name,
+          inputAsset,
+          outputAsset,
+          amountInAtomic: BigInt(amountInAtomic),
+          amountOutAtomic: out,
+          route: [inputAsset, outputAsset],
+          legs: [{ venue: name, inputAsset, outputAsset, amountInAtomic: String(amountInAtomic), amountOutAtomic: out.toString() }],
+        };
+      },
+      executeSwap: async ({ inputAsset, outputAsset, amountInAtomic, minOutAtomic, withdraw }) => {
+        const out = outFn(inputAsset, outputAsset, BigInt(amountInAtomic));
+        assert.ok(out >= BigInt(minOutAtomic));
+        trace.push({ name, inputAsset, outputAsset, inAmt: BigInt(amountInAtomic), outAmt: out, withdraw });
+        return { ok: true, venue: name, inputAsset, outputAsset, amountInAtomic: BigInt(amountInAtomic), actualOutAtomic: out };
+      },
+    });
+
+    const xahDex = makeStubVenue('xrpl_dex:XAH', (a, b) => a === 'EVR' && b === 'XAH', (_a, _b, amt) => amt / 2n);
+    const krakenSpot = makeStubVenue('kraken_public_spot', (a, b) => a === 'XAH' && b === 'XMR', (_a, _b, amt) => amt * 1000n);
+    const thorchain = makeStubVenue('thorchain_maya', (a, b) => a === 'BTC' && b === 'SOL', (_a, _b, amt) => amt * 10_000n);
+    const jupiter = makeStubVenue('solana_jupiter', (a, b) => a === 'SOL' && b === 'EURC_SOL', (_a, _b, amt) => amt / 10n);
+
+    const router = new LiquidityAggregatorRouter({
+      config,
+      venues: [xahDex, krakenSpot, thorchain, jupiter],
+    });
+
+    // Route 1: EVR -> XAH -> XMR
+    const q1 = await router.quoteBestRoute({ inputAsset: 'EVR', outputAsset: 'XMR', amountInAtomic: 1_000_000_000n });
+    assert.equal(q1.ok, true);
+    assert.deepEqual(q1.best.route, ['EVR', 'XAH', 'XMR']);
+    assert.equal(q1.best.venue, 'xrpl_dex:XAH+kraken_public_spot');
+    const r1 = await router.executeRoute({ quote: q1.best, withdrawSpotToL1: true });
+    assert.equal(r1.ok, true);
+    assert.equal(r1.legReceipts.length, 2);
+    assert.equal(trace[0].name, 'xrpl_dex:XAH');
+    assert.equal(trace[0].withdraw, false); // only final leg withdraws!
+    assert.equal(trace[1].name, 'kraken_public_spot');
+    assert.equal(trace[1].inAmt, trace[0].outAmt);
+    assert.equal(trace[1].withdraw, true);
+
+    // Route 2: BTC -> SOL -> EURC_SOL (verifies SOL is in default pivotAssets!)
+    const q2 = await router.quoteBestRoute({ inputAsset: 'BTC', outputAsset: 'EURC_SOL', amountInAtomic: 100_000n });
+    assert.equal(q2.ok, true);
+    assert.deepEqual(q2.best.route, ['BTC', 'SOL', 'EURC_SOL']);
+    assert.equal(q2.best.venue, 'thorchain_maya+solana_jupiter');
+    const r2 = await router.executeRoute({ quote: q2.best });
+    assert.equal(r2.ok, true);
+    assert.equal(r2.legReceipts.length, 2);
+    assert.equal(trace[2].name, 'thorchain_maya');
+    assert.equal(trace[3].name, 'solana_jupiter');
+    assert.equal(trace[3].inAmt, trace[2].outAmt);
+  });
+
+  it('proves double-zero-prefund JIT auto-sourcing (vault=0 AND solver XMR=0), post-fill auto-rebalance, and fleet rebalanceInventory()', async () => {
+    const config = JSON.parse(JSON.stringify(BASE_CONFIG));
+    const solverId = sdk.generateTraderIdentity();
+    const solverXmr = xmr.generateMoneroStandardWallet({ seed32: Buffer.alloc(32, 0xa1), network: 'mainnet' });
+    const traderXmr = xmr.generateMoneroStandardWallet({ seed32: Buffer.alloc(32, 0xa2), network: 'mainnet' });
+    const traderXmrSub = xmr.deriveMoneroSubaddress({
+      spendPubKey: Buffer.from(traderXmr.spendPubHex, 'hex'),
+      viewPrivKey: Buffer.from(traderXmr.viewPrivHex, 'hex'),
+      major: 0,
+      minor: 4,
+      network: 'mainnet',
+    });
+    const solverSolAddr = sol.solanaAddressFromEd25519Pub(Buffer.from(ed25519.getPublicKey(Buffer.alloc(32, 0xa3))));
+
+    // Simulated live solver L1 balances (XMR starts strictly at ZERO!)
+    const liveBalances = {
+      XMR: 0n,
+      SOL: 500_000_000n,       // 0.5 SOL
+      USDC_SOL: 500_000_000n,  // 500 USDC_SOL surplus
+      EVR: 5_000_000_000n,
+    };
+    const xmrSpendableInputs = [];
+    const executedUpstream = [];
+
+    const xahDexStub = {
+      name: 'xrpl_dex:XAH',
+      supportsPair: (a, b) => a === 'EVR' && b === 'XAH',
+      quoteAssetPair: async ({ amountInAtomic }) => {
+        const out = (BigInt(amountInAtomic) * 4n) / 10n;
+        return {
+          ok: true,
+          venue: 'xrpl_dex:XAH',
+          inputAsset: 'EVR',
+          outputAsset: 'XAH',
+          amountInAtomic: BigInt(amountInAtomic),
+          amountOutAtomic: out,
+          route: ['EVR', 'XAH'],
+          legs: [{ venue: 'xrpl_dex:XAH', inputAsset: 'EVR', outputAsset: 'XAH', amountInAtomic: String(amountInAtomic), amountOutAtomic: out.toString() }],
+        };
+      },
+      executeSwap: async ({ amountInAtomic }) => {
+        const out = (BigInt(amountInAtomic) * 4n) / 10n;
+        executedUpstream.push({ venue: 'xrpl_dex:XAH', inAmt: BigInt(amountInAtomic), outAmt: out });
+        return { ok: true, venue: 'xrpl_dex:XAH', actualOutAtomic: out };
+      },
+    };
+
+    const spotStub = {
+      name: 'kraken_public_spot',
+      supportsPair: (a, b) => (a === 'XAH' && b === 'XMR') || (a === 'USDC_SOL' && (b === 'XMR' || b === 'SOL')),
+      quoteAssetPair: async ({ inputAsset, outputAsset, amountInAtomic }) => {
+        const amt = BigInt(amountInAtomic);
+        let out = 0n;
+        if (inputAsset === 'XAH' && outputAsset === 'XMR') out = amt * 1500n; // 200 XAH -> 0.30 XMR
+        else if (inputAsset === 'USDC_SOL' && outputAsset === 'XMR') out = amt * 3_000n; // 100 USDC -> 0.30 XMR
+        else if (inputAsset === 'USDC_SOL' && outputAsset === 'SOL') out = amt * 10n; // 100 USDC -> 1.0 SOL
+        return {
+          ok: true,
+          venue: 'kraken_public_spot',
+          inputAsset,
+          outputAsset,
+          amountInAtomic: amt,
+          amountOutAtomic: out,
+          route: [inputAsset, outputAsset],
+          legs: [{ venue: 'kraken_public_spot', inputAsset, outputAsset, amountInAtomic: amt.toString(), amountOutAtomic: out.toString() }],
+        };
+      },
+      executeSwap: async ({ inputAsset, outputAsset, amountInAtomic }) => {
+        const amt = BigInt(amountInAtomic);
+        let out = 0n;
+        if (inputAsset === 'XAH' && outputAsset === 'XMR') out = amt * 1500n;
+        else if (inputAsset === 'USDC_SOL' && outputAsset === 'XMR') out = amt * 3_000n;
+        else if (inputAsset === 'USDC_SOL' && outputAsset === 'SOL') out = amt * 10n;
+        executedUpstream.push({ venue: 'kraken_public_spot', inputAsset, outputAsset, inAmt: amt, outAmt: out });
+        // Simulate L1 arrival of sourced XMR/SOL into solver wallet!
+        liveBalances[outputAsset] = (liveBalances[outputAsset] || 0n) + out;
+        if (outputAsset === 'XMR') {
+          xmrSpendableInputs.push(buildTestMoneroInputForWallet(solverXmr, out));
+        }
+        return { ok: true, venue: 'kraken_public_spot', actualOutAtomic: out };
+      },
+    };
+
+    const router = new LiquidityAggregatorRouter({ config, venues: [xahDexStub, spotStub] });
+    const chainStateProvider = new SolverChainStateProvider({ config });
+    chainStateProvider.fetchAssetBalance = async ({ asset }) => liveBalances[asset] ?? 0n;
+    chainStateProvider.fetchTxParams = async ({ chain }) => {
+      if (chain === 'XMR') {
+        assert.ok(xmrSpendableInputs.length > 0, 'XMR inputs must have been sourced before delivery tx build');
+        return { inputs: [xmrSpendableInputs.shift()], feePiconero: 50_000_000n };
+      }
+      return {};
+    };
+
+    const deliveredTxs = [];
+    const deliveryExecutor = new DirectL1DeliveryExecutor({
+      config,
+      wallets: { XMR: solverXmr, SOL: { address: solverSolAddr } },
+      chainStateProvider,
+      broadcasters: {
+        XMR: async (built) => {
+          deliveredTxs.push(built);
+          liveBalances.XMR = liveBalances.XMR > 150_000_000_000n ? liveBalances.XMR - 150_000_000_000n : 0n;
+          return { ok: true, txid: built.txid };
+        },
+      },
+    });
+
+    const submittedActions = [];
+    let openIntents = [{
+      id: 'rfq-double-zero-1',
+      inputAsset: 'EVR',
+      inputChain: 'XAH',
+      outputAsset: 'XMR',
+      destChain: 'XMR',
+      destAddr: traderXmrSub.address,
+      amountIn: '500000000', // 500 EVR -> ~200 XAH -> ~0.299 XMR
+      minAmountOut: '150000000000', // 0.15 XMR
+    }];
+
+    const mockClient = {
+      query: async (q) => (q.type === 'rfq_intents' ? { intents: openIntents } : {}),
+      submit: async (payload) => {
+        submittedActions.push(payload);
+        return { ok: true };
+      },
+    };
+
+    const solver = new SuperDexJitSolver({
+      config,
+      trader: solverId.traderId,
+      secretKeyHex: solverId.secretKeyHex,
+      superdexClient: mockClient,
+      router,
+      deliveryExecutor,
+      wallets: { XMR: solverXmr, SOL: { address: solverSolAddr } },
+      chainStateProvider,
+      autoSourceOnShortfall: true,
+      autoRebalanceAfterFill: true,
+      withdrawSpotToL1: true,
+      deliveryFeeBufferByAsset: { XMR: 50_000_000n },
+      minEdgeBps: 10,
+    });
+
+    // Cycle 1: Solver XMR balance is 0 -> MUST auto-source via 2-leg EVR->XAH->XMR BEFORE delivering RingCT tx!
+    assert.equal(liveBalances.XMR, 0n);
+    const c1 = await solver.runCycle();
+    assert.equal(c1.actions.length, 1);
+    assert.equal(c1.actions[0].status, 'delivery_submitted');
+    assert.ok(c1.actions[0].sourceRes?.ok, 'Expected automatic upstream sourcing on shortfall');
+    assert.equal(c1.actions[0].rebalanceRes, null, 'Must not double-hedge when pre-fill sourceRes already ran');
+    assert.equal(executedUpstream.length, 2); // xrpl_dex:XAH + kraken_public_spot
+    assert.equal(deliveredTxs.length, 1);
+    // Verify the delivered Monero RingCT tx proves payment directly to trader's subaddress!
+    const xmrVerify = xmr.verifyMoneroDirectDelivery({
+      rawTxOrParsed: deliveredTxs[0].rawHex,
+      destAddress: traderXmrSub.address,
+      minAmountPiconero: 150_000_000_000n,
+      txKeyNonceHex: deliveredTxs[0].txKeyNonceHex,
+      intentId: 'rfq-double-zero-1',
+    });
+    assert.equal(xmrVerify.ok, true);
+    assert.equal(xmrVerify.intentBound, true);
+
+    // Cycle 2: Solver now HAS enough XMR float -> delivers directly from float AND executes post-fill autoRebalanceAfterFill!
+    liveBalances.XMR = 500_000_000_000n;
+    xmrSpendableInputs.push(buildTestMoneroInputForWallet(solverXmr, 500_000_000_000n));
+    openIntents = [{
+      ...openIntents[0],
+      id: 'rfq-float-hedge-2',
+    }];
+    const c2 = await solver.runCycle();
+    assert.equal(c2.actions[0].status, 'delivery_submitted');
+    assert.equal(c2.actions[0].sourceRes, null, 'Should deliver directly from float without pre-sourcing');
+    assert.ok(c2.actions[0].rebalanceRes?.ok, 'Should auto-hedge upstream after delivering from float');
+    assert.equal(executedUpstream.length, 4);
+
+    // Cycle 3: Fleet-wide rebalanceInventory() refills deficit XMR & SOL from surplus USDC_SOL
+    liveBalances.XMR = 100_000_000_000n; // below target 400_000_000_000n
+    liveBalances.SOL = 500_000_000n;     // below target 1_500_000_000n
+    const reb = await solver.rebalanceInventory({
+      targetBalancesByAsset: {
+        XMR: '400000000000',
+        SOL: '1500000000',
+      },
+      fundingAssets: ['USDC_SOL'],
+      dryRun: false,
+    });
+    assert.equal(reb.ok, true);
+    assert.equal(reb.rebalances.length, 2);
+    assert.equal(reb.rebalances[0].status, 'executed');
+    assert.equal(reb.rebalances[0].asset, 'XMR');
+    assert.equal(reb.rebalances[1].status, 'executed');
+    assert.equal(reb.rebalances[1].asset, 'SOL');
+    assert.ok(liveBalances.XMR >= 400_000_000_000n);
+    assert.ok(liveBalances.SOL >= 1_500_000_000n);
+  });
+
+  it('routes all 306 asset pairs in browser aggregator (deterministic + live fetch probe) and parses keeper CLI flags', async () => {
+    const prices = {
+      BTC: 45684.38, LTC: 42.13, XMR: 360.89, ZEC: 679.17, DASH: 29.21,
+      SOL: 57.99, ALGO: 0.056, NEAR: 0.99,
+      ADA: 0.25, XRP: 1.41, XAH: 0.0155, XLM: 0.163, EVR: 0.1364,
+      RLUSD: 1.0, USDC_SOL: 1.0, EURC_SOL: 1.09, USDC_XLM: 1.0, USDC_ALGO: 1.0,
+    };
+    const assets = Object.keys(prices);
+    const getUsdPrice = (a) => prices[a];
+    const getDecimals = (a) => BASE_CONFIG.assets[a]?.decimals ?? 6;
+
+    // 1. All 18 x 17 = 306 directed pairs succeed deterministically with pure BigInt
+    let pairCount = 0;
+    for (const a of assets) {
+      for (const b of assets) {
+        if (a === b) continue;
+        pairCount++;
+        const scaleA = 10n ** BigInt(getDecimals(a));
+        const amtIn = a === 'BTC' ? scaleA : 1000n * scaleA;
+        const res = browserAgg.quoteDeterministicMatrix({
+          inputAsset: a,
+          outputAsset: b,
+          amountInAtomic: amtIn,
+          getUsdPrice,
+          getDecimals,
+        });
+        assert.equal(res.ok, true, `Expected deterministic quote for ${a} -> ${b}`);
+        assert.ok(res.best.netSolverOutAtomic > 0n, `Zero output for ${a} -> ${b}`);
+      }
+    }
+    assert.equal(pairCount, 306);
+
+    const qEvrZec = browserAgg.quoteDeterministicMatrix({
+      inputAsset: 'EVR',
+      outputAsset: 'ZEC',
+      amountInAtomic: 5_000_000_000n,
+      getUsdPrice,
+      getDecimals,
+    });
+    assert.equal(qEvrZec.ok, true);
+    assert.ok(qEvrZec.best.netSolverOutAtomic > 0n);
+
+    const qEvrDash = browserAgg.quoteDeterministicMatrix({
+      inputAsset: 'EVR',
+      outputAsset: 'DASH',
+      amountInAtomic: 5_000_000_000n,
+      getUsdPrice,
+      getDecimals,
+    });
+    assert.equal(qEvrDash.ok, true);
+    assert.ok(qEvrDash.best.netSolverOutAtomic > 0n);
+
+    // 2. Verify realistic 2-leg winners & multi-venue competition
+    const qEvrXmr = browserAgg.quoteDeterministicMatrix({
+      inputAsset: 'EVR',
+      outputAsset: 'XMR',
+      amountInAtomic: 5_000_000_000n, // 5000 EVR
+      getUsdPrice,
+      getDecimals,
+    });
+    assert.deepEqual(qEvrXmr.best.route, ['EVR', 'XAH', 'XMR']);
+    assert.equal(qEvrXmr.best.venue, 'xrpl_dex:XAH+kraken_public_spot');
+    assert.ok(qEvrXmr.candidates.length >= 2);
+
+    const qBtcEurc = browserAgg.quoteDeterministicMatrix({
+      inputAsset: 'BTC',
+      outputAsset: 'EURC_SOL',
+      amountInAtomic: 100_000_000n, // 1 BTC
+      getUsdPrice,
+      getDecimals,
+    });
+    assert.deepEqual(qBtcEurc.best.route, ['BTC', 'SOL', 'EURC_SOL']);
+    assert.equal(qBtcEurc.best.venue, 'thorchain_maya+solana_jupiter');
+    assert.ok(qBtcEurc.candidates.length >= 2);
+
+    const qSolUsdc = browserAgg.quoteDeterministicMatrix({
+      inputAsset: 'SOL',
+      outputAsset: 'USDC_SOL',
+      amountInAtomic: 10_000_000_000n, // 10 SOL
+      getUsdPrice,
+      getDecimals,
+    });
+    assert.equal(qSolUsdc.best.venue, 'solana_jupiter');
+    assert.equal(qSolUsdc.best.hopsCount, 1);
+
+    // 3. Verify opt-in quoteLiveMatrix with mocked fetchImpl (including one failing endpoint!)
+    const mockFetch = async (url) => {
+      if (url.includes('thorchain/quote/swap')) {
+        return { ok: true, json: async () => ({ expected_amount_out: '80000000000' }) }; // 800 SOL in 1e8
+      }
+      if (url.includes('jup.ag/swap/v1/quote')) {
+        return { ok: true, json: async () => ({ outAmount: '42000000000' }) }; // 42,000 EURC_SOL
+      }
+      if (url.includes('api.kraken.com')) {
+        return { ok: false, status: 503, json: async () => ({}) }; // simulate transient outage
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    };
+    const liveRes = await browserAgg.quoteLiveMatrix({
+      inputAsset: 'BTC',
+      outputAsset: 'EURC_SOL',
+      amountInAtomic: 100_000_000n,
+      getDecimals,
+      fetchImpl: mockFetch,
+      timeoutMs: 2000,
+    });
+    assert.equal(liveRes.ok, true);
+    assert.deepEqual(liveRes.best.route, ['BTC', 'SOL', 'EURC_SOL']);
+    assert.equal(liveRes.best.venue, 'thorchain_maya+solana_jupiter');
+    assert.ok(liveRes.best.netSolverOutAtomic > 40_000_000_000n);
+
+    // 4. Verify scripts/run-keeper.js CLI parser & env-backed private client wiring
+    const parsed = runKeeperCli.parseCli([
+      '--solve-rfq',
+      '--wallets', 'wallets.json',
+      '--auto-source',
+      '--auto-rebalance',
+      '--withdraw-spot',
+      '--poll-upstream',
+      '--rebalance-targets', '{"XMR":"500000000000"}',
+    ]);
+    assert.equal(parsed.solveRfq, true);
+    assert.equal(parsed.walletsFile, 'wallets.json');
+    assert.equal(parsed.autoSource, true);
+    assert.equal(parsed.autoRebalance, true);
+    assert.equal(parsed.withdrawSpot, true);
+    assert.equal(parsed.pollUpstream, true);
+    assert.equal(parsed.rebalanceTargets, '{"XMR":"500000000000"}');
+
+    const envRouter = runKeeperCli.buildDefaultAggregatorRouter(BASE_CONFIG, {
+      env: {
+        KRAKEN_API_KEY: 'k-key',
+        KRAKEN_API_SECRET: Buffer.from('k-sec').toString('base64'),
+        BITRUE_API_KEY: 'b-key',
+        BITRUE_API_SECRET: 'b-sec',
+      },
+    });
+    const spotV = envRouter.getVenue('kraken_public_spot');
+    assert.ok(spotV.krakenClient instanceof KrakenSpotPrivateClient);
+    assert.ok(spotV.bitrueClient instanceof BitrueSpotPrivateClient);
+  });
+
+  it('validates Zcash (ZIP-243 v4 BLAKE2b-256 + t1/t3/tex1/u1) & Dash (ECDSA P2PKH) direct L1 delivery, GitHub operator update notifications, and delayed-withdrawal regression', async () => {
+    // 1. Zcash address validation (t1, t3, ZIP-320 tex1, ZIP-316 u1, bad checksum rejected)
+    const zecSolverWallet = zcashDash.deriveZcashTransparentWallet(Buffer.alloc(32, 0x71), { network: 'mainnet' });
+    const zecDestWallet = zcashDash.deriveZcashTransparentWallet(Buffer.alloc(32, 0x72), { network: 'mainnet' });
+    const zecT3 = zcashDash.encodeBase58Check(Buffer.from([0x1c, 0xbd]), Buffer.alloc(20, 0x22));
+    const zecTex1 = zcashDash.encodeBech32Generic('tex', Buffer.alloc(20, 0x33), 'bech32');
+    const zecU1 = zcashDash.encodeBech32Generic('u', Buffer.alloc(48, 0x44), 'bech32m');
+
+    assert.equal(zcashDash.isValidZcashAddress(zecSolverWallet.address), true);
+    assert.equal(zcashDash.isValidZcashAddress(zecDestWallet.address), true);
+    assert.equal(zcashDash.isValidZcashAddress(zecT3), true);
+    assert.equal(zcashDash.isValidZcashAddress(zecTex1), true);
+    assert.equal(zcashDash.isValidZcashAddress(zecU1), true);
+    assert.equal(isValidChainAddress('ZEC', zecDestWallet.address), true);
+    assert.equal(zcashDash.isValidZcashAddress(zecDestWallet.address.slice(0, -1) + (zecDestWallet.address.endsWith('1') ? '2' : '1')), false);
+
+    // 2. Dash address validation (X... P2PKH, 7... P2SH, bad checksum rejected)
+    const dashSolverWallet = zcashDash.deriveDashSingleKeyWallet(Buffer.alloc(32, 0x73), { network: 'mainnet' });
+    const dashDestWallet = zcashDash.deriveDashSingleKeyWallet(Buffer.alloc(32, 0x74), { network: 'mainnet' });
+    const dashP2sh = zcashDash.encodeBase58Check(Buffer.from([0x10]), Buffer.alloc(20, 0x55));
+
+    assert.equal(dashSolverWallet.address.startsWith('X'), true);
+    assert.equal(zcashDash.isValidDashAddress(dashSolverWallet.address), true);
+    assert.equal(zcashDash.isValidDashAddress(dashP2sh), true);
+    assert.equal(isValidChainAddress('DASH', dashDestWallet.address), true);
+    assert.equal(zcashDash.isValidDashAddress(dashDestWallet.address.slice(0, -1) + (dashDestWallet.address.endsWith('1') ? '2' : '1')), false);
+
+    // 3. DirectL1DeliveryExecutor + ZcashDashRpcAdapter.verifyDirectDelivery for ZEC & DASH (plus tamper rejection)
+    const zecTxs = new Map();
+    const dashTxs = new Map();
+    const zecServer = await startJsonHttpServer(({ json }) => {
+      if (json?.method === 'sendrawtransaction') {
+        const rawHex = String(json.params[0]);
+        const parsed = zcashDash.parseRawZcashTransparentTx(rawHex);
+        zecTxs.set(parsed.txid, { hex: rawHex, confirmations: 8 });
+        return { json: { result: parsed.txid, error: null } };
+      }
+      if (json?.method === 'getrawtransaction') {
+        const rec = zecTxs.get(String(json.params[0]).toLowerCase());
+        return rec ? { json: { result: rec, error: null } } : { json: { result: null, error: { message: 'not found' } } };
+      }
+      return { json: { result: null } };
+    });
+    const dashServer = await startJsonHttpServer(({ json }) => {
+      if (json?.method === 'sendrawtransaction') {
+        const rawHex = String(json.params[0]);
+        const parsed = btc.parseRawBitcoinTx(rawHex);
+        dashTxs.set(parsed.txid, { hex: rawHex, confirmations: 4 });
+        return { json: { result: parsed.txid, error: null } };
+      }
+      if (json?.method === 'getrawtransaction') {
+        const rec = dashTxs.get(String(json.params[0]).toLowerCase());
+        return rec ? { json: { result: rec, error: null } } : { json: { result: null, error: { message: 'not found' } } };
+      }
+      return { json: { result: null } };
+    });
+
+    // 4. Local mock GitHub API + webhook HTTP server for scripts/superdex.js checkGithubUpdate
+    const localSha = superdexCli.readLocalGitSha(path.join(__dirname, '..'));
+    let mockRemoteSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const webhookPayloads = [];
+    const ghServer = await startJsonHttpServer(({ url, method, json }) => {
+      if (method === 'POST' && url === '/webhook') {
+        webhookPayloads.push(json);
+        return { json: { ok: true } };
+      }
+      if (url.includes('/commits/main')) {
+        return {
+          json: {
+            sha: mockRemoteSha,
+            commit: {
+              message: 'feat: ZEC + DASH + one-command launcher',
+              committer: { date: '2026-12-19T05:00:00Z' },
+            },
+          },
+        };
+      }
+      if (url.includes('/releases/latest')) {
+        return {
+          json: {
+            tag_name: 'v1.4.0',
+            html_url: 'https://github.com/XRPLNick/superdex/releases/tag/v1.4.0',
+          },
+        };
+      }
+      return { status: 404, json: {} };
+    });
+
+    try {
+      const zecAdapter = new ZcashDashRpcAdapter({ chain: 'ZEC', rpcUrl: zecServer.url });
+      const dashAdapter = new ZcashDashRpcAdapter({ chain: 'DASH', rpcUrl: dashServer.url });
+      const executor = new DirectL1DeliveryExecutor({
+        config: BASE_CONFIG,
+        wallets: { ZEC: zecSolverWallet, DASH: dashSolverWallet },
+        broadcasters: { ZEC: zecAdapter, DASH: dashAdapter },
+      });
+
+      const zecIntentId = 'rfq-zec-1';
+      const zecDelivered = await executor.deliver({
+        intentId: zecIntentId,
+        outputAsset: 'ZEC',
+        destChain: 'ZEC',
+        destAddr: zecDestWallet.address,
+        amountAtomic: 150_000_000n, // 1.5 ZEC
+        txParams: {
+          utxos: [{ txid: 'aa'.repeat(32), vout: 0, valueSats: 200_000_000n, scriptPubKey: zecSolverWallet.scriptPubKeyHex }],
+          feeSats: 10_000n,
+        },
+      });
+      assert.equal(zecDelivered.broadcastRes.ok, true);
+      const parsedZec = zcashDash.parseRawZcashTransparentTx(zecDelivered.rawHex);
+      assert.equal(parsedZec.isOverwintered, true);
+      assert.equal(parsedZec.version, 4);
+      assert.equal(parsedZec.opReturns[0].toString('utf8'), buildRfqFillMemo(zecIntentId));
+
+      const zecVerifyOk = await zecAdapter.verifyDirectDelivery({
+        id: zecIntentId,
+        destChain: 'ZEC',
+        outputAsset: 'ZEC',
+        destAddr: zecDestWallet.address,
+        promisedAmountOut: '150000000',
+        deliveryClaim: { txid: zecDelivered.txid },
+      }, BASE_CONFIG);
+      assert.equal(zecVerifyOk?.verified, true);
+      assert.equal(zecVerifyOk.amountAtomic, '150000000');
+
+      // Tamper rejection: wrong intent memo or inflated promised amount must fail
+      const zecWrongMemo = await zecAdapter.verifyDirectDelivery({
+        id: 'rfq-zec-wrong',
+        destChain: 'ZEC',
+        outputAsset: 'ZEC',
+        destAddr: zecDestWallet.address,
+        promisedAmountOut: '150000000',
+        deliveryClaim: { txid: zecDelivered.txid },
+      }, BASE_CONFIG);
+      assert.equal(zecWrongMemo, null);
+      const zecShortAmt = await zecAdapter.verifyDirectDelivery({
+        id: zecIntentId,
+        destChain: 'ZEC',
+        outputAsset: 'ZEC',
+        destAddr: zecDestWallet.address,
+        promisedAmountOut: '160000000',
+        deliveryClaim: { txid: zecDelivered.txid },
+      }, BASE_CONFIG);
+      assert.equal(zecShortAmt, null);
+
+      const dashIntentId = 'rfq-dash-1';
+      const dashDelivered = await executor.deliver({
+        intentId: dashIntentId,
+        outputAsset: 'DASH',
+        destChain: 'DASH',
+        destAddr: dashDestWallet.address,
+        amountAtomic: 500_000_000n, // 5 DASH
+        txParams: {
+          utxos: [{ txid: 'bb'.repeat(32), vout: 1, valueSats: 800_000_000n, scriptPubKey: dashSolverWallet.scriptPubKeyHex }],
+          feeSats: 1_000n,
+        },
+      });
+      assert.equal(dashDelivered.broadcastRes.ok, true);
+      const parsedDash = btc.parseRawBitcoinTx(dashDelivered.rawHex);
+      assert.equal(parsedDash.opReturns[0].toString('utf8'), buildRfqFillMemo(dashIntentId));
+
+      const dashVerifyOk = await dashAdapter.verifyDirectDelivery({
+        id: dashIntentId,
+        destChain: 'DASH',
+        outputAsset: 'DASH',
+        destAddr: dashDestWallet.address,
+        promisedAmountOut: '500000000',
+        deliveryClaim: { txid: dashDelivered.txid },
+      }, BASE_CONFIG);
+      assert.equal(dashVerifyOk?.verified, true);
+      assert.equal(dashVerifyOk.amountAtomic, '500000000');
+
+      const dashWrongMemo = await dashAdapter.verifyDirectDelivery({
+        id: 'rfq-dash-tampered',
+        destChain: 'DASH',
+        outputAsset: 'DASH',
+        destAddr: dashDestWallet.address,
+        promisedAmountOut: '500000000',
+        deliveryClaim: { txid: dashDelivered.txid },
+      }, BASE_CONFIG);
+      assert.equal(dashWrongMemo, null);
+
+      // Verify GitHub update check detects update + delivers webhook alert
+      const upd1 = await superdexCli.checkGithubUpdate({
+        rootDir: path.join(__dirname, '..'),
+        repo: 'XRPLNick/superdex',
+        branch: 'main',
+        apiBase: ghServer.url,
+        webhook: `${ghServer.url}/webhook`,
+      });
+      assert.equal(upd1.upToDate, false);
+      assert.equal(upd1.remoteSha, mockRemoteSha);
+      assert.equal(upd1.latestRelease?.tagName, 'v1.4.0');
+      assert.equal(upd1.webhookDelivered, true);
+      assert.equal(webhookPayloads.length, 1);
+
+      // Matching local SHA reports upToDate: true
+      if (localSha) {
+        mockRemoteSha = localSha;
+        const upd2 = await superdexCli.checkGithubUpdate({
+          rootDir: path.join(__dirname, '..'),
+          repo: 'XRPLNick/superdex',
+          branch: 'main',
+          apiBase: ghServer.url,
+        });
+        assert.equal(upd2.upToDate, true);
+      }
+
+      // 5. Regression test: deferred UTXO/enote withdrawal in processRound must NOT infinite-loop or duplicate entries
+      const xmrWallet = xmr.generateMoneroStandardWallet({ seed32: Buffer.alloc(32, 0x79), network: 'mainnet' });
+      const regState = createInitialState(BASE_CONFIG, {
+        vaultAddresses: { XMR: xmrWallet.address },
+      });
+      regState.vaultTotals.XMR = '5000000000000';
+      regState.delayedWithdrawals.push({
+        id: 'delay-xmr-reg-1',
+        asset: 'XMR',
+        destChain: 'XMR',
+        destAddr: xmrWallet.address,
+        amount: '1000000000000', // no available xmrOutputs in vault -> selectXmrOutputsForPayout fails
+        reason: 'insufficient_xmr_outputs',
+        trader: 'trader-reg',
+        queuedAtMs: 1_797_660_000_000,
+      });
+      const rReg1 = processRound(regState, BASE_CONFIG, {
+        lclSeqNo: 2,
+        timestampMs: 1_797_660_004_000,
+        observations: [],
+        userInputs: [],
+      });
+      assert.equal(rReg1.state.delayedWithdrawals.length, 1);
+      assert.equal(rReg1.state.delayedWithdrawals[0].id, 'delay-xmr-reg-1');
+
+      const rReg2 = processRound(rReg1.state, BASE_CONFIG, {
+        lclSeqNo: 3,
+        timestampMs: 1_797_660_008_000,
+        observations: [],
+        userInputs: [],
+      });
+      assert.equal(rReg2.state.delayedWithdrawals.length, 1);
+      assert.equal(rReg2.state.delayedWithdrawals[0].id, 'delay-xmr-reg-1');
+    } finally {
+      await Promise.all([zecServer.close(), dashServer.close(), ghServer.close()]);
+    }
+  });
+
+  it('supports atomic Xahau Remit (XLS-55d) wallet activation, +ACT memos, solver Remit delivery & verifyDirectDelivery', async () => {
+    const { parseSuperDexMemo, buildRfqFillMemo } = require('../src/core/vaults');
+    const { buildRfqMemo, buildSwapMemo } = require('../sdk/superdex-client');
+    const browserAgg = require('../sdk/aggregator-browser');
+
+    const destAddr = 'rav1YoqiMGQhhSKAKDEPoqbDHkNoFYNJPL';
+    const evrIssuer = BASE_CONFIG.assets.EVR.issuer;
+
+    // 1. +ACT memo round-trip & non-XAH rejection
+    const rfqMemo = buildRfqMemo({
+      outputAsset: 'EVR',
+      destChain: 'XAH',
+      destAddr,
+      minOutAtomic: '500000',
+      activateXahAccount: true,
+    });
+    assert.ok(rfqMemo.includes(':EVR+ACT:XAH:'));
+    const parsedRfq = parseSuperDexMemo(rfqMemo);
+    assert.equal(parsedRfq.action, 'RFQ');
+    assert.equal(parsedRfq.outAsset, 'EVR');
+    assert.equal(parsedRfq.activateXahAccount, true);
+
+    const swapMemo = buildSwapMemo({
+      outputAsset: 'EVR',
+      destChain: 'XAH',
+      destAddr,
+      minOutAtomic: '500000',
+      activateXahAccount: true,
+    });
+    assert.ok(swapMemo.includes(':EVR+ACT:XAH:'));
+    const parsedSwap = parseSuperDexMemo(swapMemo);
+    assert.equal(parsedSwap.action, 'SWAP');
+    assert.equal(parsedSwap.outAsset, 'EVR');
+    assert.equal(parsedSwap.activateXahAccount, true);
+
+    // +ACT must be rejected on non-XAH chains
+    assert.equal(parseSuperDexMemo(`SDEX1:RFQ:XRP+ACT:XRP:${destAddr}:1000`), null);
+    assert.throws(() => buildRfqMemo({ outputAsset: 'XRP', destChain: 'XRP', destAddr, minOutAtomic: '1000', activateXahAccount: true }));
+
+    // 2. Xahau Remit (XLS-55d) codec + DirectL1DeliveryExecutor + XrplRpcAdapter.verifyDirectDelivery
+    const seed = txCodecs.encodeXrplEd25519Seed(Buffer.alloc(16, 0x44));
+    const kp = txCodecs.deriveXrplKeypairFromSecret(seed);
+    const exec = new DirectL1DeliveryExecutor({
+      config: BASE_CONFIG,
+      wallets: { XAH: { address: kp.account, seed } },
+    });
+    const intentId = 'rfq-remit-test-1';
+    const built = exec.buildSignedDeliveryTx({
+      intentId,
+      outputAsset: 'EVR',
+      destChain: 'XAH',
+      destAddr,
+      amountAtomic: 1_250_000n,
+      activateXahAccount: true,
+      txParams: { sequence: 7, starterXahDrops: '1500000', feeDrops: '205000', networkId: 21337 },
+    });
+    assert.equal(built.txType, 'Remit');
+    assert.equal(built.txid.length, 64);
+    assert.ok(built.rawHex.length > 200);
+
+    // Verify extractDeliveredAmount + XrplRpcAdapter.verifyDirectDelivery on multi-asset Remit [XAH, EVR]
+    const mockRemitTx = txCodecs.buildXahauRemit({
+      account: kp.account,
+      destination: destAddr,
+      amounts: ['1500000', { currency: 'EVR', issuer: evrIssuer, value: '1.25' }],
+      feeDrops: '205000',
+      sequence: 7,
+      networkId: 21337,
+      memoText: buildRfqFillMemo(intentId),
+    });
+    const xahServer = await startJsonHttpServer(({ json }) => {
+      if (json?.method === 'tx') {
+        return {
+          json: {
+            result: {
+              validated: true,
+              tx_json: mockRemitTx,
+              meta: { TransactionResult: 'tesSUCCESS' },
+            },
+          },
+        };
+      }
+      return { json: { result: { status: 'error' } } };
+    });
+    try {
+      const adapter = new XrplRpcAdapter({ chain: 'XAH', rpcUrl: xahServer.url, vaultAccount: kp.account, config: BASE_CONFIG });
+      const v = await adapter.verifyDirectDelivery({
+        id: intentId,
+        outputAsset: 'EVR',
+        destChain: 'XAH',
+        destAddr,
+        promisedAmountOut: '1250000',
+        minAmountOut: '1200000',
+        deliveryClaim: { txid: built.txid, vout: 0 },
+      }, BASE_CONFIG);
+      assert.equal(v?.verified, true);
+      assert.equal(v?.amountAtomic, '1250000');
+
+      // Wrong issuer must fail verification
+      const badIssuer = await adapter.verifyDirectDelivery({
+        id: intentId,
+        outputAsset: 'RLUSD',
+        destChain: 'XAH',
+        destAddr,
+        promisedAmountOut: '100',
+        minAmountOut: '100',
+        deliveryClaim: { txid: built.txid, vout: 0 },
+      }, BASE_CONFIG);
+      assert.equal(badIssuer, null);
+    } finally {
+      await xahServer.close();
+    }
+
+    // 3. Browser aggregator Xahau activation bundle math
+    const aggRes = browserAgg.quoteDeterministicMatrix({
+      inputAsset: 'XMR',
+      outputAsset: 'EVR',
+      amountInAtomic: 100_000_000_000n, // 0.10 XMR (~$36 -> ~260 EVR, covers 1.70 XAH activation easily)
+      getUsdPrice: (a) => ({ XMR: 360, EVR: 0.14, XAH: 0.032, RLUSD: 1, XRP: 0.77, BTC: 45000, SOL: 58, USDC_SOL: 1 }[a] || 1),
+      activateXahWallet: true,
+    });
+    assert.equal(aggRes.ok, true);
+    assert.equal(aggRes.xahActivationBundle?.enabled, true);
+    assert.equal(aggRes.xahActivationBundle?.protocol, 'XLS-55d Remit');
+    assert.equal(aggRes.xahActivationBundle?.totalXah, '1.70');
+    assert.equal(aggRes.xahActivationBundle?.coversActivation, true);
+    assert.ok(BigInt(aggRes.xahActivationBundle.netEvrAfterActivationAtomic) > 0n);
+  });
+
+  it('executes web/superdex-browser.js in a Buffer-free VM (Xahau Remit, Monero RingCT v2 & HotPocket 0.6.x handshake)', async () => {
+    const vm = require('vm');
+    const { buildWebBundle } = require('../scripts/build-web');
+    const built = buildWebBundle({ rootDir: path.join(__dirname, '..') });
+    const bundleCode = fs.readFileSync(built.outFile, 'utf8');
+
+    const ctx = vm.createContext({
+      TextEncoder,
+      TextDecoder,
+      Uint8Array,
+      ArrayBuffer,
+      DataView,
+      BigInt,
+      Math,
+      Number,
+      String,
+      Boolean,
+      Object,
+      Array,
+      Map,
+      Set,
+      RegExp,
+      Error,
+      RangeError,
+      TypeError,
+      JSON,
+      Promise,
+      Date,
+      setTimeout,
+      clearTimeout,
+      crypto: { getRandomValues: (arr) => crypto.randomFillSync(arr) },
+      Buffer: undefined,
+    });
+    vm.runInContext(bundleCode, ctx);
+    const sdk = ctx.SuperDexSDK;
+
+    // 1. Xahau Payment & Remit signing without Node Buffer
+    const seed = sdk.txCodecs.encodeXrplEd25519Seed();
+    const kp = sdk.txCodecs.deriveXrplKeypairFromSecret(seed);
+    const remitTx = sdk.txCodecs.buildXahauRemit({
+      account: kp.account,
+      destination: 'rav1YoqiMGQhhSKAKDEPoqbDHkNoFYNJPL',
+      amounts: ['100', { currency: 'EVR', issuer: BASE_CONFIG.assets.EVR.issuer, value: '0.000512' }],
+      feeDrops: '50',
+      sequence: 2,
+      networkId: 21337,
+      memoText: 'SDEX1:FILL:rfq-vm-1',
+    });
+    const signedRemit = sdk.txCodecs.signXrplSingleSigAny(remitTx, seed);
+    assert.equal(signedRemit.tx.TransactionType, 'Remit');
+    assert.equal(signedRemit.txHash.length, 64);
+
+    // 2. Monero 16-member RingCT v2 + Bulletproofs+ signing inside Buffer-free VM, verified by Node monero verifier
+    const xmrW = xmr.generateMoneroStandardWallet({ seed32: Buffer.alloc(32, 0x51), network: 'mainnet' });
+    const xmrDest = xmr.generateMoneroStandardWallet({ seed32: Buffer.alloc(32, 0x52), network: 'mainnet' });
+    const testInp = buildTestMoneroInputForWallet(xmrW, 2_000_000_000n);
+    const sortedRing = [...testInp.ring].sort((a, b) => (BigInt(a.globalIndex) < BigInt(b.globalIndex) ? -1 : 1));
+    const signedXmr = sdk.monero.signSingleKeyMoneroRingCtTx({
+      inputs: [{ ...testInp, ring: sortedRing }],
+      outputs: [
+        { address: xmrDest.address, amountPiconero: 500_000_000n, isChange: false },
+        { address: xmrW.address, amountPiconero: 1_440_000_000n, isChange: true },
+      ],
+      feePiconero: 60_000_000n,
+      spendPrivKey: xmrW.spendPrivHex,
+      viewPrivKey: xmrW.viewPrivHex,
+      network: 'mainnet',
+    });
+    assert.equal(signedXmr.txid.length, 64);
+    const verified = xmr.verifyMoneroRingCtTx({ rawTxOrParsed: signedXmr.rawHex, inputRings: [sortedRing] });
+    assert.equal(verified.ok, true, `Browser VM RingCT v2 failed verification: ${verified.error}`);
+
+    // 3. HotPocket 0.6.x Ed25519 WebSocket handshake (read + consensus write)
+    const srvPriv = Buffer.alloc(32, 0x99);
+    const srvPub = Buffer.from(ed25519.getPublicKey(Uint8Array.from(srvPriv)));
+    const srvPubHp = `ed${srvPub.toString('hex')}`;
+
+    class MockHpWebSocket {
+      constructor(url) {
+        this.url = url;
+        this.challenge = 'hp_chal_test_0001';
+        this.contractId = 'cid-1';
+        this.contractVersion = '0.1';
+        setTimeout(() => {
+          if (this.onmessage) {
+            this.onmessage({
+              data: new TextEncoder().encode(JSON.stringify({
+                type: 'user_challenge',
+                hp_version: '0.6.5',
+                contract_id: this.contractId,
+                contract_version: this.contractVersion,
+                challenge: this.challenge,
+              })),
+            });
+          }
+        }, 5);
+      }
+      send(raw) {
+        const text = typeof raw === 'string' ? raw : new TextDecoder().decode(raw);
+        const m = JSON.parse(text);
+        if (m.type === 'user_challenge_response') {
+          const clientPub = Buffer.from(String(m.pubkey).slice(2), 'hex');
+          assert.equal(ed25519.verify(Buffer.from(m.sig, 'hex'), Buffer.from(this.challenge, 'utf8'), clientPub), true);
+          const srvSig = Buffer.from(ed25519.sign(Buffer.from(m.server_challenge + this.contractId + this.contractVersion, 'utf8'), srvPriv)).toString('hex');
+          setTimeout(() => this.onmessage({
+            data: new TextEncoder().encode(JSON.stringify({
+              type: 'server_challenge_response',
+              pubkey: srvPubHp,
+              sig: srvSig,
+              unl: [srvPubHp],
+            })),
+          }), 5);
+        } else if (m.type === 'contract_read_request') {
+          setTimeout(() => this.onmessage({
+            data: new TextEncoder().encode(JSON.stringify({
+              type: 'contract_read_response',
+              reply_for: m.id,
+              content: JSON.stringify({ ok: true, type: 'status', lastRound: 42 }),
+            })),
+          }), 5);
+        } else if (m.type === 'lcl') {
+          setTimeout(() => this.onmessage({
+            data: new TextEncoder().encode(JSON.stringify({ type: 'lcl_response', ledger_seq_no: 42 })),
+          }), 5);
+        } else if (m.type === 'contract_input') {
+          setTimeout(() => this.onmessage({
+            data: new TextEncoder().encode(JSON.stringify({
+              type: 'contract_output',
+              ledger_seq_no: 43,
+              outputs: [JSON.stringify({ ok: true, outputs: [{ type: 'deposit_intent_registered', chain: 'XMR', depositAddress: '8MockSubaddr', subaddrMinor: 1 }] })],
+            })),
+          }), 5);
+        }
+      }
+      close() {}
+    }
+
+    const qClient = new sdk.client.SuperDexQuorumClient({
+      endpoints: ['wss://mock-hp-node:8081'],
+      quorumThreshold: 1,
+      timeoutMs: 3000,
+      WebSocketImpl: MockHpWebSocket,
+    });
+    const readRes = await qClient.queryReadQuorum({ type: 'status' });
+    assert.equal(readRes.ok, true);
+    assert.equal(readRes.value.lastRound, 42);
+
+    const id = sdk.client.generateTraderIdentity();
+    const writeRes = await qClient.submitSignedAction({ action: 'register_deposit_intent', chain: 'XMR', memo: 'SDEX1:CREDIT:t1', nonce: 1 }, id.secretKeyHex);
+    assert.equal(writeRes.ok, true);
+    assert.equal(writeRes.accepted[0].response.outputs[0].depositAddress, '8MockSubaddr');
+  });
+
+  it('serves all-in-one Evernode web daemon with strict SHA-256 /operator auth gate and zero secret leakage', async () => {
+    const { createSashimonoWebServer, sha256Hex } = require('../deploy/sashimono-web-daemon');
+    const { buildSashimonoBundle } = require('../deploy/testnet/sashimono-bundle');
+
+    const opToken = crypto.randomBytes(32).toString('hex');
+    const opTokenSha = sha256Hex(opToken);
+    const rootDir = path.join(__dirname, '..');
+
+    const srv = createSashimonoWebServer({
+      webDir: path.join(rootDir, 'web'),
+      operatorTokenSha256: opTokenSha,
+      clusterWebMeta: {
+        version: '0.1.0',
+        commitSha: '1111111111111111111111111111111111111111',
+        repo: 'XRPLNick/superdex',
+        branch: 'main',
+        mode: 'evernode',
+        clusterId: 'superdex-test-web',
+        quorumThreshold: 2,
+        endpoints: ['wss://v1.example:8081', 'wss://v2.example:8081'],
+        operatorTokenSha256: opTokenSha,
+        operatorToken: opToken, // must NEVER leak on /superdex-meta.json!
+      },
+    });
+    const { port } = await srv.listen(0, '127.0.0.1');
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      // 1. Public index.html -> 200
+      const idx = await httpRequest(`${base}/`, { method: 'GET' });
+      assert.equal(idx.statusCode, 200);
+      assert.ok(idx.text.includes('SuperDex'));
+
+      // 2. /superdex-meta.json -> 200, ZERO operatorToken or operatorTokenSha256 leakage
+      const meta = await httpRequest(`${base}/superdex-meta.json`, { method: 'GET' });
+      assert.equal(meta.statusCode, 200);
+      assert.equal(meta.text.includes(opToken), false);
+      assert.equal(meta.text.includes(opTokenSha), false);
+      const metaObj = JSON.parse(meta.text);
+      assert.equal(metaObj.endpoints.length, 2);
+
+      // 3. /operator & /api/operator/overview unauthenticated -> 401
+      const unauthOp = await httpRequest(`${base}/operator`, { method: 'GET' });
+      assert.equal(unauthOp.statusCode, 401);
+      const unauthApi = await httpRequest(`${base}/api/operator/overview`, { method: 'GET' });
+      assert.equal(unauthApi.statusCode, 401);
+
+      // 4. /operator?token=<valid> -> 302 redirect + HttpOnly; SameSite=Strict cookie
+      const loginRes = await new Promise((resolve, reject) => {
+        http.get(`${base}/operator?token=${opToken}`, (r) => {
+          r.resume();
+          resolve({ statusCode: r.statusCode, headers: r.headers });
+        }).on('error', reject);
+      });
+      assert.equal(loginRes.statusCode, 302);
+      assert.equal(loginRes.headers.location, '/operator');
+      const setCookie = Array.isArray(loginRes.headers['set-cookie'])
+        ? loginRes.headers['set-cookie'].join('; ')
+        : String(loginRes.headers['set-cookie'] || '');
+      assert.ok(setCookie.includes('HttpOnly'));
+      assert.ok(setCookie.includes('SameSite=Strict'));
+      const cookiePair = setCookie.split(';')[0];
+
+      // 5. Authenticated /operator & /api/operator/overview -> 200
+      const authedOp = await httpRequest(`${base}/operator`, { method: 'GET', headers: { Cookie: cookiePair } });
+      assert.equal(authedOp.statusCode, 200);
+      assert.ok(authedOp.text.includes('SuperDex Private Operator Dashboard'));
+
+      const authedApi = await httpRequest(`${base}/api/operator/overview`, { method: 'GET', headers: { Cookie: cookiePair } });
+      assert.equal(authedApi.statusCode, 200);
+      const overview = JSON.parse(authedApi.text);
+      assert.equal(overview.ok, true);
+      assert.equal(overview.clusterId, 'superdex-test-web');
+
+      // 6. All-in-one Sashimono bundle packs .superdex-web/** and strips plaintext operatorToken
+      const tmpOut = path.join(os.tmpdir(), `sdex-web-zip-${Date.now()}`);
+      const z = buildSashimonoBundle({
+        rootDir,
+        outDir: tmpOut,
+        outZipPath: path.join(tmpOut, 'bundle.zip'),
+        includeWebTerminal: true,
+        clusterWebMeta: { clusterId: 'superdex-test-web', operatorTokenSha256: opTokenSha, operatorToken: opToken },
+      });
+      assert.ok(z.zipBuffer.includes(Buffer.from('.superdex-web/sashimono-web-daemon.js')));
+      assert.ok(z.zipBuffer.includes(Buffer.from('.superdex-web/web/operator.html')));
+      assert.equal(z.zipBuffer.includes(Buffer.from(opToken)), false);
+      fs.rmSync(tmpOut, { recursive: true, force: true });
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it('generates ISO/IEC 18004 SVG QR codes (v1..v12) offline and resolves generalized solver wallets + xahaud Remit defaults', () => {
+    const qrMod = require('../sdk/qrcode-svg');
+    const { resolveSolverWallets } = require('../sdk/keeper');
+
+    // 1. Short payload -> Version 1 (21x21)
+    const m1 = qrMod.encodeQrMatrix('r43QTXAFEkZM5vo72yTm6iA2i1ENMg26DH');
+    assert.ok(m1.version >= 2 && m1.size === m1.version * 4 + 17);
+    // Verify all three 7x7 finder corners (top-left, top-right, bottom-left center dark)
+    assert.equal(m1.modules[3][3], 1);
+    assert.equal(m1.modules[3][m1.size - 4], 1);
+    assert.equal(m1.modules[m1.size - 4][3], 1);
+    // Dark module invariant at (dim - 8, 8)
+    assert.equal(m1.modules[m1.size - 8][8], 1);
+
+    // 2. Full 95-char Monero stealth 8... URI + full SDEX1 Xahau memo URI -> valid crisp SVG
+    const xmrUri = 'monero:8C95vA4mGL9Q6auYe6YnwuWop53kM5hhU1PCtgGX25PuiD49DojrM2b5jfiKvjyDk3U5jaPYQ1Ymv5fz6c9k7XvgG1847yh?tx_amount=0.00016';
+    const xmrSvg = qrMod.renderQrSvg(xmrUri, { size: 152 });
+    assert.ok(xmrSvg.startsWith('<svg xmlns="http://www.w3.org/2000/svg"'));
+    assert.ok(xmrSvg.includes('shape-rendering="crispEdges"'));
+    assert.ok(xmrSvg.includes('<path d="M'));
+
+    const longMemoUri = 'xrpl:rsCbmjKCT4wcn7owXQxf4c4EQ2XQ8KGnME?amount=0.005&currency=EVR&issuer=rEvernodee8dJLaFsujS6q1EiXvZYmHXr8&memo=SDEX1:SWAP:XMR:XMR:8C95vA4mGL9Q6auYe6YnwuWop53kM5hhU1PCtgGX25PuiD49DojrM2b5jfiKvjyDk3U5jaPYQ1Ymv5fz6c9k7XvgG1847yh:100';
+    const mLong = qrMod.encodeQrMatrix(longMemoUri);
+    assert.ok(mLong.version >= 8 && mLong.version <= 12);
+    assert.ok(qrMod.renderQrSvg(longMemoUri).includes('<path d="M'));
+
+    // 3. Generalized wallets.mainnet.json normalization & xahaud-calibrated Remit defaults (0.50 XAH starter gas + 200 drops fee)
+    const norm = resolveSolverWallets({
+      tenant: { address: 'rTenant111111111111111111111111111', seed: 'sEdTest' },
+      trader: { XMR: { address: '49uvug...', spendPrivHex: 'aa'.repeat(32) } },
+    });
+    assert.equal(norm.XAH.address, 'rTenant111111111111111111111111111');
+    assert.equal(norm.EVR.address, 'rTenant111111111111111111111111111');
+    assert.equal(norm.XMR.address, '49uvug...');
+
+    const seed = txCodecs.encodeXrplEd25519Seed(Buffer.alloc(16, 0x33));
+    const kp = txCodecs.deriveXrplKeypairFromSecret(seed);
+    const exec = new DirectL1DeliveryExecutor({
+      config: BASE_CONFIG,
+      wallets: { tenant: { address: kp.account, seed } },
+    });
+    const remitBuilt = exec.buildSignedDeliveryTx({
+      intentId: 'rfq-remit-default-1',
+      outputAsset: 'EVR',
+      destChain: 'XAH',
+      destAddr: 'rav1YoqiMGQhhSKAKDEPoqbDHkNoFYNJPL',
+      amountAtomic: 25_000n,
+      activateXahAccount: true,
+      txParams: { sequence: 11 },
+    });
+    assert.equal(remitBuilt.txType, 'Remit');
+    assert.equal(remitBuilt.txid.length, 64);
+    // Fee=200 drops (0x40000000000000C8) & Amounts[0]=500000 drops (0x400000000007A120) encoded in canonical binary hex
+    assert.ok(remitBuilt.rawHex.toUpperCase().includes('40000000000000C8'));
+    assert.ok(remitBuilt.rawHex.toUpperCase().includes('400000000007A120'));
+  });
+
+  it('defaults to 4-of-5 production BFT quorum, supports sovereign 5-of-7 profiles & evaluates ASN fault-tolerance posture', () => {
+    const { resolveQuorumProfile, computeQuorumSecurityPosture } = require('../deploy/mainnet/spinup-evernode');
+    const { parseSuperdexCli } = require('../scripts/superdex');
+
+    // Default production profile is 4-of-5 (f=1 fault tolerance, 4-ASN collusion bound)
+    const defProf = resolveQuorumProfile();
+    assert.equal(defProf.profile, 'production');
+    assert.equal(defProf.clusterSize, 5);
+    assert.equal(defProf.quorumThreshold, 4);
+    assert.equal(defProf.hpThresholdPct, 80);
+
+    // Sovereign 5-of-7 (f=2), Standard 3-of-4 (f=1), Canary 2-of-2 (f=0)
+    const sov = resolveQuorumProfile({ quorumProfile: 'sovereign' });
+    assert.equal(sov.clusterSize, 7);
+    assert.equal(sov.quorumThreshold, 5);
+    const std = resolveQuorumProfile({ quorumProfile: 'standard' });
+    assert.equal(std.clusterSize, 4);
+    assert.equal(std.quorumThreshold, 3);
+    const can = resolveQuorumProfile({ quorumProfile: 'canary' });
+    assert.equal(can.clusterSize, 2);
+    assert.equal(can.quorumThreshold, 2);
+
+    // Security posture distinguishes canary (0 crash tolerance) from 4-of-5 & 5-of-7
+    const pCanary = computeQuorumSecurityPosture({
+      quorumSize: 2,
+      quorumThreshold: 2,
+      nodes: [{ asn: 'AS7018' }, { asn: 'AS701' }],
+    });
+    assert.equal(pCanary.productionGrade, false);
+    assert.equal(pCanary.crashFaultTolerance, 0);
+    assert.equal(pCanary.byzantineFaultTolerance, 0);
+    assert.ok(pCanary.recommendation.includes('4-of-5'));
+
+    const pProd = computeQuorumSecurityPosture({
+      quorumSize: 5,
+      quorumThreshold: 4,
+      nodes: [{ asn: 'AS1' }, { asn: 'AS2' }, { asn: 'AS3' }, { asn: 'AS4' }, { asn: 'AS5' }],
+    });
+    assert.equal(pProd.productionGrade, true);
+    assert.equal(pProd.crashFaultTolerance, 1);
+    assert.equal(pProd.byzantineFaultTolerance, 1);
+    assert.equal(pProd.uniqueAsns, 5);
+
+    const pSov = computeQuorumSecurityPosture({
+      quorumSize: 7,
+      quorumThreshold: 5,
+      nodes: [{ asn: 'AS1' }, { asn: 'AS2' }, { asn: 'AS3' }, { asn: 'AS4' }, { asn: 'AS5' }, { asn: 'AS6' }, { asn: 'AS7' }],
+    });
+    assert.equal(pSov.byzantineFaultTolerance, 2);
+    assert.equal(pSov.crashFaultTolerance, 2);
+
+    // CLI parses --quorum-profile & --federation-peers cleanly
+    const cli = parseSuperdexCli([
+      'up', '--mode', 'evernode', '--quorum-profile', 'sovereign',
+      '--federation-peers', 'https://a.evernode.info:34231,https://b.evernode.info:30333',
+    ]);
+    assert.equal(cli.quorumProfile, 'sovereign');
+    assert.equal(cli.replicas, null);
+    assert.deepEqual(cli.federationPeers, ['https://a.evernode.info:34231', 'https://b.evernode.info:30333']);
+  });
+
+  it('supports contract Shared Solver Federation: register_solver, competitive RFQ outbidding with bond refund, and solver_federation read query', () => {
+    const { generateTraderIdentity, signSuperDexAction } = require('../sdk/superdex-client');
+    const { handleReadRequest } = require('../src/hp-runtime');
+    const cfg = {
+      ...BASE_CONFIG,
+      rfqAuctionWindowRounds: 3,
+      rfqMinOutbidBps: 50, // 0.50% minimum price improvement
+      rfqSolverBondAtomic: '1000',
+      rfqSolverBondAsset: 'EVR',
+    };
+    const trader = generateTraderIdentity();
+    const solverA = generateTraderIdentity();
+    const solverB = generateTraderIdentity();
+    const destSeed = txCodecs.encodeXrplEd25519Seed(Buffer.alloc(16, 0x44));
+    const destAddr = txCodecs.deriveXrplKeypairFromSecret(destSeed).account;
+
+    let state = createInitialState(cfg);
+    state.balances[trader.traderId] = { EVR: '100000' };
+    state.balances[solverA.traderId] = { EVR: '5000' };
+    state.balances[solverB.traderId] = { EVR: '5000' };
+
+    // Round 1: Both solvers register + trader opens RFQ intent
+    const r1 = processRound(state, cfg, {
+      lclSeqNo: 1,
+      timestampMs: 1_700_000_001_000,
+      userInputs: [
+        signSuperDexAction({
+          action: 'register_solver',
+          label: 'alpha-solver',
+          supportedAssets: ['EVR', 'XAH', 'XMR'],
+          venues: ['xrpl_dex:XAH', 'kraken'],
+          minEdgeBps: 10,
+          nonce: 1,
+        }, solverA.secretKeyHex),
+        signSuperDexAction({
+          action: 'register_solver',
+          label: 'beta-solver',
+          supportedAssets: ['EVR', 'XAH'],
+          venues: ['xrpl_dex:XAH'],
+          minEdgeBps: 5,
+          nonce: 1,
+        }, solverB.secretKeyHex),
+        signSuperDexAction({
+          action: 'create_rfq_intent',
+          inputAsset: 'EVR',
+          amountIn: '50000',
+          outputAsset: 'XAH',
+          destChain: 'XAH',
+          destAddr,
+          minAmountOut: '100000',
+          nonce: 1,
+        }, trader.secretKeyHex),
+      ],
+    });
+    state = r1.state;
+    const created = r1.outputs.find((o) => o.type === 'rfq_intent_created');
+    assert.ok(created && created.intentId);
+
+    // Round 2: Solver A locks at minAmountOut (100,000); bond (1,000 EVR) debited
+    const r2 = processRound(state, cfg, {
+      lclSeqNo: 2,
+      timestampMs: 1_700_000_002_000,
+      userInputs: [
+        signSuperDexAction({
+          action: 'lock_rfq_intent',
+          intentId: created.intentId,
+          promisedAmountOut: '100000',
+          nonce: 2,
+        }, solverA.secretKeyHex),
+      ],
+    });
+    state = r2.state;
+    assert.equal(state.rfqIntents[created.intentId].winningSolver, solverA.traderId);
+    assert.equal(state.rfqIntents[created.intentId].auctionEndsAtRound, 5);
+    assert.equal(state.balances[solverA.traderId].EVR, '4000');
+
+    // Round 3: Solver B tries weak outbid (+10 bps < 50 bps) -> rejected; then valid outbid (+100 bps = 101,000) -> wins & refunds Solver A bond!
+    const r3 = processRound(state, cfg, {
+      lclSeqNo: 3,
+      timestampMs: 1_700_000_003_000,
+      userInputs: [
+        signSuperDexAction({
+          action: 'bid_rfq_intent',
+          intentId: created.intentId,
+          promisedAmountOut: '100100',
+          nonce: 2,
+        }, solverB.secretKeyHex),
+        signSuperDexAction({
+          action: 'bid_rfq_intent',
+          intentId: created.intentId,
+          promisedAmountOut: '101000',
+          nonce: 3,
+        }, solverB.secretKeyHex),
+      ],
+    });
+    state = r3.state;
+    assert.ok(r3.outputs.some((o) => o.type === 'action_rejected' && /bid_below_min_outbid_increment/.test(o.error)));
+    const outbidEvt = r3.outputs.find((o) => o.type === 'rfq_intent_outbid');
+    assert.ok(outbidEvt);
+    assert.equal(outbidEvt.previousSolver, solverA.traderId);
+    assert.equal(outbidEvt.solver, solverB.traderId);
+    assert.equal(outbidEvt.promisedAmountOut, '101000');
+    assert.equal(state.rfqIntents[created.intentId].winningSolver, solverB.traderId);
+    assert.equal(state.rfqIntents[created.intentId].bidCount, 2);
+    // Solver A bond fully refunded; Solver B bond locked
+    assert.equal(state.balances[solverA.traderId].EVR, '5000');
+    assert.equal(state.balances[solverB.traderId].EVR, '4000');
+
+    // Readonly `solver_federation` query exposes registered solvers & outbid counters
+    const fedQuery = handleReadRequest(state, cfg, { type: 'solver_federation' });
+    assert.equal(fedQuery.ok, true);
+    assert.equal(fedQuery.rfqAuctionWindowRounds, 3);
+    assert.equal(fedQuery.solvers.length, 2);
+    const recB = fedQuery.solvers.find((s) => s.solverId === solverB.traderId);
+    assert.equal(recB.totalOutbidImprovements, 1);
+  });
+
+  it('serves federation RFQ discovery, Ed25519-verified solver announcements, Railway telemetry & executes FederatedSolverMesh end-to-end', async () => {
+    const os = require('os');
+    const fs = require('fs');
+    const path = require('path');
+    const crypto = require('crypto');
+    const { createSashimonoWebServer, sha256Hex } = require('../deploy/sashimono-web-daemon');
+    const { generateTraderIdentity } = require('../sdk/superdex-client');
+    const { FederatedSolverMesh, signFederationAnnouncement } = require('../sdk/keeper');
+    const { httpRequest } = require('../src/bridge/rpc-adapters');
+
+    const rootDir = path.resolve(__dirname, '..');
+    const tmpDir = path.join(os.tmpdir(), `sdex-fed-test-${Date.now()}`);
+    fs.mkdirSync(tmpDir, { recursive: true });
+
+    const opToken = crypto.randomBytes(32).toString('hex');
+    const solverId = generateTraderIdentity();
+    const destSeed = txCodecs.encodeXrplEd25519Seed(Buffer.alloc(16, 0x55));
+    const destAddr = txCodecs.deriveXrplKeypairFromSecret(destSeed).account;
+    const solverPayoutSeed = txCodecs.encodeXrplEd25519Seed(Buffer.alloc(16, 0x66));
+    const solverPayoutAddr = txCodecs.deriveXrplKeypairFromSecret(solverPayoutSeed).account;
+    const stateFile = path.join(tmpDir, 'state.json');
+
+    const remoteIntent = {
+      id: 'rfq-fed-1',
+      status: 'open',
+      trader: 'sdex_trader001',
+      inputAsset: 'EVR',
+      inputChain: 'XAH',
+      amountIn: '100000',
+      outputAsset: 'XAH',
+      destChain: 'XAH',
+      destAddr,
+      minAmountOut: '200000',
+      activateXahAccount: false,
+      createdRound: 12,
+      expiresAtRound: 200,
+      winningSolver: null,
+      promisedAmountOut: null,
+    };
+    fs.writeFileSync(stateFile, JSON.stringify({
+      clusterId: 'superdex-remote-4of5',
+      lastRound: 12,
+      clusterLocked: true,
+      rfqIntents: { [remoteIntent.id]: remoteIntent },
+      solverRegistry: {},
+      treasuryBalances: { EVR: '500' },
+    }));
+
+    const srv = createSashimonoWebServer({
+      webDir: path.join(rootDir, 'web'),
+      stateFile,
+      operatorTokenSha256: sha256Hex(opToken),
+      clusterWebMeta: {
+        clusterId: 'superdex-remote-4of5',
+        codeHash: 'aa'.repeat(32),
+        mode: 'evernode',
+        quorumSize: 5,
+        quorumThreshold: 4,
+        feeBps: 25,
+        endpoints: [
+          'wss://v1.example.org:34221',
+          'wss://v2.example.org:34221',
+          'wss://v3.example.org:34221',
+          'wss://v4.example.org:34221',
+          'wss://v5.example.org:34221',
+        ],
+        nodes: [
+          { index: 1, domain: 'v1.example.org', asn: 'AS1', country: 'US', evrPanelVersion: '3.1', wsUrl: 'wss://v1.example.org:34221', webUrl: 'https://v1.example.org:34231', expiryMoment: 26500 },
+          { index: 2, domain: 'v2.example.org', asn: 'AS2', country: 'DE', evrPanelVersion: '3.1', wsUrl: 'wss://v2.example.org:34221', webUrl: 'https://v2.example.org:34231', expiryMoment: 26500 },
+          { index: 3, domain: 'v3.example.org', asn: 'AS3', country: 'NL', evrPanelVersion: '3.1', wsUrl: 'wss://v3.example.org:34221', webUrl: 'https://v3.example.org:34231', expiryMoment: 26500 },
+          { index: 4, domain: 'v4.example.org', asn: 'AS4', country: 'SG', evrPanelVersion: '3.1', wsUrl: 'wss://v4.example.org:34221', webUrl: 'https://v4.example.org:34231', expiryMoment: 26500 },
+          { index: 5, domain: 'v5.example.org', asn: 'AS5', country: 'CA', evrPanelVersion: '3.1', wsUrl: 'wss://v5.example.org:34221', webUrl: 'https://v5.example.org:34231', expiryMoment: 26500 },
+        ],
+      },
+    });
+    const info = await srv.listen(0, '127.0.0.1');
+    const base = `http://127.0.0.1:${info.port}`;
+
+    try {
+      // 1. Public /api/federation/rfqs returns open intents without secrets
+      const rfqFeed = await httpRequest(`${base}/api/federation/rfqs`, { method: 'GET' });
+      assert.equal(rfqFeed.statusCode, 200);
+      assert.equal(rfqFeed.text.includes(opToken), false);
+      const feedJson = JSON.parse(rfqFeed.text);
+      assert.equal(feedJson.quorumThreshold, 4);
+      assert.equal(feedJson.openIntents.length, 1);
+
+      // 2. /api/federation/announce rejects forged Ed25519 signature & stale timestamp, accepts valid signature
+      const goodAnn = signFederationAnnouncement({
+        clusterId: 'superdex-remote-4of5',
+        label: 'mesh-solver-1',
+        supportedAssets: ['EVR', 'XAH', 'XMR'],
+        venues: ['xrpl_dex:XAH'],
+        minEdgeBps: 15,
+      }, solverId.secretKeyHex);
+
+      const badSigAnn = { ...goodAnn, minEdgeBps: 999 };
+      const badSigRes = await httpRequest(`${base}/api/federation/announce`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(badSigAnn),
+      });
+      assert.equal(badSigRes.statusCode, 400);
+      assert.match(badSigRes.text, /invalid_ed25519_signature/);
+
+      const staleAnn = signFederationAnnouncement({
+        clusterId: 'superdex-remote-4of5',
+        timestampMs: Date.now() - 600_000,
+      }, solverId.secretKeyHex);
+      const staleRes = await httpRequest(`${base}/api/federation/announce`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(staleAnn),
+      });
+      assert.equal(staleRes.statusCode, 400);
+      assert.match(staleRes.text, /stale_timestamp/);
+
+      // 3. Operator peer management + Railway enriched /api/operator/overview
+      const peerAdd = await httpRequest(`${base}/api/operator/federation-peers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${opToken}` },
+        body: JSON.stringify({ action: 'add', peerUrl: 'https://peer-cluster.evernode.info:34231' }),
+      });
+      assert.equal(peerAdd.statusCode, 200);
+
+      const ovRes = await httpRequest(`${base}/api/operator/overview`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${opToken}` },
+      });
+      assert.equal(ovRes.statusCode, 200);
+      assert.equal(ovRes.text.includes(opToken), false);
+      const ov = JSON.parse(ovRes.text);
+      assert.equal(ov.quorumSecurity.productionGrade, true);
+      assert.equal(ov.quorumSecurity.quorumThreshold, 4);
+      assert.equal(ov.quorumSecurity.uniqueAsns, 5);
+      assert.ok(ov.runtimeMetrics.rssMb > 0);
+      assert.ok(Array.isArray(ov.metricsHistory) && ov.metricsHistory.length >= 1);
+      assert.ok(Array.isArray(ov.recentLogs) && ov.recentLogs.length >= 1);
+      assert.deepEqual(ov.federation.knownPeers, ['https://peer-cluster.evernode.info:34231']);
+
+      // 4. End-to-end FederatedSolverMesh: rejects 2-of-2 canary remote cluster, discovers & settles 4-of-5 remote cluster with solverPayoutMode='l1'
+      const submittedActions = [];
+      let liveIntent = { ...remoteIntent };
+      const mockRemoteQuorumClient = {
+        async queryReadQuorum(q) {
+          if (q.type === 'status') return { ok: true, value: { lastRound: 12 } };
+          if (q.type === 'rfq_intents') return { ok: true, value: { intents: [liveIntent] } };
+          if (q.type === 'rfq_intent') return { ok: true, value: { intent: liveIntent } };
+          return { ok: true, value: {} };
+        },
+        async submitSignedAction(payload) {
+          submittedActions.push(payload);
+          if (payload.action === 'lock_rfq_intent') {
+            liveIntent = {
+              ...liveIntent,
+              status: 'locked',
+              winningSolver: payload.trader,
+              promisedAmountOut: payload.promisedAmountOut,
+              solverPayoutMode: payload.solverPayoutMode,
+              solverPayoutAddr: payload.solverPayoutAddr,
+            };
+          } else if (payload.action === 'submit_rfq_delivery') {
+            liveIntent = { ...liveIntent, status: 'delivery_submitted', deliveryClaim: { txid: payload.txid, vout: payload.vout } };
+          }
+          return { ok: true };
+        },
+      };
+
+      const deliveredTxs = [];
+      const mesh = new FederatedSolverMesh({
+        secretKeyHex: solverId.secretKeyHex,
+        label: 'mesh-solver-1',
+        router: {
+          config: BASE_CONFIG,
+          venues: [{ name: 'xrpl_dex:XAH' }],
+          async quoteBestRoute() {
+            return {
+              ok: true,
+              best: { venue: 'xrpl_dex:XAH', amountOutAtomic: 250_000n, netSolverOutAtomic: 240_000n },
+            };
+          },
+        },
+        deliveryExecutor: {
+          wallets: { XAH: { address: solverPayoutAddr, seed: solverPayoutSeed } },
+          async deliver(args) {
+            deliveredTxs.push(args);
+            return { txid: 'AB'.repeat(32), vout: 0 };
+          },
+        },
+        wallets: { XAH: { address: solverPayoutAddr, seed: solverPayoutSeed } },
+        clusters: [{
+          clusterId: 'unsafe-canary-2of2',
+          endpoints: ['wss://canary1:1', 'wss://canary2:2'],
+          quorumThreshold: 2,
+          isLocal: false,
+        }],
+        peerUrls: [base],
+        minRemoteQuorumThreshold: 3,
+        allowedCodeHashes: ['aa'.repeat(32)],
+        createQuorumClient: () => mockRemoteQuorumClient,
+      });
+
+      const cycle = await mesh.runCycle({ dryRun: false });
+      assert.equal(cycle.clustersScanned, 2);
+      const canaryReport = cycle.perCluster.find((c) => c.clusterId === 'unsafe-canary-2of2');
+      assert.equal(canaryReport.skipped, true);
+      assert.match(canaryReport.reason, /remote_quorum_below_minimum/);
+
+      const remoteReport = cycle.perCluster.find((c) => c.clusterId === 'superdex-remote-4of5');
+      assert.equal(remoteReport.skipped, false);
+      assert.equal(remoteReport.actions.length, 1);
+      assert.equal(remoteReport.actions[0].status, 'delivery_submitted');
+      assert.equal(remoteReport.actions[0].solverPayoutMode, 'l1');
+      assert.equal(submittedActions[0].action, 'lock_rfq_intent');
+      assert.equal(submittedActions[0].solverPayoutMode, 'l1');
+      assert.equal(submittedActions[0].solverPayoutAddr, solverPayoutAddr);
+      assert.equal(submittedActions[1].action, 'submit_rfq_delivery');
+      assert.equal(deliveredTxs.length, 1);
+      assert.equal(deliveredTxs[0].amountAtomic, 240_000n);
+
+      // Confirm daemon recorded the verified solver heartbeat from FederatedSolverMesh
+      const afterFeed = JSON.parse((await httpRequest(`${base}/api/federation/rfqs`, { method: 'GET' })).text);
+      assert.equal(afterFeed.activeSolvers.length, 1);
+      assert.equal(afterFeed.activeSolvers[0].solverId, solverId.traderId);
+      assert.equal(afterFeed.activeSolvers[0].verifiedEd25519, true);
+    } finally {
+      await srv.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

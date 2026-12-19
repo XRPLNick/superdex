@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const { amounts, amm, orderbook, matcher, client } = window.SuperDexSDK;
+  const { amounts, amm, orderbook, matcher, client, aggregator, txCodecs, monero, qr } = window.SuperDexSDK;
   const Icons = window.SuperDexIcons;
 
   // -------------------------------------------------------------------------
@@ -45,6 +45,13 @@
       'ADA/XRP',
       'ADA/XLM',
       'EVR/XAH',
+      'ZEC/BTC',
+      'ZEC/USDC_SOL',
+      'ZEC/RLUSD',
+      'EVR/ZEC',
+      'DASH/BTC',
+      'DASH/USDC_SOL',
+      'EVR/DASH',
     ],
   };
 
@@ -52,6 +59,8 @@
     BTC: 'bc1p5q8u7y3k4m9x2v6n8r0p4l2w7s9d5f3h1j6c8t2a4e9g0q5u7y3s2x4k8m',
     LTC: 'ltc1p5q8u7y3k4m9x2v6n8r0p4l2w7s9d5f3h1j6c8t2a4e9g0q5u7y3s9v7q2a',
     XMR: '49VA2bekMjTecLN4kd38wNDyYzvcJUxDxKZWSEbacgr58Vbq4rpNqKPK3VzzgekrdgjdWMRPiHRqL9eHos8gGTa78dfnA39',
+    ZEC: 't1fUGNsMsuRVGxdoX4NSmveHeDbZaV9L9P5',
+    DASH: 'Xt9LzNo3Dj6pQbWJT63seQBhVLAzkyyvco',
     SOL: 'Exx4BcDSaCWcPehKhA3a6rxjUi4pYGEX4HEK8jNVpps5',
     ALGO: 'Z56SAEX7WR3OBWOKFLYQE6H5JWJJQATJ53FZG3XXIBFBTI2KEIWDBDGQPI',
     NEAR: 'cf7d2012ffb476e0d9ca2af10278fd4d92980269eecb936ef7404a19a34a222c',
@@ -65,6 +74,8 @@
     BTC: 'bc1p0trader8dest9taproot5example2address4vault7settlement0k8p3x',
     LTC: 'ltc1p0trader8dest9taproot5example2address4vault7settlement0r9m2a',
     XMR: '8C95vA4mGL9Q6auYe6YnwuWop53kM5hhU1PCtgGX25PuiD49DojrM2b5jfiKvjyDk3U5jaPYQ1Ymv5fz6c9k7XvgG1847yh',
+    ZEC: 't1RSr79xfHYE8LALif4h9Puuft9pGgydJv3',
+    DASH: 'XdgERueeYxsmudYcmX2Csn56ybS4Hozjy1',
     SOL: '7EcDhSYGxXyscszYEp35KHN8vvw3svAuLKTzXwCFLtV',
     ALGO: 'VCMJKWOY5P5P7SKMZFFOCEROPJCZOTIJMNIYNUCKH7LRO45JMJP6UYBIJA',
     NEAR: 'trader.near',
@@ -78,6 +89,8 @@
     BTC: 45684.38,
     LTC: 42.13,
     XMR: 360.89,
+    ZEC: 679.17,
+    DASH: 29.21,
     SOL: 57.72,
     ALGO: 0.1048,
     NEAR: 2.34,
@@ -100,7 +113,7 @@
       circ: 20_119_925, total: 21_000_000, ath: 126_198.07, athPeakFrac: 0.78,
       explorerLabel: 'Mempool.space', explorerUrl: 'https://mempool.space',
       siteUrl: 'https://bitcoin.org', twitterUrl: 'https://x.com/bitcoin',
-      about: 'Bitcoin is the original decentralized peer-to-peer monetary network secured by Proof-of-Work. On SuperDex, native Taproot BTC clears directly across 10 blockchains via 4-of-5 BIP-341 schnorr_FROST threshold custody with zero wrapped bridges.',
+      about: 'Bitcoin is a decentralized cryptocurrency originally described in a 2008 whitepaper by a person, or group of people, using the alias Satoshi Nakamoto and launched in January 2009. Bitcoin is a peer-to-peer online currency, meaning that all transactions happen directly between equal, independent network participants without the need for any intermediary to permit or facilitate them, secured by Proof-of-Work consensus with a fixed maximum supply of 21 million BTC.',
     },
     LTC: {
       routeChain: 'litecoin', routeId: 'NATIVE',
@@ -108,7 +121,7 @@
       circ: 77_949_969, total: 84_000_000, ath: 412.96, athPeakFrac: 0.28,
       explorerLabel: 'Blockchair', explorerUrl: 'https://blockchair.com/litecoin',
       siteUrl: 'https://litecoin.org', twitterUrl: 'https://x.com/LitecoinProject',
-      about: 'Litecoin is a high-throughput Scrypt Proof-of-Work UTXO network built for fast, low-fee peer-to-peer payments. SuperDex settles native Taproot LTC using 4-of-5 BIP-341 schnorr_FROST threshold signatures verified locally by validators.',
+      about: 'Litecoin (LTC) is a cryptocurrency designed to provide fast, secure, and low-cost payments by leveraging the unique properties of blockchain technology. Created by Charlie Lee and launched in October 2011 based on the Bitcoin protocol, Litecoin differs in terms of the Scrypt Proof-of-Work hashing algorithm used, a faster 2.5-minute block target time, and a hard-capped maximum supply of 84 million LTC.',
     },
     XMR: {
       routeChain: 'monero', routeId: 'NATIVE',
@@ -116,7 +129,23 @@
       circ: 18_845_735, total: 18_845_735, ath: 798.91, athPeakFrac: 0.84,
       explorerLabel: 'XMRChain', explorerUrl: 'https://xmrchain.net',
       siteUrl: 'https://www.getmonero.org', twitterUrl: 'https://x.com/monero',
-      about: 'Monero is private, fungible digital cash protected by RingCT, Bulletproofs+, and stealth subaddresses by default. SuperDex clears native XMR via 3-of-4 FROST-CLSAG threshold custody and zero-prefund direct-L1 solvers with tx_key redacted before BFT broadcast.',
+      about: 'Monero (XMR) is a decentralized, open-source cryptocurrency launched in April 2014 with a primary focus on private and censorship-resistant transactions. Unlike transparent blockchains where addresses and transaction histories are publicly traceable, Monero obscures senders, recipients, and transferred amounts by default for every transaction on the network using Ring Signatures, Ring Confidential Transactions (RingCT), Stealth Addresses, and RandomX Proof-of-Work.',
+    },
+    ZEC: {
+      routeChain: 'zcash', routeId: 'NATIVE',
+      accent: '#F4B728', rgb: '244, 183, 40', ink: '#120D02',
+      circ: 17_020_000, total: 21_000_000, ath: 5_941.80, athPeakFrac: 0.14,
+      explorerLabel: 'Blockchair', explorerUrl: 'https://blockchair.com/zcash',
+      siteUrl: 'https://z.cash', twitterUrl: 'https://x.com/zcash',
+      about: 'Zcash (ZEC) is a decentralized cryptocurrency focused on privacy and anonymity, launched in October 2016 from the original Bitcoin codebase with a fixed maximum supply of 21 million ZEC. It uses zero-knowledge Succinct Non-Interactive Arguments of Knowledge (zk-SNARK) technology so nodes on the network can verify transactions without revealing sensitive transaction metadata, offering both shielded addresses for private transactions and transparent addresses for public auditability.',
+    },
+    DASH: {
+      routeChain: 'dash', routeId: 'NATIVE',
+      accent: '#008CE7', rgb: '0, 140, 231', ink: '#FFFFFF',
+      circ: 12_870_000, total: 18_900_000, ath: 1_642.22, athPeakFrac: 0.24,
+      explorerLabel: 'Blockchair', explorerUrl: 'https://blockchair.com/dash',
+      siteUrl: 'https://www.dash.org', twitterUrl: 'https://x.com/Dashpay',
+      about: 'Dash (DASH)—short for Digital Cash—is an open-source blockchain and cryptocurrency focused on offering a fast, inexpensive global payments network that is decentralized in nature. Launched in January 2014 by Evan Duffield as a fork of Litecoin, Dash utilizes a two-tier network combining Proof-of-Work miners with collateralized Masternodes that power InstantSend near-instant transaction locking, ChainLocks 51%-attack protection, optional CoinJoin privacy, and a self-funding DAO treasury.',
     },
     SOL: {
       routeChain: 'solana', routeId: 'NATIVE',
@@ -124,7 +153,7 @@
       circ: 595_703_365, total: 639_495_616, ath: 294.33, athPeakFrac: 0.70,
       explorerLabel: 'Solscan', explorerUrl: 'https://solscan.io',
       siteUrl: 'https://solana.com', twitterUrl: 'https://x.com/solana',
-      about: 'Solana is a high-performance Proof-of-History Layer-1 engineered for sub-second finality and parallel execution. On SuperDex, native SOL settles via RFC 9591 ed25519_FROST threshold signatures and zero-prefund Jupiter/NEAR direct-L1 routing.',
+      about: 'Solana is a highly functional open-source project that banks on blockchain technology’s permissionless nature to provide decentralized finance (DeFi) and smart contract solutions. Officially launched in March 2020 by the Solana Foundation in Geneva, Switzerland, Solana introduces a hybrid consensus model combining Proof-of-History (PoH) developed by Anatoly Yakovenko with Proof-of-Stake (PoS) to deliver high throughput, sub-second block finality, and ultra-low transaction fees.',
     },
     ALGO: {
       routeChain: 'algorand', routeId: 'NATIVE',
@@ -132,7 +161,7 @@
       circ: 9_088_361_193, total: 10_000_000_000, ath: 3.28, athPeakFrac: 0.18,
       explorerLabel: 'Pera Explorer', explorerUrl: 'https://explorer.perawallet.app',
       siteUrl: 'https://algorand.co', twitterUrl: 'https://x.com/Algorand',
-      about: 'Algorand is a Pure Proof-of-Stake Layer-1 delivering instant deterministic finality without forking. SuperDex settles native ALGO and ASA stablecoins directly through RFC 9591 ed25519_FROST threshold accounts.',
+      about: 'Algorand is a self-sustaining, decentralized, blockchain-based network that supports a wide range of secure, scalable, and efficient applications. Founded by MIT professor and Turing Award-winning cryptographer Silvio Micali and launched on mainnet in June 2019, Algorand uses a permissionless Pure Proof-of-Stake (PPoS) consensus protocol to achieve instant transaction finality and high throughput without mining or network forks.',
     },
     NEAR: {
       routeChain: 'near', routeId: 'NATIVE',
@@ -140,7 +169,7 @@
       circ: 1_314_729_009, total: 1_314_729_009, ath: 20.42, athPeakFrac: 0.34,
       explorerLabel: 'NearBlocks', explorerUrl: 'https://nearblocks.io',
       siteUrl: 'https://near.org', twitterUrl: 'https://x.com/NEARProtocol',
-      about: 'NEAR Protocol is a sharded Proof-of-Stake Layer-1 powering chain-abstracted intents and fast deterministic settlement. SuperDex routes native NEAR across hybrid CLOB+AMM pools and NEAR Intents solvers using ed25519_FROST custody.',
+      about: 'NEAR Protocol is a layer-1 blockchain designed as a community-run cloud computing platform that eliminates limitations such as low transaction speeds, poor throughput, and weak interoperability. Using Nightshade sharding technology, Doomslug consensus, and human-readable account names rather than purely cryptographic wallet addresses, NEAR provides an approachable, high-performance environment for decentralized applications and chain-abstracted user experiences.',
     },
     ADA: {
       routeChain: 'cardano', routeId: 'NATIVE',
@@ -148,7 +177,7 @@
       circ: 36_855_326_151, total: 45_000_000_000, ath: 3.10, athPeakFrac: 0.30,
       explorerLabel: 'Cardanoscan', explorerUrl: 'https://cardanoscan.io',
       siteUrl: 'https://cardano.org', twitterUrl: 'https://x.com/Cardano',
-      about: 'Cardano is a peer-reviewed eUTXO Proof-of-Stake blockchain built for formally verified decentralized infrastructure. SuperDex settles native Conway-era ADA directly through 4-of-5 RFC 9591 ed25519_FROST threshold custody.',
+      about: 'Cardano is a proof-of-stake blockchain platform founded in 2017 by Charles Hoskinson with the goal of allowing changemakers, innovators, and visionaries to bring about positive global change. Named after 19th-century polymath Gerolamo Cardano—with its native ADA token named after mathematician Ada Lovelace—Cardano runs on the peer-reviewed Ouroboros Proof-of-Stake consensus protocol to support smart contracts, decentralized applications, and on-chain governance.',
     },
     XRP: {
       routeChain: 'xrpl', routeId: 'NATIVE',
@@ -156,7 +185,7 @@
       circ: 63_746_614_746, total: 99_985_531_706, ath: 3.84, athPeakFrac: 0.16,
       explorerLabel: 'XRPSCAN', explorerUrl: 'https://xrpscan.com',
       siteUrl: 'https://xrpl.org', twitterUrl: 'https://x.com/Ripple',
-      about: 'XRP is the native settlement asset of the XRP Ledger, featuring 3–5 second deterministic finality and an enshrined on-ledger DEX. SuperDex clears native XRP via 4-of-5 XRPL MultiSign vaults with master key permanently disabled.',
+      about: 'XRP is the native digital asset on the XRP Ledger (XRPL)—an open-source, permissionless, and decentralized blockchain technology created in 2012 by David Schwartz, Jed McCaleb, and Arthur Britto. Built specifically for payments and financial settlement, XRP settles transactions on the ledger in 3 to 5 seconds using the XRP Ledger Consensus Protocol without Proof-of-Work mining, supporting high throughput, negligible transaction costs, and a built-in decentralized exchange.',
     },
     XAH: {
       routeChain: 'xahau', routeId: 'NATIVE',
@@ -164,7 +193,7 @@
       circ: 288_685_483, total: 288_685_483, ath: 0.6403, athPeakFrac: 0.42,
       explorerLabel: 'Xahau Explorer', explorerUrl: 'https://xahauexplorer.com',
       siteUrl: 'https://xahau.network', twitterUrl: 'https://x.com/XahauNetwork',
-      about: 'Xahau is the Hooks-enabled smart contract sidechain in the XRPL ecosystem hosting Evernode’s decentralized registry. SuperDex clears native XAH through on-ledger 4-of-5 MultiSign vaults verified locally by validators.',
+      about: 'Xahau (XAH) is the native currency of the Xahau Network, a smart-contract sidechain for the XRP Ledger ecosystem launched in October 2023 by XRPL Labs, GateHub, Alloy Networks, and Evernode. Xahau introduces account-level smart contracts called Hooks—lightweight WebAssembly modules that execute custom logic before and after transactions—while XAH powers network transaction fees, account and object reserves, and protocol governance.',
     },
     XLM: {
       routeChain: 'stellar', routeId: 'NATIVE',
@@ -172,7 +201,7 @@
       circ: 35_669_559_640, total: 50_001_786_837, ath: 0.9381, athPeakFrac: 0.16,
       explorerLabel: 'Stellar Expert', explorerUrl: 'https://stellar.expert',
       siteUrl: 'https://stellar.org', twitterUrl: 'https://x.com/StellarOrg',
-      about: 'Stellar is an open-source global payments network optimized for rapid cross-border asset settlement and anchored fiat rails. SuperDex settles native XLM directly via RFC 9591 ed25519_FROST threshold accounts.',
+      about: 'Stellar (XLM) is a peer-to-peer decentralized network created in 2014 by The Stellar Development Foundation and co-founder Jed McCaleb to connect the world’s financial systems and ensure a protocol for payment providers and financial institutions. Using the Stellar Consensus Protocol (SCP), the network moves financial resources swiftly and reliably at minimal cost, with its native asset Lumens (XLM) paying transaction fees, maintaining minimum balances, and acting as an intermediate bridge currency across borders.',
     },
     EVR: {
       routeChain: 'xahau', routeId: 'EVR',
@@ -188,7 +217,7 @@
       circ: 3_064_403_787, total: 3_064_403_787, ath: 1.02, athPeakFrac: 0.50, stable: true,
       explorerLabel: 'XRPSCAN', explorerUrl: 'https://xrpscan.com',
       siteUrl: 'https://ripple.com/solutions/stablecoin', twitterUrl: 'https://x.com/Ripple',
-      about: 'Ripple USD (RLUSD) is a regulated, 1:1 USD-backed stablecoin issued natively on the XRP Ledger. SuperDex uses RLUSD as a core on-cluster USD clearing anchor with native XRPL 4-of-5 MultiSign custody.',
+      about: 'Ripple USD (RLUSD) is an enterprise-grade, U.S. dollar-denominated stablecoin issued by Standard Custody & Trust Company, LLC, a wholly owned subsidiary of Ripple Labs regulated by the New York Department of Financial Services (NYDFS). Designed for cross-border payments, liquidity provisioning, and institutional DeFi integration, every RLUSD token is backed 1:1 by U.S. dollar deposits, short-term U.S. government treasuries, and other cash equivalents with monthly third-party reserve attestations.',
     },
     USDC_SOL: {
       routeChain: 'solana', routeId: 'USDC',
@@ -196,7 +225,7 @@
       circ: 69_360_852_789, total: 69_360_852_789, ath: 1.17, athPeakFrac: 0.22, stable: true,
       explorerLabel: 'Solscan', explorerUrl: 'https://solscan.io',
       siteUrl: 'https://www.circle.com/usdc', twitterUrl: 'https://x.com/circle',
-      about: 'USD Coin (SPL) is Circle’s fully reserved dollar stablecoin running natively on Solana with sub-second finality. SuperDex connects native Solana USDC directly into cross-chain hybrid CLOB+AMM routing with zero bridge wrappers.',
+      about: 'USDC (USD Coin) is a fully collateralized U.S. dollar stablecoin issued by Circle that maintains a 1:1 peg to the U.S. dollar, backed 100% by highly liquid cash and cash-equivalent reserves including short-duration U.S. Treasuries with transparent monthly attestations. Issued natively on Solana as an SPL token, USDC enables near-instant, low-cost global digital dollar payments, on-chain trading, and 24/7 financial settlement.',
     },
     EURC_SOL: {
       routeChain: 'solana', routeId: 'EURC',
@@ -204,7 +233,7 @@
       circ: 404_731_147, total: 404_731_147, ath: 1.205, athPeakFrac: 0.58, stable: true,
       explorerLabel: 'Solscan', explorerUrl: 'https://solscan.io',
       siteUrl: 'https://www.circle.com/eurc', twitterUrl: 'https://x.com/circle',
-      about: 'Euro Coin (SPL) is a MiCA-compliant, 100% euro-backed stablecoin issued natively by Circle on Solana. SuperDex enables zero-gas FX settlement between native EURC, USDC, RLUSD, and 10 L1 assets.',
+      about: 'EURC (formerly Euro Coin) is a euro-backed stablecoin issued by Circle under the same full-reserve model as USDC and compliant with the European Union’s Markets in Crypto-Assets (MiCA) regulation. Backed 1:1 by euro-denominated reserves held at regulated financial institutions in the European Economic Area, native Solana EURC provides 24/7 instant on-chain euro liquidity, foreign exchange trading, and cross-border remittance.',
     },
     USDC_XLM: {
       routeChain: 'stellar', routeId: 'USDC',
@@ -212,7 +241,7 @@
       circ: 69_360_852_789, total: 69_360_852_789, ath: 1.17, athPeakFrac: 0.22, stable: true,
       explorerLabel: 'Stellar Expert', explorerUrl: 'https://stellar.expert',
       siteUrl: 'https://www.circle.com/usdc', twitterUrl: 'https://x.com/circle',
-      about: 'USD Coin on Stellar delivers regulated dollar liquidity across Stellar’s global anchor and payment network. SuperDex clears native Stellar USDC directly through ed25519_FROST threshold accounts.',
+      about: 'USDC (USD Coin) is a fully collateralized U.S. dollar stablecoin issued by Circle and pegged 1:1 to the U.S. dollar, backed 100% by cash and short-duration U.S. Treasury reserves with monthly third-party attestations. Issued natively on the Stellar network, Stellar USDC connects regulated digital dollar liquidity directly to global fiat on/off-ramp anchors, cross-border payment corridors, and fast ~5-second settlement.',
     },
     USDC_ALGO: {
       routeChain: 'algorand', routeId: 'USDC',
@@ -220,7 +249,7 @@
       circ: 69_360_852_789, total: 69_360_852_789, ath: 1.17, athPeakFrac: 0.22, stable: true,
       explorerLabel: 'Pera Explorer', explorerUrl: 'https://explorer.perawallet.app',
       siteUrl: 'https://www.circle.com/usdc', twitterUrl: 'https://x.com/circle',
-      about: 'USD Coin (ASA 31566704) is Circle’s native regulated dollar stablecoin on Algorand with instant finality. SuperDex routes Algorand USDC directly against BTC, XMR, SOL, EVR, and XRPL assets.',
+      about: 'USDC (USD Coin) is a fully collateralized U.S. dollar stablecoin issued by Circle and pegged 1:1 to the U.S. dollar, backed 100% by cash and short-duration U.S. Treasury reserves with monthly third-party attestations. Issued natively on Algorand as Algorand Standard Asset (ASA 31566704), Algorand USDC combines regulated dollar stability with instant Pure Proof-of-Stake finality and sub-cent network fees.',
     },
   };
 
@@ -413,7 +442,7 @@
       'stats.markets': 'Cross-chain markets', 'stats.enclave': 'Safe Enclave sealed',
       'bento.heading': 'Swap any coin, your way.',
       'bento.c1Cat': 'Self-Hosted Web App', 'bento.c1Title': 'Pick a coin.<br/>Swap native.',
-      'bento.c1Sub': 'Trade real L1 coins across 10 blockchains from your own self-hosted app — zero bridges, zero gas.',
+      'bento.c1Sub': 'Trade real L1 coins across 12 blockchains from your own self-hosted app — zero bridges, zero gas.',
       'bento.c1Cta': 'Explore tokens',
       'bento.c2Cat': 'Safe Enclave Custody', 'bento.c2Title': 'Simple. Safe.<br/>Sealed in RAM.',
       'bento.c2Sub': 'Keys stay encrypted in volatile RAM while threshold FROST validators co-sign native payouts.',
@@ -1116,6 +1145,29 @@
     clusterQuorum: document.getElementById('cluster-quorum'),
     btnConnectCluster: document.getElementById('btn-connect-cluster'),
     clusterConnectStatus: document.getElementById('cluster-connect-status'),
+    wrapXahRemit: document.getElementById('wrap-xah-remit'),
+    chkXahRemit: document.getElementById('chk-xah-remit'),
+    xahRemitHint: document.getElementById('xah-remit-hint'),
+    liveL1Checkout: document.getElementById('live-l1-checkout'),
+    l1CheckoutTitle: document.getElementById('l1-checkout-title'),
+    l1CheckoutStatusPill: document.getElementById('l1-checkout-status-pill'),
+    btnCloseL1Checkout: document.getElementById('btn-close-l1-checkout'),
+    l1CheckoutDestLabel: document.getElementById('l1-checkout-dest-label'),
+    l1CheckoutAddress: document.getElementById('l1-checkout-address'),
+    l1CheckoutMemoBox: document.getElementById('l1-checkout-memo-box'),
+    l1CheckoutMemo: document.getElementById('l1-checkout-memo'),
+    l1CheckoutQrBox: document.getElementById('l1-checkout-qr-box'),
+    l1CheckoutQrPanel: document.getElementById('l1-checkout-qr-panel'),
+    l1CheckoutQrSvg: document.getElementById('l1-checkout-qr-svg'),
+    l1CheckoutQrCaption: document.getElementById('l1-checkout-qr-caption'),
+    btnL1QrUri: document.getElementById('btn-l1-qr-uri'),
+    btnL1QrAddr: document.getElementById('btn-l1-qr-addr'),
+    btnToggleL1Qr: document.getElementById('btn-toggle-l1-qr'),
+    l1CheckoutUriLink: document.getElementById('l1-checkout-uri-link'),
+    l1WalletFile: document.getElementById('l1-wallet-file'),
+    l1WalletFileStatus: document.getElementById('l1-wallet-file-status'),
+    btnL1SignBroadcast: document.getElementById('btn-l1-sign-broadcast'),
+    l1CheckoutReceipt: document.getElementById('l1-checkout-receipt'),
 
     tradeStage: document.getElementById('trade-stage'),
     execModeTabs: document.getElementById('exec-mode-tabs'),
@@ -1174,6 +1226,10 @@
     depositDestAddr: document.getElementById('deposit-dest-addr'),
     depositMemoText: document.getElementById('deposit-memo-text'),
     depositUriText: document.getElementById('deposit-uri-text'),
+    btnToggleDepositQr: document.getElementById('btn-toggle-deposit-qr'),
+    depositQrPanel: document.getElementById('deposit-qr-panel'),
+    depositQrSvg: document.getElementById('deposit-qr-svg'),
+    depositQrCaption: document.getElementById('deposit-qr-caption'),
     depositNote: document.getElementById('deposit-note'),
     btnRegisterIntent: document.getElementById('btn-register-intent'),
 
@@ -1338,6 +1394,8 @@
     { sym: 'RLUSD',    size: 80, top: 52, right: 7.5,  fg: true,  side: 'left',  op: 0.92, path: 'a', fx: '12px', fy: '14px', dur: '6.6s', rotDur: '13.8s', delay: '-0.6s', enter: '80ms',  initRot: '12deg',  hoverRot: '-6deg', labelColor: '#4DA3FF' },
     { sym: 'XAH',      size: 70, top: 70, right: 8.5,  fg: true,  side: 'left',  op: 0.86, path: 'a', fx: '11px', fy: '13px', dur: '5.9s', rotDur: '12.6s', delay: '-1.8s', enter: '135ms', initRot: '-12deg', hoverRot: '6deg',  labelColor: '#F59E0B' },
     { sym: 'USDC_SOL', size: 74, top: 75, right: 25.5, fg: true,  side: 'left',  op: 0.74, path: 'c', fx: '11px', fy: '12px', dur: '7.1s', rotDur: '16.0s', delay: '-3.8s', enter: '155ms', initRot: '-10deg', hoverRot: '7deg',  labelColor: '#60BFFE' },
+    { sym: 'ZEC',      size: 62, top: 20, left: 26.0,  fg: true,  side: 'right', op: 0.82, path: 'b', fx: '10px', fy: '12px', dur: '6.3s', rotDur: '13.4s', delay: '-2.1s', enter: '105ms', initRot: '10deg',  hoverRot: '-6deg', labelColor: '#F4B728', darkDisc: true },
+    { sym: 'DASH',     size: 60, top: 61, right: 17.5, fg: true,  side: 'left',  op: 0.80, path: 'c', fx: '10px', fy: '12px', dur: '6.8s', rotDur: '14.1s', delay: '-2.7s', enter: '150ms', initRot: '-9deg',  hoverRot: '6deg',  labelColor: '#008CE7' },
 
     // 5 Pure-Chromatic Deep Atmospheric Bokeh Coins (zero black discs; safely inside top 22%..74% feather zone)
     { sym: 'BTC',      size: 84, top: 44, right: 31.0, fg: false, op: 0.42, path: 'a', fx: '14px', fy: '16px', dur: '8.4s', rotDur: '18s', delay: '-1.4s', enter: '100ms', initRot: '8deg' },
@@ -1452,28 +1510,39 @@
   // -------------------------------------------------------------------------
   // Pure-BigInt 3-Rail Quote Matrix (Hybrid vs 0-Prefund JIT vs AMM Baseline)
   // -------------------------------------------------------------------------
-  function venueLabelForAsset(asset) {
-    if (asset === 'XMR') return 'Kraken / Bitrue L2 + RingCT Direct';
-    if (asset === 'BTC' || asset === 'LTC') return 'THORChain + NEAR Intents';
-    if (asset === 'SOL' || asset === 'USDC_SOL' || asset === 'EURC_SOL') return 'Jupiter + NEAR Intents';
-    if (asset === 'XRP' || asset === 'RLUSD' || asset === 'XAH' || asset === 'EVR') return 'Native L1 DEX + Aggregator';
-    return 'NEAR Intents 1Click + Spot';
-  }
-
   function computeJitRfqQuote(fromAsset, toAsset, amtIn) {
-    const pxIn = amounts.parseDecimalToAtomic(String(getUsdPrice(fromAsset) || 1), 6, { truncate: true });
-    const pxOut = amounts.parseDecimalToAtomic(String(getUsdPrice(toAsset) || 1), 6, { truncate: true });
-    if (pxIn <= 0n || pxOut <= 0n) return { ok: false, error: 'Unsupported pair' };
-    const scaleIn = 10n ** BigInt(decOf(fromAsset));
-    const scaleOut = 10n ** BigInt(decOf(toAsset));
-    const grossOut = (amtIn * pxIn * scaleOut) / (scaleIn * pxOut);
-    const netOut = (grossOut * 9955n) / 10000n;
-    if (netOut <= 0n) return { ok: false, error: 'Amount too small' };
+    const wantActivateXah = Boolean(el.chkXahRemit && el.chkXahRemit.checked && toAsset === 'EVR');
+    const res = aggregator.quoteDeterministicMatrix({
+      inputAsset: fromAsset,
+      outputAsset: toAsset,
+      amountInAtomic: amtIn,
+      getUsdPrice,
+      getDecimals: decOf,
+      protocolFeeBps: 20,
+      solverSpreadBps: 25,
+      activateXahWallet: wantActivateXah,
+    });
+    if (!res.ok || !res.best || res.best.netSolverOutAtomic <= 0n) {
+      return { ok: false, error: 'Unsupported pair or amount too small' };
+    }
+    const best = res.best;
+    let netOut = best.netSolverOutAtomic;
+    if (wantActivateXah && res.xahActivationBundle) {
+      if (!res.xahActivationBundle.coversActivation) {
+        return {
+          ok: false,
+          error: `Increase amount to cover ${res.xahActivationBundle.totalXah} XAH wallet + EVR trustline activation`,
+        };
+      }
+      netOut = BigInt(res.xahActivationBundle.netEvrAfterActivationAtomic);
+    }
     const minOut = (netOut * BigInt(10000 - slippageBps)) / 10000n;
     return {
       ok: true,
       isJitRfq: true,
-      venueLabel: venueLabelForAsset(toAsset),
+      venue: best.venue,
+      venueLabel: best.venueLabel,
+      shortVenueLabel: best.shortVenueLabel || best.venueLabel,
       fromAsset,
       toAsset,
       amtIn,
@@ -1481,8 +1550,12 @@
       minOut: minOut > 0n ? minOut : 1n,
       clobOut: 0n,
       ammOut: 0n,
-      route: [fromAsset, toAsset],
-      hopsCount: 1,
+      route: best.route,
+      hopsCount: best.hopsCount,
+      legs: best.legs,
+      candidates: res.candidates,
+      effectiveFeeBps: best.effectiveFeeBps,
+      xahActivationBundle: res.xahActivationBundle || null,
       slices: 1,
     };
   }
@@ -1589,7 +1662,7 @@
     const ammBaselineOut = hybrid.ok ? computeAmmOnlyBaseline(fromAsset, toAsset, amtIn, hybrid.route) : null;
 
     let activeQuote = null;
-    if (settlementMode === 'rfq' || activeExecTab === 'rfq') {
+    if (settlementMode === 'rfq' || activeExecTab === 'rfq' || currentMode === 'live') {
       activeQuote = rfq;
     } else if (hybrid.ok) {
       activeQuote = hybrid;
@@ -1634,36 +1707,30 @@
     }
 
     const q = matrix.activeQuote;
-    const hops = q.isJitRfq
-      ? [
-          { sym: q.fromAsset, sub: Icons.CHAIN_NAMES[client.SUPERDEX_COMPLIANT_CATALOG[q.fromAsset].chain] },
-          { sym: 'JIT', sub: '0-Prefund', isSolver: true },
-          { sym: q.toAsset, sub: Icons.CHAIN_NAMES[client.SUPERDEX_COMPLIANT_CATALOG[q.toAsset].chain] },
-        ]
-      : q.route.map((sym) => ({
-          sym,
-          sub: Icons.CHAIN_NAMES[client.SUPERDEX_COMPLIANT_CATALOG[sym]?.chain] || sym,
-        }));
+    const routeSyms = Array.isArray(q.route) && q.route.length >= 2 ? q.route : [q.fromAsset, q.toAsset];
+    const hops = routeSyms.map((sym) => ({
+      sym,
+      sub: Icons.CHAIN_NAMES[client.SUPERDEX_COMPLIANT_CATALOG[sym]?.chain] || sym,
+    }));
 
     const lineColor = q.isJitRfq ? '#f97316' : '#10b981';
     const parts = [];
 
     hops.forEach((node, idx) => {
-      const iconHtml = node.isSolver
-        ? `<span class="uni-token-avatar" style="width:30px;height:30px;background:var(--amber-tint);border:1.5px solid var(--amber-border);color:var(--amber);"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h8l-1 8 10-12h-8l1-8z"/></svg></span>`
-        : Icons.renderTokenAvatar(node.sym, { size: 30, showChainBadge: true });
+      const iconHtml = Icons.renderTokenAvatar(node.sym, { size: 30, showChainBadge: true });
 
       parts.push(`
         <div class="hop-node-pill">
           ${iconHtml}
-          <span class="hop-node-name">${node.isSolver ? 'JIT' : tickerOf(node.sym)}</span>
+          <span class="hop-node-name">${tickerOf(node.sym)}</span>
           <span class="hop-node-sub">${node.sub}</span>
         </div>
       `);
 
       if (idx < hops.length - 1) {
+        const legMeta = q.isJitRfq && Array.isArray(q.legs) ? q.legs[idx] : null;
         const lbl = q.isJitRfq
-          ? (idx === 0 ? 'RFQ' : 'Direct L1')
+          ? (legMeta?.shortLabel || q.shortVenueLabel || 'Direct L1')
           : (q.slices > 1 ? `${q.slices}x TWAP` : 'CLOB+AMM');
         parts.push(`
           <div class="hop-connector${q.isJitRfq ? ' is-rfq' : ''}">
@@ -1743,14 +1810,20 @@
     if (rfq.ok) {
       const isSelected = Boolean(activeQuote.isJitRfq);
       const isAutoOverflow = !hybrid.ok;
+      const competingCount = Array.isArray(rfq.candidates) && rfq.candidates.length > 1
+        ? rfq.candidates.length - 1
+        : 0;
+      const hopLbl = `${rfq.hopsCount || 1} ${(rfq.hopsCount || 1) === 1 ? 'hop' : 'hops'}`;
+      const routePathStr = Array.isArray(rfq.route) ? rfq.route.map(tickerOf).join(' → ') : '';
       cards.push(`
         <button type="button" class="route-option-card rfq-card${isSelected ? ' selected' : ''}" data-select-rail="rfq">
           <div class="route-opt-top">
             <div class="route-opt-badges">
               <span class="route-badge jit">${isAutoOverflow ? 'Auto-overflow · $0 vault' : '0-Prefund JIT RFQ'}</span>
+              ${competingCount > 0 ? `<span class="route-badge muted">+${competingCount} ${competingCount === 1 ? 'venue' : 'venues'}</span>` : ''}
               ${toAsset === 'XMR' ? '<span class="route-badge muted">tx_key redacted</span>' : ''}
             </div>
-            <span class="muted-text" style="font-size:11.5px;">Direct L1</span>
+            <span class="muted-text" style="font-size:11.5px;">${hopLbl} · Direct L1</span>
           </div>
           <div class="route-opt-out">
             <span class="route-opt-left">
@@ -1760,8 +1833,8 @@
             <span class="route-opt-usd tabular">${fmtUsd(rfq.amountOut, toAsset)}</span>
           </div>
           <div class="route-opt-meta">
-            <span>${rfq.venueLabel}</span>
-            <span>25 bps · ${toMeta.finality}</span>
+            <span>${rfq.venueLabel}${routePathStr ? ` (${routePathStr})` : ''}</span>
+            <span>${toMeta.finality}</span>
           </div>
         </button>
       `);
@@ -2400,8 +2473,10 @@
       el.btnExecuteSwap.classList.add('is-rfq');
       el.btnCtaLabel.textContent = t('cta.swapRfq', 'Swap via 0-Prefund');
       el.accordionFeeTag.textContent = '0.25% · 0 gas';
-      el.quoteRoutePath.innerHTML = `${Icons.getAssetSvg(fromAsset, 15)} ${fromTicker} ⇢ JIT ⇢ ${Icons.getAssetSvg(toAsset, 15)} ${toTicker}`;
-      el.quoteSplit.textContent = 'Direct L1 Solver 100%';
+      el.quoteRoutePath.innerHTML = (Array.isArray(quote.route) && quote.route.length >= 2 ? quote.route : [fromAsset, toAsset])
+        .map((sym) => `${Icons.getAssetSvg(sym, 15)} ${tickerOf(sym)}`)
+        .join(' → ');
+      el.quoteSplit.textContent = quote.venueLabel || 'Direct L1 Solver 100%';
       el.splitBarClob.style.width = '100%';
       el.splitBarAmm.style.width = '0%';
     } else {
@@ -2451,12 +2526,27 @@
 
     const useRfqMemo = Boolean(quote?.isJitRfq || settlementMode === 'rfq' || activeExecTab === 'rfq');
     const slices = activeExecTab === 'stream' ? Math.max(2, Number(el.swapSlices.value || 6)) : 1;
+    const wantActivateXah = Boolean(el.chkXahRemit && el.chkXahRemit.checked && toAsset === 'EVR');
+    if (el.wrapXahRemit) {
+      el.wrapXahRemit.classList.toggle('hidden', toAsset !== 'EVR');
+      if (toAsset === 'EVR' && el.xahRemitHint) {
+        const bundle = quote?.xahActivationBundle;
+        if (wantActivateXah && bundle) {
+          el.xahRemitHint.textContent = bundle.coversActivation
+            ? `XLS-55d Remit active: bundles ${bundle.totalXah} XAH (${bundle.reserveXah} reserve + ${bundle.starterGasXah} gas) + net ${fmtAsset(BigInt(bundle.netEvrAfterActivationAtomic), 'EVR', 4)} EVR in 1 atomic tx.`
+            : `XLS-55d Remit active: atomic Xahau Remit bundles XAH + EVR with zero prior TrustSet (full 0-XAH activation requires >= ${bundle.totalXah} XAH equivalent).`;
+        } else if (!el.xahRemitHint.dataset.liveChecked) {
+          el.xahRemitHint.textContent = 'Atomically activates a 0 XAH address, auto-creates the EVR trustline, and delivers XAH + EVR in one ~4s tx.';
+        }
+      }
+    }
     const memo = useRfqMemo
       ? client.buildRfqMemo({
           outputAsset: toAsset,
           destChain: toMeta.chain,
           destAddr,
           minOutAtomic: (quote?.ok && quote.minOut > 0n ? quote.minOut : 1n).toString(),
+          activateXahAccount: wantActivateXah,
         })
       : client.buildSwapMemo({
           outputAsset: toAsset,
@@ -2465,6 +2555,7 @@
           minOutAtomic: quote?.ok ? quote.minOut.toString() : '0',
           slices,
           route: quote?.ok && quote.route.length > 2 ? quote.route : null,
+          activateXahAccount: wantActivateXah,
         });
     const uriInfo = client.buildL1DepositUri({
       chain: fromMeta.chain,
@@ -2477,6 +2568,23 @@
     el.depositMemoText.textContent = memo;
     el.depositUriText.textContent = uriInfo.uri;
     el.depositNote.textContent = `${uriInfo.note} (Vault: ${shortenAddr(uriInfo.vaultAddress, 10, 8)})`;
+    if (el.depositQrPanel && !el.depositQrPanel.classList.contains('hidden')) {
+      renderDepositDrawerQr(uriInfo.uri, fromMeta.chain);
+    }
+  }
+
+  function renderDepositDrawerQr(uri, chain) {
+    if (!qr || !el.depositQrSvg) return;
+    try {
+      const payload = String(uri || el.depositUriText?.textContent || '').trim();
+      if (!payload) return;
+      el.depositQrSvg.innerHTML = qr.renderQrSvg(payload, { size: 148, margin: 2, label: `${chain || 'L1'} deposit URI QR code` });
+      if (el.depositQrCaption) {
+        el.depositQrCaption.textContent = `${chain || 'L1'} Payment URI (${payload.length} B) · Generated locally in browser RAM`;
+      }
+    } catch (err) {
+      el.depositQrSvg.textContent = `QR unavailable: ${err.message}`;
+    }
   }
 
   function getPairTrades(pair) {
@@ -3316,7 +3424,7 @@
   // Explore Directory, 1:1 Single-Coin Live Pages & Hash Router
   // -------------------------------------------------------------------------
   const ORDERED_TOKEN_SYMS = [
-    'BTC', 'SOL', 'XRP', 'XMR', 'ADA', 'NEAR', 'LTC', 'XLM',
+    'BTC', 'SOL', 'XRP', 'XMR', 'ZEC', 'ADA', 'NEAR', 'LTC', 'DASH', 'XLM',
     'ALGO', 'EVR', 'XAH', 'RLUSD', 'USDC_SOL', 'EURC_SOL', 'USDC_XLM', 'USDC_ALGO',
   ];
 
@@ -3905,7 +4013,7 @@
       return;
     }
 
-    const privacySyms = new Set(['XMR', 'EVR', 'XAH']);
+    const privacySyms = new Set(['XMR', 'ZEC', 'DASH', 'EVR', 'XAH']);
     const metricEntries = ORDERED_TOKEN_SYMS
       .filter((sym) => {
         const meta = client.SUPERDEX_COMPLIANT_CATALOG[sym];
@@ -4962,16 +5070,7 @@
     }
 
     if (currentMode === 'live' && liveClient) {
-      try {
-        const res = await liveClient.submitSignedAction(signed, traderIdentity.secretKeyHex);
-        const msg = res.ok
-          ? `Broadcast signed intent to ${res.acceptedCount}/${liveClient.endpoints.length} validators`
-          : `Quorum broadcast incomplete (${res.acceptedCount}/${res.requiredQuorum})`;
-        showFeedback(el.swapFeedback, msg, !res.ok);
-        showToast(msg, !res.ok);
-      } catch (err) {
-        showFeedback(el.swapFeedback, `Cluster broadcast failed: ${err.message}`, true);
-      }
+      await openLiveL1Checkout(quote, destAddr);
       return;
     }
 
@@ -5246,7 +5345,343 @@
     renderTopTelemetry();
   }
 
-  async function handleConnectLiveCluster() {
+  let loadedLocalSigner = null;
+  let activeLiveCheckout = null;
+  let liveRfqPollTimer = null;
+  let l1CheckoutQrMode = 'uri'; // 'uri' | 'addr'
+
+  function renderLiveCheckoutQr() {
+    if (!qr || !el.l1CheckoutQrSvg || !activeLiveCheckout) return;
+    const mode = l1CheckoutQrMode === 'addr' ? 'addr' : 'uri';
+    if (el.btnL1QrUri) el.btnL1QrUri.classList.toggle('active', mode === 'uri');
+    if (el.btnL1QrAddr) el.btnL1QrAddr.classList.toggle('active', mode === 'addr');
+    const payload = mode === 'uri' && activeLiveCheckout.uri
+      ? activeLiveCheckout.uri
+      : activeLiveCheckout.depositAddr;
+    if (!payload) return;
+    try {
+      el.l1CheckoutQrSvg.innerHTML = qr.renderQrSvg(payload, {
+        size: 152,
+        margin: 2,
+        label: `${activeLiveCheckout.fromMeta.chain} ${mode === 'uri' ? 'payment URI' : 'deposit address'} QR code`,
+      });
+      if (el.l1CheckoutQrCaption) {
+        el.l1CheckoutQrCaption.textContent =
+          mode === 'uri'
+            ? `${activeLiveCheckout.fromMeta.chain} Payment URI (${payload.length} B · amount${activeLiveCheckout.fromMeta.chain === 'XMR' ? ' pre-filled, zero memo' : ' + SDEX1 memo'})`
+            : `${activeLiveCheckout.fromMeta.chain} Deposit Address Only (${shortenAddr(activeLiveCheckout.depositAddr, 10, 8)})`;
+      }
+    } catch {
+      // Fallback to raw address if a very long memo URI exceeds QR v12 capacity
+      try {
+        el.l1CheckoutQrSvg.innerHTML = qr.renderQrSvg(activeLiveCheckout.depositAddr, { size: 152, margin: 2 });
+        if (el.l1CheckoutQrCaption) {
+          el.l1CheckoutQrCaption.textContent = `${activeLiveCheckout.fromMeta.chain} Deposit Address (${shortenAddr(activeLiveCheckout.depositAddr, 10, 8)})`;
+        }
+      } catch {
+        el.l1CheckoutQrSvg.textContent = '';
+      }
+    }
+  }
+
+  function stopLiveRfqPolling() {
+    if (liveRfqPollTimer) {
+      clearInterval(liveRfqPollTimer);
+      liveRfqPollTimer = null;
+    }
+  }
+
+  async function probeXahauDestAccount(addr) {
+    if (!el.xahRemitHint || el.swapToAsset.value !== 'EVR') return;
+    if (!/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(addr || '')) return;
+    if (currentMode !== 'live') return;
+    try {
+      const r = await fetch(`/api/l1/xahau-account?address=${encodeURIComponent(addr)}`, { cache: 'no-store' });
+      if (!r.ok) return;
+      const d = await r.json();
+      if (!d.ok) return;
+      el.xahRemitHint.dataset.liveChecked = addr;
+      if (!d.exists) {
+        if (el.chkXahRemit) el.chkXahRemit.checked = true;
+        el.xahRemitHint.textContent = `Brand-new 0 XAH account detected (${shortenAddr(addr, 6, 4)}) — XLS-55d Remit auto-enabled to activate account + EVR trustline in 1 tx.`;
+      } else if (!d.hasEvrTrustline) {
+        if (el.chkXahRemit) el.chkXahRemit.checked = true;
+        el.xahRemitHint.textContent = `Active Xahau account (${d.balanceXah} XAH, no EVR trustline) — XLS-55d Remit will auto-create your EVR trustline + deliver EVR.`;
+      } else {
+        el.xahRemitHint.textContent = `Active Xahau account (${d.balanceXah} XAH, ${d.evrBalance} EVR) — XLS-55d Remit bundles XAH + EVR atomically in 1 tx.`;
+      }
+    } catch {
+      // ignore offline probe failure
+    }
+  }
+
+  async function openLiveL1Checkout(quote, destAddr) {
+    stopLiveRfqPolling();
+    const fromMeta = client.SUPERDEX_COMPLIANT_CATALOG[quote.fromAsset];
+    const toMeta = client.SUPERDEX_COMPLIANT_CATALOG[quote.toAsset];
+    if (!destAddr || destAddr === SAMPLE_DEST_ADDRESSES[toMeta.chain]) {
+      setDepositDrawerOpen(true);
+      el.depositDestAddr.focus();
+      showFeedback(el.swapFeedback, `Enter your real ${toMeta.chain} receiving address in Recipient L1 address before broadcasting on Mainnet.`, true);
+      return;
+    }
+    const wantActivateXah = Boolean(el.chkXahRemit && el.chkXahRemit.checked && quote.toAsset === 'EVR');
+    // Conservative 70% minOut floor protects users while absorbing live CEX/DEX micro-spread variance
+    const liveMinOut = (quote.minOut * 70n) / 100n;
+    const minOutStr = (liveMinOut > 0n ? liveMinOut : 1n).toString();
+    const memo = client.buildSwapMemo({
+      outputAsset: quote.toAsset,
+      destChain: toMeta.chain,
+      destAddr,
+      minOutAtomic: minOutStr,
+      activateXahAccount: wantActivateXah,
+    });
+
+    el.liveL1Checkout.classList.remove('hidden');
+    el.l1CheckoutReceipt.classList.add('hidden');
+    el.l1CheckoutReceipt.textContent = '';
+    el.l1CheckoutTitle.textContent = `Live Mainnet ${tickerOf(quote.fromAsset)} -> ${tickerOf(quote.toAsset)}${wantActivateXah ? ' (XLS-55d Remit)' : ''}`;
+    el.l1CheckoutStatusPill.textContent = 'Preparing...';
+    el.btnL1SignBroadcast.disabled = true;
+
+    let depositAddr = engineState.vaultAddresses[fromMeta.chain] || '';
+    let allocatedMinor = null;
+
+    if (fromMeta.chain === 'XMR') {
+      el.l1CheckoutDestLabel.textContent = 'ALLOCATING CLUSTER 8... STEALTH SUBADDRESS...';
+      el.l1CheckoutAddress.textContent = 'Signing & submitting register_deposit_intent over wss://...';
+      el.l1CheckoutMemoBox.classList.add('hidden');
+      try {
+        traderNonce += 1;
+        const refundAddr = loadedLocalSigner?.xmr?.address || SAMPLE_DEST_ADDRESSES.XMR;
+        const regRes = await liveClient.submitSignedAction(
+          {
+            action: 'register_deposit_intent',
+            trader: traderIdentity.traderId,
+            nonce: traderNonce,
+            chain: 'XMR',
+            memo,
+            refundAddr,
+            ttlRounds: 2000,
+          },
+          traderIdentity.secretKeyHex
+        );
+        const firstResp = regRes?.accepted?.[0]?.response;
+        const outputs = Array.isArray(firstResp?.outputs) ? firstResp.outputs : [];
+        const regEv = outputs.find((o) => o && o.type === 'deposit_intent_registered' && o.chain === 'XMR');
+        if (!regRes.ok || !regEv || !String(regEv.depositAddress || '').startsWith('8')) {
+          throw new Error(`Cluster did not return 8... subaddress (${JSON.stringify(firstResp || regRes.errors)})`);
+        }
+        depositAddr = regEv.depositAddress;
+        allocatedMinor = regEv.subaddrMinor;
+        el.l1CheckoutDestLabel.textContent = `CLUSTER 8... STEALTH SUBADDRESS (MINOR #${allocatedMinor} · ZERO MEMO)`;
+        el.l1CheckoutAddress.textContent = depositAddr;
+        el.l1CheckoutStatusPill.textContent = 'Subaddress Ready';
+      } catch (err) {
+        el.l1CheckoutStatusPill.textContent = 'Intent Failed';
+        showFeedback(el.swapFeedback, `Failed to allocate Cluster XMR subaddress: ${err.message}`, true);
+        return;
+      }
+    } else {
+      el.l1CheckoutDestLabel.textContent = `${fromMeta.chain} VAULT ADDRESS`;
+      el.l1CheckoutAddress.textContent = depositAddr;
+      el.l1CheckoutMemoBox.classList.remove('hidden');
+      el.l1CheckoutMemo.textContent = memo;
+      el.l1CheckoutStatusPill.textContent = 'Awaiting L1 Deposit';
+    }
+
+    const uriInfo = client.buildL1DepositUri({
+      chain: fromMeta.chain,
+      vaultAddress: depositAddr,
+      amountDecimal: el.swapAmountIn.value.trim() || '0',
+      memo: fromMeta.chain === 'XMR' ? '' : memo,
+      assetConfig: fromMeta,
+    });
+    el.l1CheckoutUriLink.href = uriInfo.uri;
+
+    activeLiveCheckout = {
+      quote,
+      fromMeta,
+      toMeta,
+      destAddr,
+      depositAddr,
+      allocatedMinor,
+      memo,
+      uri: uriInfo.uri,
+      wantActivateXah,
+      amountDecimal: el.swapAmountIn.value.trim(),
+    };
+    renderLiveCheckoutQr();
+    el.btnL1SignBroadcast.disabled = !loadedLocalSigner;
+    showFeedback(
+      el.swapFeedback,
+      fromMeta.chain === 'XMR'
+        ? `Cluster allocated stealth subaddress ${shortenAddr(depositAddr, 8, 6)} (minor #${allocatedMinor}). Load signer JSON and click Sign & Broadcast.`
+        : `Ready to broadcast ${activeLiveCheckout.amountDecimal} ${tickerOf(quote.fromAsset)} to vault ${shortenAddr(depositAddr, 8, 6)}.`
+    );
+  }
+
+  function startLiveRfqPolling(checkout, depositTxid) {
+    stopLiveRfqPolling();
+    const renderPollLine = (intent) => {
+      const lines = [
+        `Deposit TX : ${depositTxid}`,
+        `Pair       : ${checkout.quote.fromAsset} -> ${checkout.quote.toAsset}${checkout.wantActivateXah ? ' (XLS-55d Remit)' : ''}`,
+        `Dest Addr  : ${checkout.destAddr}`,
+      ];
+      if (intent) {
+        lines.push(`RFQ Intent : ${intent.id} | status=${intent.status}`);
+        if (intent.deliveryClaim?.txid) lines.push(`Solver TX  : ${intent.deliveryClaim.txid}`);
+        if (intent.settledTxid) lines.push(`Settled TX : ${intent.settledTxid} (2/2 BFT CONFIRMED)`);
+        el.l1CheckoutStatusPill.textContent =
+          intent.status === 'settled' ? 'Settled 2/2 BFT' :
+          intent.status === 'delivery_submitted' ? 'Solver Delivered (Confirming)' :
+          `RFQ ${intent.status}`;
+      } else {
+        lines.push('RFQ Intent : waiting for L1 confirmation & validator quorum observation...');
+      }
+      el.l1CheckoutReceipt.classList.remove('hidden');
+      el.l1CheckoutReceipt.textContent = lines.join('\n');
+    };
+    renderPollLine(null);
+
+    const pollOnce = async () => {
+      if (!liveClient) return;
+      try {
+        const res = await liveClient.getRfqIntents({});
+        if (!res.ok || !Array.isArray(res.value?.intents)) return;
+        const match = res.value.intents.find(
+          (it) =>
+            it.inputAsset === checkout.quote.fromAsset &&
+            it.outputAsset === checkout.quote.toAsset &&
+            it.destAddr === checkout.destAddr
+        );
+        if (match) {
+          renderPollLine(match);
+          if (match.status === 'settled') {
+            stopLiveRfqPolling();
+            showToast(`Live Mainnet Swap ${match.id} SETTLED on Evernode BFT!`);
+          }
+        }
+      } catch {
+        // non-fatal polling hiccup
+      }
+    };
+    pollOnce();
+    liveRfqPollTimer = setInterval(pollOnce, 6000);
+  }
+
+  async function handleSignAndBroadcastLiveL1() {
+    if (!activeLiveCheckout || !loadedLocalSigner) return;
+    const ck = activeLiveCheckout;
+    el.btnL1SignBroadcast.disabled = true;
+    el.l1CheckoutStatusPill.textContent = 'Signing in RAM...';
+    el.l1CheckoutReceipt.classList.remove('hidden');
+    el.l1CheckoutReceipt.textContent = 'Signing native L1 transaction locally inside browser RAM...';
+
+    try {
+      if (ck.fromMeta.chain === 'XAH') {
+        const xahW = loadedLocalSigner.xah;
+        if (!xahW?.address || !xahW?.seed) throw new Error('Loaded signer JSON missing xah.address / xah.seed');
+        const accRes = await fetch(`/api/l1/xahau-account?address=${encodeURIComponent(xahW.address)}`, { cache: 'no-store' });
+        const acc = await accRes.json();
+        if (!acc.ok || !acc.exists) throw new Error(`Xahau sender ${xahW.address} not funded`);
+        const amountObj = ck.fromMeta.issuer
+          ? {
+              currency: ck.fromMeta.onChainCode || ck.quote.fromAsset,
+              issuer: ck.fromMeta.issuer,
+              value: amounts.formatAtomicToDecimal(ck.quote.amtIn, decOf(ck.quote.fromAsset)),
+            }
+          : ck.quote.amtIn.toString();
+        const txFields = txCodecs.buildXrplPayment({
+          account: xahW.address,
+          destination: ck.depositAddr,
+          amount: amountObj,
+          feeDrops: String(acc.recommendedFeeDrops || '1500'),
+          sequence: Number(acc.sequence),
+          networkId: 21337,
+          memoText: ck.memo,
+        });
+        const signed = txCodecs.signXrplSingleSigAny(txFields, xahW.seed);
+        el.l1CheckoutStatusPill.textContent = 'Broadcasting XAH...';
+        const bcRes = await fetch('/api/l1/xahau-broadcast', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ txBlobHex: signed.txBlobHex, txHash: signed.txHash }),
+        });
+        const bc = await bcRes.json();
+        if (!bc.ok) throw new Error(bc.error || bc.engineResult || 'Xahau broadcast failed');
+        el.l1CheckoutStatusPill.textContent = `Xahau Validated #${bc.ledgerIndex || 'ok'}`;
+        showToast(`Xahau Mainnet EVR deposit validated: ${bc.txHash.slice(0, 14)}...`);
+        startLiveRfqPolling(ck, bc.txHash);
+        return;
+      }
+
+      if (ck.fromMeta.chain === 'XMR') {
+        const xmrW = loadedLocalSigner.xmr;
+        const enote = xmrW?.enote || (Array.isArray(xmrW?.enotes) ? xmrW.enotes[0] : null);
+        if (!xmrW?.spendPrivHex || !xmrW?.viewPrivHex || !enote) {
+          throw new Error('Loaded signer JSON missing xmr spendPrivHex / viewPrivHex / enote');
+        }
+        el.l1CheckoutStatusPill.textContent = 'Fetching 16 Decoys...';
+        const decRes = await fetch('/api/l1/monero-decoys', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ globalIndex: enote.globalIndex, ringSize: 16 }),
+        });
+        const dec = await decRes.json();
+        if (!dec.ok || !Array.isArray(dec.ring) || dec.ring.length !== 16) {
+          throw new Error(dec.error || 'Failed to gather 16 Monero Mainnet decoys');
+        }
+        el.l1CheckoutStatusPill.textContent = 'Signing RingCT v2...';
+        const feePiconero = monero.estimateMoneroFeePiconero(1, 2, {
+          feePerBytePiconero: BigInt(dec.feePerBytePiconero || '20000'),
+          quantizationMask: BigInt(dec.quantizationMask || '10000'),
+        });
+        const enoteAmt = BigInt(enote.amountPiconero);
+        const changeAmt = enoteAmt - ck.quote.amtIn - feePiconero;
+        if (changeAmt <= 0n) {
+          throw new Error(`Monero enote (${enoteAmt}) too small for deposit (${ck.quote.amtIn}) + fee (${feePiconero})`);
+        }
+        const signedXmr = monero.signSingleKeyMoneroRingCtTx({
+          inputs: [{
+            ...enote,
+            amountPiconero: enoteAmt,
+            ring: dec.ring,
+          }],
+          outputs: [
+            { address: ck.depositAddr, amountPiconero: ck.quote.amtIn, isChange: false },
+            { address: xmrW.address, amountPiconero: changeAmt, isChange: true },
+          ],
+          feePiconero,
+          spendPrivKey: xmrW.spendPrivHex,
+          viewPrivKey: xmrW.viewPrivHex,
+          network: 'mainnet',
+        });
+        el.l1CheckoutStatusPill.textContent = 'Broadcasting XMR...';
+        const bcRes = await fetch('/api/l1/monero-broadcast', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ rawHex: signedXmr.rawHex, txid: signedXmr.txid }),
+        });
+        const bc = await bcRes.json();
+        if (!bc.ok) throw new Error(bc.reason || bc.status || bc.error || 'Monero broadcast rejected');
+        el.l1CheckoutStatusPill.textContent = 'XMR Broadcast (Ring 16)';
+        showToast(`Monero Mainnet RingCT v2 broadcast: ${signedXmr.txid.slice(0, 14)}...`);
+        startLiveRfqPolling(ck, signedXmr.txid);
+        return;
+      }
+
+      throw new Error(`Browser direct L1 signer currently enabled for XAH & XMR; use Wallet URI for ${ck.fromMeta.chain}`);
+    } catch (err) {
+      el.l1CheckoutStatusPill.textContent = 'Broadcast Error';
+      el.l1CheckoutReceipt.textContent = `Error: ${err.message}`;
+      showFeedback(el.swapFeedback, `L1 signing/broadcast failed: ${err.message}`, true);
+      el.btnL1SignBroadcast.disabled = false;
+    }
+  }
+
+  async function handleConnectLiveCluster({ silentToast = false } = {}) {
     const raw = el.clusterEndpoints.value.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean);
     const quorum = Number(el.clusterQuorum.value || 1);
     if (raw.length === 0) {
@@ -5254,7 +5689,7 @@
       return;
     }
     el.clusterConnectStatus.textContent = `Querying ${raw.length} validators for ${quorum}-of-${raw.length} quorum…`;
-    liveClient = new client.SuperDexQuorumClient({ endpoints: raw, quorumThreshold: quorum, timeoutMs: 4500 });
+    liveClient = new client.SuperDexQuorumClient({ endpoints: raw, quorumThreshold: quorum, timeoutMs: 7500, writeTimeoutMs: 45000 });
     try {
       const [statusRes, vaultsRes] = await Promise.all([
         liveClient.queryReadQuorum({ type: 'status' }),
@@ -5265,10 +5700,14 @@
         el.clusterConnectStatus.textContent = `Quorum verified (${statusRes.agreedCount}/${statusRes.totalEndpoints}) · Round #${statusRes.value.lastRound}`;
         if (vaultsRes.quorumMet && vaultsRes.value?.vaultAddresses) {
           engineState.vaultAddresses = { ...engineState.vaultAddresses, ...vaultsRes.value.vaultAddresses };
-          engineState.lastRound = statusRes.value.lastRound || engineState.lastRound;
-          renderAll();
+          if (vaultsRes.value.vaultTotals) engineState.vaultTotals = { ...engineState.vaultTotals, ...vaultsRes.value.vaultTotals };
         }
-        showToast(`Connected to Evernode Quorum (${statusRes.agreedCount}/${statusRes.totalEndpoints})`);
+        if (statusRes.value.treasuryBalances) {
+          engineState.treasuryBalances = { ...engineState.treasuryBalances, ...statusRes.value.treasuryBalances };
+        }
+        engineState.lastRound = statusRes.value.lastRound || engineState.lastRound;
+        renderAll();
+        if (!silentToast) showToast(`Connected to Evernode Quorum (${statusRes.agreedCount}/${statusRes.totalEndpoints})`);
       } else {
         el.liveStatusDot.className = 'status-dot crimson';
         el.clusterConnectStatus.textContent = `Quorum not met (${statusRes.agreedCount}/${quorum} required). Running locally in Sandbox.`;
@@ -5276,6 +5715,26 @@
     } catch (err) {
       el.liveStatusDot.className = 'status-dot crimson';
       el.clusterConnectStatus.textContent = `Connection error: ${err.message}`;
+    }
+  }
+
+  async function autoConnectFromHostedMeta() {
+    try {
+      const r = await fetch('/superdex-meta.json', { cache: 'no-store' });
+      if (!r.ok) return;
+      const meta = await r.json();
+      if (!meta || !Array.isArray(meta.endpoints) || meta.endpoints.length === 0) return;
+      el.clusterEndpoints.value = meta.endpoints.join('\n');
+      el.clusterQuorum.value = String(meta.quorumThreshold || meta.endpoints.length);
+      if (meta.vaultAddresses) {
+        engineState.vaultAddresses = { ...engineState.vaultAddresses, ...meta.vaultAddresses };
+      }
+      currentMode = 'live';
+      el.modeLive.classList.add('active');
+      el.modeSandbox.classList.remove('active');
+      await handleConnectLiveCluster({ silentToast: true });
+    } catch {
+      // Static file or offline launch without /superdex-meta.json — stay in Sandbox
     }
   }
 
@@ -5695,7 +6154,72 @@
       el.clusterDrawer.classList.remove('hidden');
       closePopovers();
     });
-    el.btnConnectCluster.addEventListener('click', handleConnectLiveCluster);
+    el.btnConnectCluster.addEventListener('click', () => handleConnectLiveCluster());
+
+    if (el.chkXahRemit) {
+      el.chkXahRemit.addEventListener('change', () => renderSwapPanel());
+    }
+    if (el.btnCloseL1Checkout) {
+      el.btnCloseL1Checkout.addEventListener('click', () => {
+        stopLiveRfqPolling();
+        el.liveL1Checkout.classList.add('hidden');
+      });
+    }
+    if (el.l1WalletFile) {
+      el.l1WalletFile.addEventListener('change', async (evt) => {
+        const file = evt.target.files && evt.target.files[0];
+        if (!file) return;
+        try {
+          const parsed = JSON.parse(await file.text());
+          loadedLocalSigner = parsed;
+          const parts = [];
+          if (parsed?.xah?.address) parts.push(`XAH ${shortenAddr(parsed.xah.address, 6, 4)}`);
+          if (parsed?.xmr?.address) parts.push(`XMR ${shortenAddr(parsed.xmr.address, 6, 4)}`);
+          el.l1WalletFileStatus.textContent = `Signer loaded in RAM (${parts.join(' · ') || 'ready'})`;
+          if (activeLiveCheckout) el.btnL1SignBroadcast.disabled = false;
+        } catch (err) {
+          loadedLocalSigner = null;
+          el.l1WalletFileStatus.textContent = `Invalid signer JSON: ${err.message}`;
+          el.btnL1SignBroadcast.disabled = true;
+        }
+      });
+    }
+    if (el.btnL1SignBroadcast) {
+      el.btnL1SignBroadcast.addEventListener('click', handleSignAndBroadcastLiveL1);
+    }
+    if (el.btnL1QrUri) {
+      el.btnL1QrUri.addEventListener('click', () => {
+        l1CheckoutQrMode = 'uri';
+        renderLiveCheckoutQr();
+      });
+    }
+    if (el.btnL1QrAddr) {
+      el.btnL1QrAddr.addEventListener('click', () => {
+        l1CheckoutQrMode = 'addr';
+        renderLiveCheckoutQr();
+      });
+    }
+    if (el.btnToggleL1Qr && el.l1CheckoutQrPanel) {
+      el.btnToggleL1Qr.addEventListener('click', () => {
+        const willHide = !el.l1CheckoutQrPanel.classList.contains('hidden');
+        el.l1CheckoutQrPanel.classList.toggle('hidden', willHide);
+        el.btnToggleL1Qr.textContent = willHide ? 'Show QR' : 'Hide QR';
+        el.btnToggleL1Qr.setAttribute('aria-expanded', willHide ? 'false' : 'true');
+        if (!willHide) renderLiveCheckoutQr();
+      });
+    }
+    if (el.btnToggleDepositQr && el.depositQrPanel) {
+      el.btnToggleDepositQr.addEventListener('click', () => {
+        const willShow = el.depositQrPanel.classList.contains('hidden');
+        el.depositQrPanel.classList.toggle('hidden', !willShow);
+        el.btnToggleDepositQr.textContent = willShow ? 'Hide QR' : 'QR Code';
+        el.btnToggleDepositQr.setAttribute('aria-expanded', willShow ? 'true' : 'false');
+        if (willShow) {
+          const fromMeta = client.SUPERDEX_COMPLIANT_CATALOG[el.swapFromAsset.value];
+          renderDepositDrawerQr(el.depositUriText.textContent.trim(), fromMeta?.chain);
+        }
+      });
+    }
 
     // 1-Click Copy Ed25519 Key
     el.btnRotateKey.addEventListener('click', () => {
@@ -5960,6 +6484,9 @@
     el.btnCloseDeposit.addEventListener('click', () => el.wrapDepositDrawer.classList.remove('open'));
     el.depositDestAddr.addEventListener('input', () => {
       el.depositDestAddr.dataset.userEdited = '1';
+      if (el.swapToAsset.value === 'EVR') {
+        probeXahauDestAccount(el.depositDestAddr.value.trim());
+      }
       renderSwapPanel();
     });
     el.btnRegisterIntent.addEventListener('click', handleRegisterDepositIntent);
@@ -6827,4 +7354,5 @@
   startLiveTicker();
   startAgeTicker();
   initScrollRevealAndCountUp();
+  autoConnectFromHostedMeta();
 })();

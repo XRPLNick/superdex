@@ -394,6 +394,17 @@ wss://node-5.superdex.evernode.local:8081</textarea>
               </div>
             </div>
 
+            <!-- Atomic Xahau XLS-55d Remit Wallet-Activation Option (Shown when Buying EVR) -->
+            <div class="xah-remit-card hidden" id="wrap-xah-remit">
+              <label class="xah-remit-row" for="chk-xah-remit">
+                <input id="chk-xah-remit" type="checkbox" class="xah-remit-check" />
+                <div class="xah-remit-copy">
+                  <div class="xah-remit-title">Activate Xahau wallet + EVR trustline <span class="xah-remit-tag">XLS-55d Remit</span></div>
+                  <div class="xah-remit-hint" id="xah-remit-hint">Atomically activates a 0 XAH address, auto-creates the EVR trustline, and delivers XAH + EVR in one ~4s tx.</div>
+                </div>
+              </label>
+            </div>
+
             <!-- Collapsible Native L1 Destination & SDEX1 Deposit Memo / Deep-Link Drawer -->
             <div class="morph-wrap" id="wrap-deposit-drawer">
               <div class="morph-inner">
@@ -416,9 +427,16 @@ wss://node-5.superdex.evernode.local:8081</textarea>
                   <div class="uni-code-box">
                     <div class="uni-code-head">
                       <span>WALLET DEEP-LINK URI</span>
-                      <button type="button" class="uni-copy-btn" data-copy-target="deposit-uri-text">Copy</button>
+                      <div class="qr-head-actions">
+                        <button type="button" class="uni-copy-btn" id="btn-toggle-deposit-qr" aria-expanded="false">QR Code</button>
+                        <button type="button" class="uni-copy-btn" data-copy-target="deposit-uri-text">Copy</button>
+                      </div>
                     </div>
                     <code id="deposit-uri-text" class="uni-code-val mono"></code>
+                    <div id="deposit-qr-panel" class="qr-inline-panel hidden">
+                      <div id="deposit-qr-svg" class="qr-svg-frame"></div>
+                      <div id="deposit-qr-caption" class="qr-caption mono">Scan locally — generated in browser RAM, zero external APIs</div>
+                    </div>
                   </div>
                   <div class="uni-sub-desc" id="deposit-note"></div>
                   <button id="btn-register-intent" type="button" class="btn-uni-secondary">Sign &amp; register deposit intent (Ed25519)</button>
@@ -433,6 +451,57 @@ wss://node-5.superdex.evernode.local:8081</textarea>
             </button>
 
             <div id="swap-feedback" class="uni-inline-banner hidden" role="status"></div>
+
+            <!-- Live Non-Custodial In-Browser L1 Swap Checkout (Evernode Quorum Mode) -->
+            <div id="live-l1-checkout" class="uni-sub-card l1-checkout-card hidden" aria-live="polite">
+              <div class="uni-sub-top">
+                <div class="uni-sub-title" id="l1-checkout-title">Live Mainnet L1 Settlement</div>
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <span class="uni-sub-pill emerald-text" id="l1-checkout-status-pill">Awaiting Deposit</span>
+                  <button type="button" class="uni-text-close" id="btn-close-l1-checkout" aria-label="Close live checkout">×</button>
+                </div>
+              </div>
+              <div class="uni-code-box">
+                <div class="uni-code-head">
+                  <span id="l1-checkout-dest-label">DEPOSIT ADDRESS</span>
+                  <button type="button" class="uni-copy-btn" data-copy-target="l1-checkout-address">Copy</button>
+                </div>
+                <code id="l1-checkout-address" class="uni-code-val mono"></code>
+              </div>
+              <div class="uni-code-box" id="l1-checkout-memo-box">
+                <div class="uni-code-head">
+                  <span>SDEX1 MEMO</span>
+                  <button type="button" class="uni-copy-btn" data-copy-target="l1-checkout-memo">Copy</button>
+                </div>
+                <code id="l1-checkout-memo" class="uni-code-val mono"></code>
+              </div>
+              <div class="uni-code-box" id="l1-checkout-qr-box">
+                <div class="uni-code-head">
+                  <span>MOBILE WALLET QR</span>
+                  <div class="qr-head-actions">
+                    <button type="button" class="uni-copy-btn qr-mode-btn active" id="btn-l1-qr-uri" data-qr-mode="uri">Payment URI</button>
+                    <button type="button" class="uni-copy-btn qr-mode-btn" id="btn-l1-qr-addr" data-qr-mode="addr">Address</button>
+                    <button type="button" class="uni-copy-btn" id="btn-toggle-l1-qr" aria-expanded="true">Hide QR</button>
+                  </div>
+                </div>
+                <div id="l1-checkout-qr-panel" class="qr-inline-panel">
+                  <div id="l1-checkout-qr-svg" class="qr-svg-frame"></div>
+                  <div id="l1-checkout-qr-caption" class="qr-caption mono">Client-side SVG QR · Zero third-party servers</div>
+                </div>
+              </div>
+              <div class="l1-signer-box">
+                <div class="l1-signer-head">
+                  <span class="field-label" style="margin:0;">Local Non-Custodial Signer (Browser RAM Only)</span>
+                  <a id="l1-checkout-uri-link" class="l1-uri-link" href="#" target="_blank" rel="noopener">Open Wallet URI</a>
+                </div>
+                <label class="l1-file-label" for="l1-wallet-file">
+                  <input id="l1-wallet-file" type="file" accept=".json" class="l1-file-input" />
+                  <span id="l1-wallet-file-status">Load local signer JSON in browser RAM — private keys never leave this tab</span>
+                </label>
+                <button id="btn-l1-sign-broadcast" type="button" class="btn-uni-secondary l1-sign-btn" disabled>Sign in Browser RAM &amp; Broadcast to Mainnet</button>
+              </div>
+              <div id="l1-checkout-receipt" class="l1-receipt-box hidden mono"></div>
+            </div>
 
             <!-- Animated 4-Stage Cryptographic Execution Stepper Sheet (Expands During/After Execution) -->
             <div class="morph-wrap" id="wrap-exec-stepper">
@@ -624,15 +693,15 @@ wss://node-5.superdex.evernode.local:8081</textarea>
                 <div class="uni-stats-grid">
                   <div class="uni-stat-card">
                     <span class="uni-stat-label" data-i18n="stats.chains">Native L1 chains</span>
-                    <span class="uni-stat-val tabular" data-countup="10">10</span>
+                    <span class="uni-stat-val tabular" data-countup="12">12</span>
                   </div>
                   <div class="uni-stat-card">
                     <span class="uni-stat-label" data-i18n="stats.assets">Compliant assets</span>
-                    <span class="uni-stat-val tabular" data-countup="16">16</span>
+                    <span class="uni-stat-val tabular" data-countup="18">18</span>
                   </div>
                   <div class="uni-stat-card">
                     <span class="uni-stat-label" data-i18n="stats.markets">Cross-chain markets</span>
-                    <span class="uni-stat-val tabular" data-countup="28">28</span>
+                    <span class="uni-stat-val tabular" data-countup="35">35</span>
                   </div>
                   <div class="uni-stat-card is-emerald">
                     <span class="uni-stat-label" data-i18n="stats.enclave">Safe Enclave sealed</span>
@@ -658,7 +727,7 @@ wss://node-5.superdex.evernode.local:8081</textarea>
                     <span data-i18n="bento.c1Cat">Self-Hosted Web App</span>
                   </div>
                   <h3 class="bento-v2-title" data-i18n-html="bento.c1Title">Pick a coin.<br/>Swap native.</h3>
-                  <p class="bento-v2-sub" data-i18n="bento.c1Sub">Trade real L1 coins across 10 blockchains from your own self-hosted app — zero bridges, zero gas.</p>
+                  <p class="bento-v2-sub" data-i18n="bento.c1Sub">Trade real L1 coins across 12 blockchains from your own self-hosted app — zero bridges, zero gas.</p>
                   <button type="button" class="bento-v2-pill" data-jump-view="explore">
                     <span data-i18n="bento.c1Cta">Explore tokens</span>
                     <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>

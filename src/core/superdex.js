@@ -114,6 +114,7 @@ function createInitialState(config = {}, {
     pendingDeposits: {},
     depositIntents: {},
     rfqIntents: {},
+    solverRegistry: {},
     btcUtxos: {},
     ltcUtxos: {},
     adaUtxos: {},
@@ -180,6 +181,7 @@ function enqueueRfqIntent(state, config, outputs, {
   refundAddr = null,
   sourceTxid = null,
   reason = 'explicit_rfq',
+  activateXahAccount = false,
 }) {
   if (state.lastWillActive || state.heir?.status === 'notice_period') {
     return { ok: false, error: 'rfq_disabled_during_wind_down' };
@@ -220,6 +222,8 @@ function enqueueRfqIntent(state, config, outputs, {
   const id = makeCompactRfqId(state);
 
   if (!state.rfqIntents) state.rfqIntents = {};
+  if (!state.solverRegistry) state.solverRegistry = {};
+  const wantActivateXah = Boolean(activateXahAccount && resolvedDestChain === 'XAH');
   const intent = {
     id,
     status: 'open',
@@ -233,6 +237,7 @@ function enqueueRfqIntent(state, config, outputs, {
     destChain: resolvedDestChain,
     destAddr: cleanDest,
     minAmountOut: minOut.toString(),
+    activateXahAccount: wantActivateXah,
     fundedFromVault: Boolean(fundedFromVault),
     refundChain: refundChain || inChain,
     refundAddr: refundAddr || null,
@@ -249,6 +254,8 @@ function enqueueRfqIntent(state, config, outputs, {
     lockedRound: null,
     lockedTimestampMs: null,
     claimExpiresAtRound: null,
+    auctionEndsAtRound: null,
+    bidCount: 0,
     graceExtended: false,
     deliveryClaim: null,
   };
@@ -266,6 +273,7 @@ function enqueueRfqIntent(state, config, outputs, {
     destChain: resolvedDestChain,
     destAddr: cleanDest,
     minAmountOut: minOut.toString(),
+    activateXahAccount: wantActivateXah,
     fillMemo: buildRfqFillMemo(id),
     expiresAtRound: intent.expiresAtRound,
   });
@@ -334,6 +342,52 @@ function refundRfqInput(state, config, intents, outputs, intent, round, reason) 
   });
 }
 
+function touchSolverRegistry(state, solverId, patch = {}) {
+  const id = String(solverId || '').trim();
+  if (!id) return null;
+  if (!state.solverRegistry) state.solverRegistry = {};
+  const existing = state.solverRegistry[id] || {
+    solverId: id,
+    publicKeyHex: null,
+    label: null,
+    supportedAssets: [],
+    venues: [],
+    minEdgeBps: 0,
+    registeredRound: state.lastRound,
+    lastActiveRound: state.lastRound,
+    locksWon: 0,
+    fillsSettled: 0,
+    locksExpired: 0,
+    slashedCount: 0,
+    totalOutbidImprovements: 0,
+  };
+  const cleanPatch = {};
+  for (const [k, v] of Object.entries(patch || {})) {
+    if (v !== undefined) cleanPatch[k] = v;
+  }
+  const next = {
+    ...existing,
+    ...cleanPatch,
+    solverId: id,
+    lastActiveRound: state.lastRound,
+  };
+  state.solverRegistry[id] = next;
+  const keys = Object.keys(state.solverRegistry);
+  if (keys.length > 256) {
+    keys.sort((a, b) => {
+      const ra = Number(state.solverRegistry[a]?.lastActiveRound || 0);
+      const rb = Number(state.solverRegistry[b]?.lastActiveRound || 0);
+      if (ra !== rb) return ra - rb;
+      return a < b ? -1 : a > b ? 1 : 0;
+    });
+    while (keys.length > 256) {
+      const oldest = keys.shift();
+      if (oldest !== id) delete state.solverRegistry[oldest];
+    }
+  }
+  return next;
+}
+
 function slashRfqSolverBond(state, intent) {
   const bondAmt = BigInt(intent.solverBondAmount || '0');
   if (bondAmt <= 0n || !intent.solverBondAsset) return '0';
@@ -370,7 +424,16 @@ function sweepRfqIntents(state, config, intents, outputs, round) {
       intent.lockedRound = null;
       intent.lockedTimestampMs = null;
       intent.claimExpiresAtRound = null;
+      intent.auctionEndsAtRound = null;
+      intent.bidCount = 0;
       intent.deliveryClaim = null;
+      if (prevSolver) {
+        const reg = touchSolverRegistry(state, prevSolver);
+        if (reg) {
+          reg.locksExpired = Number(reg.locksExpired || 0) + 1;
+          if (BigInt(slashed || '0') > 0n) reg.slashedCount = Number(reg.slashedCount || 0) + 1;
+        }
+      }
       outputs.push({
         type: 'rfq_lock_expired',
         intentId: intent.id,
@@ -909,6 +972,7 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
       refundAddr: refundTarget,
       sourceTxid: txid,
       reason: 'explicit_l1_rfq',
+      activateXahAccount: Boolean(parsed.activateXahAccount),
     });
     if (!rfqRes.ok) {
       if (refundTarget) {
@@ -963,6 +1027,7 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
           refundAddr: refundTarget,
           sourceTxid: txid,
           reason: 'jit_overflow_no_internal_route',
+          activateXahAccount: Boolean(parsed.activateXahAccount),
         });
         if (rfqRes.ok) return;
       }
@@ -1039,6 +1104,7 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
           refundAddr: refundTarget,
           sourceTxid: txid,
           reason: `jit_overflow_${swapRes.error || 'insufficient_liquidity'}`,
+          activateXahAccount: Boolean(parsed.activateXahAccount),
         });
         if (rfqRes.ok) return;
       }
@@ -1065,17 +1131,43 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
     }
 
     // Refund any partial unconsumed input if liquidity ran out before remainingIn == 0
-    if (swapRes.amountInRemaining > 0n && refundTarget) {
-      emitOutboundPayoutOrDelay(state, config, intents, outputs, {
-        asset,
-        destChain: chain,
-        destAddr: refundTarget,
-        amount: swapRes.amountInRemaining,
-        timestampMs: round.timestampMs,
-        reason: 'swap_unfilled_remainder_refund',
-        bypassCircuitBreaker: true,
-        alreadyAccountedInVault: true,
-      });
+    if (swapRes.amountInRemaining > 0n) {
+      if (refundTarget) {
+        const prevDelayedLen = state.delayedWithdrawals.length;
+        const prevOutputsLen = outputs.length;
+        const remRes = emitOutboundPayoutOrDelay(state, config, intents, outputs, {
+          asset,
+          destChain: chain,
+          destAddr: refundTarget,
+          amount: swapRes.amountInRemaining,
+          timestampMs: round.timestampMs,
+          reason: 'swap_unfilled_remainder_refund',
+          bypassCircuitBreaker: true,
+          alreadyAccountedInVault: true,
+        });
+        const deferredErr = String(outputs[outputs.length - 1]?.error || '');
+        if (!remRes.emitted && (deferredErr.includes('below_dust') || deferredErr.includes('below_min_utxo'))) {
+          state.delayedWithdrawals.length = prevDelayedLen;
+          outputs.length = prevOutputsLen;
+          creditBalance(state, depositTrader, asset, swapRes.amountInRemaining);
+          outputs.push({
+            type: 'swap_dust_remainder_credited',
+            txid,
+            trader: depositTrader,
+            asset,
+            amount: swapRes.amountInRemaining.toString(),
+          });
+        }
+      } else {
+        creditBalance(state, depositTrader, asset, swapRes.amountInRemaining);
+        outputs.push({
+          type: 'swap_dust_remainder_credited',
+          txid,
+          trader: depositTrader,
+          asset,
+          amount: swapRes.amountInRemaining.toString(),
+        });
+      }
     }
 
     emitOutboundPayoutOrDelay(state, config, intents, outputs, {
@@ -1436,6 +1528,7 @@ function processRound(prevState, config, round) {
   if (!state.nextXmrSubaddrMinor) state.nextXmrSubaddrMinor = 1;
   if (!state.depositIntents) state.depositIntents = {};
   if (!state.rfqIntents) state.rfqIntents = {};
+  if (!state.solverRegistry) state.solverRegistry = {};
   if (!state.processedDirectFills) state.processedDirectFills = [];
   if (!state.ilpStreams) state.ilpStreams = {};
   if (!state.everlinkPeers) state.everlinkPeers = {};
@@ -1601,6 +1694,10 @@ function processRound(prevState, config, round) {
       intent.settledTxid = normTxid;
       intent.settledVout = Number(obs.vout ?? 0);
       intent.deliveredAmountOut = deliveredOut.toString();
+      if (intent.winningSolver) {
+        const reg = touchSolverRegistry(state, intent.winningSolver);
+        if (reg) reg.fillsSettled = Number(reg.fillsSettled || 0) + 1;
+      }
       if (intent.deliveryClaim) {
         delete intent.deliveryClaim.txKeyPrivHex;
         delete intent.deliveryClaim.txKeyNonceHex;
@@ -2237,6 +2334,7 @@ function processRound(prevState, config, round) {
               ttlRounds: input.ttlRounds ?? null,
               fundedFromVault: false,
               reason: `jit_swap_fallback_${res.error || 'insufficient_liquidity'}`,
+              activateXahAccount: Boolean(input.activateXahAccount),
             });
             if (rfqRes.ok) {
               try {
@@ -2282,6 +2380,7 @@ function processRound(prevState, config, round) {
           ttlRounds: input.ttlRounds ?? null,
           fundedFromVault: false,
           reason: 'explicit_hpws_rfq',
+          activateXahAccount: Boolean(input.activateXahAccount),
         });
         if (!rfqRes.ok) throw new Error(rfqRes.error);
         debitBalance(state, input.trader, inAsset, amtIn);
@@ -2301,16 +2400,59 @@ function processRound(prevState, config, round) {
           asset: intent.inputAsset,
           amount: intent.amountIn,
         });
-      } else if (input.action === 'lock_rfq_intent') {
+      } else if (input.action === 'register_solver') {
+        const supportedAssets = Array.isArray(input.supportedAssets)
+          ? [...new Set(input.supportedAssets.map((a) => String(a || '').trim().toUpperCase()).filter((a) => Boolean(config?.assets?.[a])))].slice(0, 32)
+          : [];
+        const venues = Array.isArray(input.venues)
+          ? [...new Set(input.venues.map((v) => String(v || '').trim().slice(0, 32)).filter(Boolean))].slice(0, 16)
+          : [];
+        const label = input.label ? String(input.label).trim().slice(0, 48) : null;
+        const minEdgeBps = Math.max(0, Math.min(5000, Number(input.minEdgeBps ?? 0)));
+        const rec = touchSolverRegistry(state, input.trader, {
+          publicKeyHex: input.publicKeyHex || null,
+          label,
+          supportedAssets,
+          venues,
+          minEdgeBps,
+        });
+        outputs.push({
+          type: 'solver_registered',
+          solver: input.trader,
+          label: rec.label,
+          supportedAssets: rec.supportedAssets,
+          venues: rec.venues,
+          minEdgeBps: rec.minEdgeBps,
+        });
+      } else if (input.action === 'lock_rfq_intent' || input.action === 'bid_rfq_intent') {
         const intentId = String(input.intentId || '').trim();
         const intent = state.rfqIntents?.[intentId];
         if (!intent) throw new Error('unknown_rfq_intent');
-        if (intent.status !== 'open') throw new Error(`rfq_intent_not_open:${intent.status}`);
         if (state.lastRound > Number(intent.expiresAtRound)) throw new Error('rfq_intent_expired');
+
+        const isOutbid =
+          intent.status === 'locked' &&
+          Number(intent.auctionEndsAtRound || 0) >= state.lastRound &&
+          input.trader !== intent.winningSolver;
+        if (intent.status !== 'open' && !isOutbid) {
+          throw new Error(`rfq_intent_not_open:${intent.status}`);
+        }
 
         const promisedOut = toBigInt(input.promisedAmountOut ?? intent.minAmountOut, 'promisedAmountOut');
         if (promisedOut < BigInt(intent.minAmountOut)) {
           throw new Error('promised_amount_below_min_out');
+        }
+        let prevSolver = null;
+        let prevPromised = null;
+        if (isOutbid) {
+          prevSolver = intent.winningSolver;
+          prevPromised = BigInt(intent.promisedAmountOut || intent.minAmountOut);
+          const minOutbidBps = BigInt(Math.max(1, Number(config.rfqMinOutbidBps ?? 10)));
+          const bpsDelta = (prevPromised * minOutbidBps) / 10000n;
+          const minNextBid = prevPromised + (bpsDelta > 0n ? bpsDelta : 1n);
+          if (promisedOut < minNextBid) {
+            throw new Error('bid_below_min_outbid_increment');
+          }
         }
 
         const payoutMode = input.solverPayoutMode === 'l1' ? 'l1' : 'balance';
@@ -2331,6 +2473,12 @@ function processRound(prevState, config, round) {
           bondAsset = String(input.bondAsset || config.rfqSolverBondAsset || intent.inputAsset).trim().toUpperCase();
           debitBalance(state, input.trader, bondAsset, bondAmt);
         }
+        if (isOutbid) {
+          const prevBondAmt = BigInt(intent.solverBondAmount || '0');
+          if (prevBondAmt > 0n && prevSolver && intent.solverBondAsset) {
+            creditBalance(state, prevSolver, intent.solverBondAsset, prevBondAmt);
+          }
+        }
 
         const slowChain = intent.destChain === 'XMR' || intent.destChain === 'BTC' || intent.destChain === 'LTC';
         const claimWindow = Math.max(
@@ -2341,6 +2489,13 @@ function processRound(prevState, config, round) {
             (slowChain ? 450 : 60)
           )
         );
+        const auctionWindow = Math.max(0, Number(config.rfqAuctionWindowRounds ?? 0));
+        if (!isOutbid) {
+          intent.auctionEndsAtRound = auctionWindow > 0 ? (state.lastRound + auctionWindow) : null;
+          intent.bidCount = 1;
+        } else {
+          intent.bidCount = Number(intent.bidCount || 1) + 1;
+        }
         intent.status = 'locked';
         intent.winningSolver = input.trader;
         intent.promisedAmountOut = promisedOut.toString();
@@ -2353,16 +2508,43 @@ function processRound(prevState, config, round) {
         intent.lockedTimestampMs = state.lastTimestampMs;
         intent.claimExpiresAtRound = Math.min(Number(intent.expiresAtRound), state.lastRound + claimWindow);
 
-        outputs.push({
-          type: 'rfq_intent_locked',
-          intentId: intent.id,
-          solver: input.trader,
-          promisedAmountOut: intent.promisedAmountOut,
-          solverBondAsset: bondAsset,
-          solverBondAmount: intent.solverBondAmount,
-          fillMemo: buildRfqFillMemo(intent.id),
-          claimExpiresAtRound: intent.claimExpiresAtRound,
-        });
+        const solverRec = touchSolverRegistry(state, input.trader, { publicKeyHex: input.publicKeyHex || undefined });
+        if (solverRec) {
+          solverRec.locksWon = Number(solverRec.locksWon || 0) + 1;
+          if (isOutbid) {
+            solverRec.totalOutbidImprovements = Number(solverRec.totalOutbidImprovements || 0) + 1;
+          }
+        }
+
+        if (isOutbid) {
+          outputs.push({
+            type: 'rfq_intent_outbid',
+            intentId: intent.id,
+            previousSolver: prevSolver,
+            solver: input.trader,
+            previousPromisedAmountOut: prevPromised.toString(),
+            promisedAmountOut: intent.promisedAmountOut,
+            bidCount: intent.bidCount,
+            auctionEndsAtRound: intent.auctionEndsAtRound,
+            solverBondAsset: bondAsset,
+            solverBondAmount: intent.solverBondAmount,
+            fillMemo: buildRfqFillMemo(intent.id),
+            claimExpiresAtRound: intent.claimExpiresAtRound,
+          });
+        } else {
+          outputs.push({
+            type: 'rfq_intent_locked',
+            intentId: intent.id,
+            solver: input.trader,
+            promisedAmountOut: intent.promisedAmountOut,
+            bidCount: intent.bidCount,
+            auctionEndsAtRound: intent.auctionEndsAtRound,
+            solverBondAsset: bondAsset,
+            solverBondAmount: intent.solverBondAmount,
+            fillMemo: buildRfqFillMemo(intent.id),
+            claimExpiresAtRound: intent.claimExpiresAtRound,
+          });
+        }
       } else if (input.action === 'fill_rfq_internal') {
         const intentId = String(input.intentId || '').trim();
         const intent = state.rfqIntents?.[intentId];
@@ -2431,6 +2613,8 @@ function processRound(prevState, config, round) {
         intent.winningSolver = input.trader;
         intent.settledRound = state.lastRound;
         intent.deliveredAmountOut = fillOut.toString();
+        const intSolverRec = touchSolverRegistry(state, input.trader);
+        if (intSolverRec) intSolverRec.fillsSettled = Number(intSolverRec.fillsSettled || 0) + 1;
 
         outputs.push({
           type: 'rfq_intent_settled',
@@ -2717,8 +2901,10 @@ function processRound(prevState, config, round) {
   sweepRfqIntents(state, config, intents, outputs, round);
 
   // 5. Release delayed withdrawals if trailing-1h velocity window capacity freed up
+  const priorDelayed = state.delayedWithdrawals || [];
+  state.delayedWithdrawals = [];
   const stillDelayed = [];
-  for (const d of state.delayedWithdrawals) {
+  for (const d of priorDelayed) {
     const check = checkAndRecordOutflow(state, config, d.asset, d.amount, round.timestampMs, {
       bypassCircuitBreaker: Boolean(state.heir?.status === 'notice_period' || state.lastWillActive),
     });
@@ -2727,6 +2913,8 @@ function processRound(prevState, config, round) {
       continue;
     }
     // Emit directly bypassing duplicate velocity recording since we just recorded it
+    const prevQueuedLen = state.delayedWithdrawals.length;
+    const prevOutputsLen = outputs.length;
     const res = emitOutboundPayoutOrDelay(state, config, intents, outputs, {
       asset: d.asset,
       destChain: d.destChain,
@@ -2741,10 +2929,12 @@ function processRound(prevState, config, round) {
     if (res.emitted) {
       outputs.push({ type: 'delayed_withdrawal_released', id: d.id, asset: d.asset, amount: d.amount });
     } else {
+      state.delayedWithdrawals.length = prevQueuedLen;
+      outputs.length = prevOutputsLen;
       stillDelayed.push(d);
     }
   }
-  state.delayedWithdrawals = stillDelayed;
+  state.delayedWithdrawals = [...stillDelayed, ...state.delayedWithdrawals];
 
   // 6. Self-funding EVR hosting lease renewal
   runEvrSelfFunding(state, config, intents, outputs);

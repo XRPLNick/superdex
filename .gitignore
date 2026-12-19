@@ -12,4 +12,5 @@ cluster*.backup.json
 *.key
 *.tmp
 *.log
+.superdex-operator-token
 .DS_Store

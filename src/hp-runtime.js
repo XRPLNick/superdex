@@ -2,6 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { spawnSync } = require('child_process');
 const { ed25519 } = require('@noble/curves/ed25519.js');
 const { canonicalStringify } = require('./core/superdex');
 const { executeMultiHopSwap } = require('./core/matcher');
@@ -29,6 +30,7 @@ const READ_QUERY_TYPES = new Set([
   'ilp_stream',
   'rfq_intents',
   'rfq_intent',
+  'solver_federation',
 ]);
 
 function sanitizePublicRfqIntent(intent) {
@@ -234,6 +236,19 @@ function handleReadRequest(state, config, req, codeHash = null, extra = {}) {
       ok: true,
       type: 'rfq_intent',
       intent: sanitizePublicRfqIntent(intent),
+    };
+  }
+  if (type === 'solver_federation') {
+    const solvers = Object.values(state.solverRegistry || {})
+      .filter(Boolean)
+      .sort((a, b) => Number(b.fillsSettled || 0) - Number(a.fillsSettled || 0) || (a.solverId < b.solverId ? -1 : 1));
+    return {
+      ok: true,
+      type: 'solver_federation',
+      rfqAuctionWindowRounds: Number(config.rfqAuctionWindowRounds ?? 0),
+      rfqMinOutbidBps: Number(config.rfqMinOutbidBps ?? 10),
+      rfqProtocolFeeBps: Number(config.rfqProtocolFeeBps ?? config.ammBaseFeeBps ?? 20),
+      solvers,
     };
   }
   if (type === 'status') {
@@ -572,6 +587,14 @@ async function runHotPocketRound(ctx, {
   }
 
   // Consensus round:
+  try {
+    const wdRes = ensureEmbeddedWebDaemon(stateDir, resolvedKeyDir);
+    if (wdRes && wdRes.error) {
+      logger(`web-daemon bootstrap warning: ${wdRes.error}`);
+    }
+  } catch (err) {
+    logger(`web-daemon bootstrap exception: ${err?.message || err}`);
+  }
   const broker = new NplBroker(ctx);
   let preState = loadStateOrInit(stateFile, config, {});
   let preStateDirty = false;
@@ -850,6 +873,149 @@ async function runHotPocketRound(ctx, {
 }
 
 /**
+ * Self-healing bootstrapper for the all-in-one Evernode-hosted Web Terminal &
+ * Private Operator Dashboard daemon (`deploy/sashimono-web-daemon.js`).
+ * Copies `.superdex-web/**` strictly OUTSIDE `contract_fs` (`/contract/web-terminal`)
+ * without ever writing inside `stateDir`, keeping `stateHash` 100% deterministic.
+ */
+function copyDirRecursiveSync(srcDir, dstDir) {
+  fs.mkdirSync(dstDir, { recursive: true });
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    const srcPath = path.join(srcDir, entry.name);
+    const dstPath = path.join(dstDir, entry.name);
+    if (entry.isDirectory()) {
+      copyDirRecursiveSync(srcPath, dstPath);
+    } else if (entry.isFile()) {
+      fs.copyFileSync(srcPath, dstPath);
+    }
+  }
+}
+
+function ensureEmbeddedWebDaemon(stateDir, keyDir = null) {
+  const bundleWebDir = path.join(stateDir, '.superdex-web');
+  const bundledDaemon = path.join(bundleWebDir, 'sashimono-web-daemon.js');
+  if (!fs.existsSync(bundledDaemon)) {
+    return { skipped: true, reason: 'no_embedded_web_bundle' };
+  }
+
+  const marker = `${path.sep}contract_fs${path.sep}`;
+  const contractRoot = stateDir.includes(marker)
+    ? stateDir.split(marker)[0]
+    : path.resolve(stateDir, '..');
+  const targetDir = path.join(contractRoot, 'web-terminal');
+  const pidFile = path.join(targetDir, 'web-daemon.pid');
+
+  try {
+    if (fs.existsSync(pidFile)) {
+      const pid = parseInt(fs.readFileSync(pidFile, 'utf8').trim(), 10);
+      if (Number.isInteger(pid) && pid > 1) {
+        process.kill(pid, 0);
+        const statPath = `/proc/${pid}/stat`;
+        const isZombie = fs.existsSync(statPath) && /\)\s+Z\b/.test(fs.readFileSync(statPath, 'utf8'));
+        const cmdlinePath = `/proc/${pid}/cmdline`;
+        if (!isZombie && (!fs.existsSync(cmdlinePath) || fs.readFileSync(cmdlinePath, 'utf8').includes('sashimono-web-daemon.js'))) {
+          return { running: true, pid };
+        }
+      }
+    }
+  } catch {
+    // stale PID — fall through to relaunch
+  }
+
+  copyDirRecursiveSync(bundleWebDir, targetDir);
+  const daemonEntry = path.join(targetDir, 'sashimono-web-daemon.js');
+  const cacheDir = process.env.SUPERDEX_CACHE_DIR || path.join(contractRoot, 'cache');
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const logFile = path.join(cacheDir, 'web-daemon.log');
+  const inContractFs = stateDir.includes(marker);
+  const resolvedStateFile = inContractFs
+    ? path.join(contractRoot, 'contract_fs', 'seed', 'state', 'state.json')
+    : path.join(stateDir, 'state.json');
+
+  // Scrub every inherited FD >= 3 (especially hpcore control/ro/user/npl pipes) and detach
+  // into a new session outside FUSE contract_fs so hpcore readonly/consensus workers never stall.
+  // Note: Ubuntu dash only supports single-digit FD redirections (0..9); prefer /bin/bash so
+  // multi-digit FDs (>= 10) are cleanly closed instead of triggering dash `exec: 12: not found`.
+  const shellBin = fs.existsSync('/bin/bash')
+    ? '/bin/bash'
+    : fs.existsSync('/usr/bin/bash')
+      ? '/usr/bin/bash'
+      : '/bin/sh';
+  const isBash = shellBin.endsWith('bash');
+
+  const fdScrubLines = isBash
+    ? [
+        'if [ -d "/proc/$$/fd" ]; then',
+        '  for p in /proc/$$/fd/*; do',
+        '    fd=${p##*/}',
+        '    case "$fd" in ""|*[!0-9]*) continue ;; esac',
+        '    [ "$fd" -gt 2 ] && eval "exec ${fd}>&-" 2>/dev/null || true',
+        '  done',
+        'else',
+        '  fd=3',
+        '  while [ "$fd" -lt 128 ]; do',
+        '    eval "exec ${fd}>&-" 2>/dev/null || true',
+        '    fd=$((fd + 1))',
+        '  done',
+        'fi',
+      ]
+    : [
+        'for fd in 3 4 5 6 7 8 9; do',
+        '  eval "exec ${fd}>&-" 2>/dev/null || true',
+        'done',
+      ];
+
+  const launcherScript = [
+    'cd "$SUPERDEX_WEB_TARGET" || exit 1',
+    ...fdScrubLines,
+    'if [ -x /usr/bin/setsid ]; then',
+    '  /usr/bin/setsid "$SUPERDEX_NODE_BIN" "$SUPERDEX_DAEMON_ENTRY" >>"$SUPERDEX_WEB_LOG" 2>&1 </dev/null &',
+    'elif command -v setsid >/dev/null 2>&1; then',
+    '  setsid "$SUPERDEX_NODE_BIN" "$SUPERDEX_DAEMON_ENTRY" >>"$SUPERDEX_WEB_LOG" 2>&1 </dev/null &',
+    'elif [ -x /usr/bin/nohup ]; then',
+    '  /usr/bin/nohup "$SUPERDEX_NODE_BIN" "$SUPERDEX_DAEMON_ENTRY" >>"$SUPERDEX_WEB_LOG" 2>&1 </dev/null &',
+    'else',
+    '  "$SUPERDEX_NODE_BIN" "$SUPERDEX_DAEMON_ENTRY" >>"$SUPERDEX_WEB_LOG" 2>&1 </dev/null &',
+    'fi',
+    'printf "%s\\n" "$!" > "$SUPERDEX_WEB_PID"',
+  ].join('\n');
+
+  const basePath = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+  const sp = spawnSync(shellBin, ['-c', launcherScript], {
+    cwd: targetDir,
+    stdio: ['ignore', 'ignore', 'pipe'],
+    encoding: 'utf8',
+    timeout: 5000,
+    env: {
+      ...process.env,
+      PATH: process.env.PATH ? `${basePath}:${process.env.PATH}` : basePath,
+      CONTRACT_DIR: contractRoot,
+      SUPERDEX_STATE_FILE: resolvedStateFile,
+      SUPERDEX_WEB_TARGET: targetDir,
+      SUPERDEX_NODE_BIN: process.execPath,
+      SUPERDEX_DAEMON_ENTRY: daemonEntry,
+      SUPERDEX_WEB_LOG: logFile,
+      SUPERDEX_WEB_PID: pidFile,
+      ...(keyDir ? { SUPERDEX_KEY_DIR: keyDir } : {}),
+    },
+  });
+
+  let launchedPid = null;
+  try {
+    const parsedPid = parseInt(fs.readFileSync(pidFile, 'utf8').trim(), 10);
+    if (Number.isInteger(parsedPid) && parsedPid > 1) launchedPid = parsedPid;
+  } catch {
+    // ignore pid read failure
+  }
+  const errDetail = sp.error
+    ? sp.error.message
+    : sp.status !== 0
+      ? `exit=${sp.status} stderr=${String(sp.stderr || '').trim()}`
+      : null;
+  return { launched: Boolean(launchedPid && !errDetail), pid: launchedPid, targetDir, ...(errDetail ? { error: errDetail } : {}) };
+}
+
+/**
  * Production HotPocket contract entrypoint (`node index.js` spawned by `hpcore` / Sashimono).
  */
 async function startHotPocketContract() {
@@ -897,6 +1063,7 @@ async function startHotPocketContract() {
 
 module.exports = {
   resolveRuntimeDirs,
+  ensureEmbeddedWebDaemon,
   loadSuperDexConfig,
   handleReadRequest,
   ensureGenesisMeshPeers,

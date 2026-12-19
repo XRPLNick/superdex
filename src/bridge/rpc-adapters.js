@@ -56,7 +56,13 @@ const {
   pointToBytes,
 } = require('../chains/monero');
 const {
+  zcashScriptPubKeyFromAddress,
+  dashScriptPubKeyFromAddress,
+  parseRawZcashTransparentTx,
+} = require('../chains/zcash-dash');
+const {
   buildXrplPayment,
+  buildXahauRemit,
   buildXrplPayChannelClaim,
   buildStellarPaymentTx,
   extractDeliveredAmount,
@@ -765,8 +771,18 @@ class XrplRpcAdapter {
     if (!hasMemo) return null;
 
     const nativeAsset = this.chain === 'XRP' ? 'XRP' : 'XAH';
+    if (tx.TransactionType === 'Remit' && this.chain !== 'XAH') return null;
     const iouDecimals = Number(assetCfg?.decimals ?? this.iouDecimals);
-    const delivered = extractDeliveredAmount(tx, meta, { nativeAsset, iouDecimals });
+    const desiredCurrency = intent.outputAsset === nativeAsset
+      ? nativeAsset
+      : (assetCfg?.onChainCode || intent.outputAsset);
+    const desiredIssuer = intent.outputAsset === nativeAsset ? null : (assetCfg?.issuer || null);
+    const delivered = extractDeliveredAmount(tx, meta, {
+      nativeAsset,
+      iouDecimals,
+      desiredCurrency,
+      desiredIssuer,
+    });
     if (!delivered || delivered.atomic < requiredAmt) return null;
 
     if (intent.outputAsset === nativeAsset) {
@@ -1932,15 +1948,19 @@ class MoneroDaemonRpcAdapter {
   }) {
     this.urls = normalizeEndpointList(rpcUrls, rpcUrl);
     if (this.urls.length === 0) throw new Error('MoneroDaemonRpcAdapter requires rpcUrls or rpcUrl');
-    this.spendPubKey = Buffer.from(String(spendPubKeyHex).trim(), 'hex');
-    this.viewPrivKey = Buffer.from(String(viewPrivKeyHex).trim(), 'hex');
+    const spendHex = spendPubKeyHex ? String(spendPubKeyHex).trim() : '';
+    const viewHex = viewPrivKeyHex ? String(viewPrivKeyHex).trim() : '';
+    this.spendPubKey = spendHex.length === 64 ? Buffer.from(spendHex, 'hex') : null;
+    this.viewPrivKey = viewHex.length === 64 ? Buffer.from(viewHex, 'hex') : null;
     this.maxSubaddrMinor = Number(maxSubaddrMinor || 128);
-    this.subaddressLookup = buildSubaddressLookup({
-      spendPubKey: this.spendPubKey,
-      viewPrivKey: this.viewPrivKey,
-      maxMajor: 0,
-      maxMinor: this.maxSubaddrMinor,
-    });
+    this.subaddressLookup = (this.spendPubKey && this.viewPrivKey)
+      ? buildSubaddressLookup({
+          spendPubKey: this.spendPubKey,
+          viewPrivKey: this.viewPrivKey,
+          maxMajor: 0,
+          maxMinor: this.maxSubaddrMinor,
+        })
+      : new Map();
     this.cacheFile = indexFilePath;
     this.startHeight = startHeight;
     this.maxBlocksPerRound = maxBlocksPerRound !== undefined && maxBlocksPerRound !== null
@@ -2571,6 +2591,20 @@ class SuperDexLiveBridge {
         timeoutMs: Number(this.rpcConfig.xmr?.timeoutMs ?? Math.max(this.timeoutMs, 6000)),
       });
     }
+    if (this.rpcConfig.zec?.rpcUrl && !this.adapters.zec) {
+      this.adapters.zec = new ZcashDashRpcAdapter({
+        chain: 'ZEC',
+        ...this.rpcConfig.zec,
+        timeoutMs: Math.max(this.timeoutMs, 6000),
+      });
+    }
+    if (this.rpcConfig.dash?.rpcUrl && !this.adapters.dash) {
+      this.adapters.dash = new ZcashDashRpcAdapter({
+        chain: 'DASH',
+        ...this.rpcConfig.dash,
+        timeoutMs: Math.max(this.timeoutMs, 6000),
+      });
+    }
   }
 
   _consumeLocalPendingBlame() {
@@ -2743,6 +2777,8 @@ class SuperDexLiveBridge {
       BTC: this.adapters.btc,
       LTC: this.adapters.ltc,
       XMR: this.adapters.xmr,
+      ZEC: this.adapters.zec,
+      DASH: this.adapters.dash,
       SOL: this.adapters.sol,
       ALGO: this.adapters.algo,
       NEAR: this.adapters.near,
@@ -2903,6 +2939,7 @@ class SuperDexLiveBridge {
       } else if (
         intent.type === 'xrpl_payment' ||
         intent.type === 'xahau_payment' ||
+        intent.type === 'xahau_remit' ||
         intent.type === 'xahau_lease_extend' ||
         intent.type === 'xahau_paychannel_claim' ||
         intent.type === 'xrpl_paychannel_claim'
@@ -2929,38 +2966,69 @@ class SuperDexLiveBridge {
         const networkId = chainCfg.networkId !== undefined
           ? (chainCfg.networkId || undefined)
           : (isXah ? 21337 : undefined);
-        const feeDrops = String(Math.max(12, (1 + threshold) * Number(chainCfg.baseFeeDrops ?? 50)));
+        const feeDrops = intent.feeDrops
+          ? String(intent.feeDrops)
+          : String(Math.max(12, (1 + threshold) * Number(chainCfg.baseFeeDrops ?? 50)));
 
-        const txFields = intent.type.endsWith('paychannel_claim')
-          ? buildXrplPayChannelClaim({
-              account: vaultAccount,
-              channelIdHex: intent.channelIdHex,
-              balanceDrops: intent.balanceDrops,
-              amountDrops: intent.amountDrops,
-              signatureHex: intent.signatureHex,
-              publicKeyHex: intent.publicKeyHex,
-              feeDrops,
-              sequence: seq,
-              networkId,
-            })
-          : buildXrplPayment({
-              account: vaultAccount,
-              destination: intent.destAddr || intent.hostAccount,
-              amount: intent.issuer
-                ? {
-                    value: formatAtomicToDecimal(
-                      BigInt(intent.amount),
-                      Number(config?.assets?.[intent.asset]?.decimals ?? 6)
-                    ),
-                    currency: intent.onChainCode || config?.assets?.[intent.asset]?.onChainCode || intent.asset,
-                    issuer: intent.issuer,
-                  }
-                : intent.amount,
-              feeDrops,
-              sequence: seq,
-              networkId,
-              memoText: intent.reason || intent.type,
-            });
+        let txFields;
+        if (intent.type.endsWith('paychannel_claim')) {
+          txFields = buildXrplPayChannelClaim({
+            account: vaultAccount,
+            channelIdHex: intent.channelIdHex,
+            balanceDrops: intent.balanceDrops,
+            amountDrops: intent.amountDrops,
+            signatureHex: intent.signatureHex,
+            publicKeyHex: intent.publicKeyHex,
+            feeDrops,
+            sequence: seq,
+            networkId,
+          });
+        } else if (intent.type === 'xahau_remit') {
+          const remitAmounts = [];
+          if (intent.starterXahDrops && BigInt(intent.starterXahDrops) > 0n) {
+            remitAmounts.push(String(intent.starterXahDrops));
+          }
+          remitAmounts.push(
+            intent.issuer
+              ? {
+                  value: formatAtomicToDecimal(
+                    BigInt(intent.amount),
+                    Number(config?.assets?.[intent.asset]?.decimals ?? 6)
+                  ),
+                  currency: intent.onChainCode || config?.assets?.[intent.asset]?.onChainCode || intent.asset,
+                  issuer: intent.issuer,
+                }
+              : intent.amount
+          );
+          txFields = buildXahauRemit({
+            account: vaultAccount,
+            destination: intent.destAddr || intent.hostAccount,
+            amounts: remitAmounts,
+            feeDrops,
+            sequence: seq,
+            networkId,
+            memoText: intent.reason || intent.type,
+          });
+        } else {
+          txFields = buildXrplPayment({
+            account: vaultAccount,
+            destination: intent.destAddr || intent.hostAccount,
+            amount: intent.issuer
+              ? {
+                  value: formatAtomicToDecimal(
+                    BigInt(intent.amount),
+                    Number(config?.assets?.[intent.asset]?.decimals ?? 6)
+                  ),
+                  currency: intent.onChainCode || config?.assets?.[intent.asset]?.onChainCode || intent.asset,
+                  issuer: intent.issuer,
+                }
+              : intent.amount,
+            feeDrops,
+            sequence: seq,
+            networkId,
+            memoText: intent.reason || intent.type,
+          });
+        }
 
         const msig = await collectMultiSignOverNpl({
           broker,
@@ -3448,6 +3516,152 @@ function resolveCanonicalIntentResults(intents, resVotes, localResults = []) {
   return resolved;
 }
 
+/**
+ * Zcash (ZEC) & Dash (DASH) Direct-Delivery & Broadcast Adapter
+ * Supports both JSON-RPC (`getrawtransaction`, `sendrawtransaction`) and Esplora-style REST endpoints.
+ */
+class ZcashDashRpcAdapter {
+  constructor({
+    chain = 'ZEC',
+    rpcUrl,
+    rpcUser = '',
+    rpcPassword = '',
+    timeoutMs = 8000,
+  } = {}) {
+    this.chain = String(chain || 'ZEC').toUpperCase();
+    this.rpcUrl = String(rpcUrl || '').replace(/\/+$/, '');
+    this.rpcUser = rpcUser;
+    this.rpcPassword = rpcPassword;
+    this.timeoutMs = timeoutMs;
+  }
+
+  _authHeader() {
+    if (this.rpcUser || this.rpcPassword) {
+      return `Basic ${Buffer.from(`${this.rpcUser}:${this.rpcPassword}`, 'utf8').toString('base64')}`;
+    }
+    return null;
+  }
+
+  async broadcastTx(rawHex) {
+    if (!this.rpcUrl) return { ok: false, error: `Missing ${this.chain} rpcUrl` };
+    try {
+      const result = await jsonRpcCall(this.rpcUrl, 'sendrawtransaction', [rawHex], {
+        authHeader: this._authHeader(),
+        timeoutMs: this.timeoutMs,
+      });
+      if (typeof result === 'string' && /^[0-9a-f]{64}$/i.test(result.trim())) {
+        return { ok: true, txid: normalizeChainTxid(this.chain, result.trim()) };
+      }
+    } catch {
+      // fallback to Esplora-style POST /tx
+    }
+    try {
+      const res = await httpRequest(`${this.rpcUrl}/tx`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain' },
+        body: rawHex,
+        timeoutMs: this.timeoutMs,
+      });
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        return { ok: true, txid: normalizeChainTxid(this.chain, res.text.trim()) };
+      }
+      return { ok: false, error: `HTTP ${res.statusCode}: ${res.text.slice(0, 120)}` };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  }
+
+  async verifyDirectDelivery(intent, config) {
+    const txid = normalizeChainTxid(this.chain, intent?.deliveryClaim?.txid || '');
+    if (!/^[0-9a-f]{64}$/.test(txid)) return null;
+    const minAmount = BigInt(intent.promisedAmountOut || intent.minAmountOut || '0');
+    if (minAmount <= 0n) return null;
+
+    let expectedSpkHex;
+    try {
+      expectedSpkHex = (
+        this.chain === 'ZEC'
+          ? zcashScriptPubKeyFromAddress(intent.destAddr)
+          : dashScriptPubKeyFromAddress(intent.destAddr)
+      ).toString('hex');
+    } catch {
+      return null;
+    }
+
+    let rawHex = null;
+    let confirmations = 0;
+
+    try {
+      const result = await jsonRpcCall(this.rpcUrl, 'getrawtransaction', [txid, 1], {
+        authHeader: this._authHeader(),
+        timeoutMs: this.timeoutMs,
+      });
+      if (result && result.hex) {
+        rawHex = String(result.hex).trim();
+        confirmations = Number(result.confirmations || 0);
+      }
+    } catch {
+      // fallback to Esplora-style REST endpoints
+    }
+
+    if (!rawHex) {
+      try {
+        const [tipRes, txMetaRes, hexRes] = await Promise.all([
+          httpRequest(`${this.rpcUrl}/blocks/tip/height`, { timeoutMs: this.timeoutMs }),
+          httpRequest(`${this.rpcUrl}/tx/${txid}`, { timeoutMs: this.timeoutMs }),
+          httpRequest(`${this.rpcUrl}/tx/${txid}/hex`, { timeoutMs: this.timeoutMs }),
+        ]);
+        if (tipRes.statusCode === 200 && txMetaRes.statusCode === 200 && hexRes.statusCode === 200) {
+          const tip = Number(tipRes.text.trim());
+          const meta = JSON.parse(txMetaRes.text || '{}');
+          if (meta?.status?.confirmed && Number.isFinite(tip) && Number(meta.status.block_height) > 0) {
+            confirmations = Math.max(0, tip - Number(meta.status.block_height) + 1);
+            rawHex = hexRes.text.trim();
+          }
+        }
+      } catch {
+        return null;
+      }
+    }
+
+    if (!rawHex) return null;
+    const reqConfs = getRequiredConfirmations(config, this.chain, minAmount);
+    if (confirmations < reqConfs) return null;
+
+    let parsed;
+    try {
+      parsed = this.chain === 'ZEC'
+        ? parseRawZcashTransparentTx(rawHex)
+        : parseRawBitcoinTx(rawHex);
+    } catch {
+      return null;
+    }
+    if (normalizeChainTxid(this.chain, parsed.txid) !== txid) return null;
+
+    const expectedMemo = buildRfqFillMemo(intent.id);
+    const hasMemo = (parsed.opReturns || []).some((buf) => buf.toString('utf8').trim() === expectedMemo);
+    if (!hasMemo) return null;
+
+    let matchedVout = -1;
+    let totalToDest = 0n;
+    for (const out of parsed.outputs || []) {
+      if (out.scriptPubKeyHex === expectedSpkHex) {
+        if (matchedVout < 0) matchedVout = out.vout;
+        totalToDest += BigInt(out.valueSats);
+      }
+    }
+    if (totalToDest < minAmount) return null;
+
+    return {
+      verified: true,
+      txid,
+      vout: matchedVout >= 0 ? matchedVout : 0,
+      amountAtomic: totalToDest.toString(),
+      confirmations,
+    };
+  }
+}
+
 module.exports = {
   httpRequest,
   jsonRpcCall,
@@ -3458,6 +3672,7 @@ module.exports = {
   resolveCanonicalIntentResults,
   BitcoindRpcAdapter,
   BitcoinEsploraBinaryAdapter,
+  ZcashDashRpcAdapter,
   XrplRpcAdapter,
   StellarHorizonAdapter,
   CardanoKoiosBinaryAdapter,

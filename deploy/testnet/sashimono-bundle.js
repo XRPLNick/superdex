@@ -21,6 +21,7 @@ const zlib = require('zlib');
 const { spawnSync } = require('child_process');
 
 const { buildContract } = require('../../scripts/build-contract');
+const { buildWebBundle } = require('../../scripts/build-web');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const SASHIMONO_IMAGE = process.env.SUPERDEX_SASHIMONO_IMAGE || 'docker.io/evernode/sashimono:hp.latest-ubt.20.04-njs.20';
@@ -192,6 +193,21 @@ function decodeFlatBsonDocument(buf) {
 // ---------------------------------------------------------------------------
 // 3. Sashimono Bundle Packager + Container `/usr/bin/unzip -t` Verification
 // ---------------------------------------------------------------------------
+function collectWebFilesRecursive(baseDir, relPrefix = '') {
+  const entries = [];
+  if (!fs.existsSync(baseDir)) return entries;
+  for (const item of fs.readdirSync(baseDir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+    const full = path.join(baseDir, item.name);
+    const rel = relPrefix ? `${relPrefix}/${item.name}` : item.name;
+    if (item.isDirectory()) {
+      entries.push(...collectWebFilesRecursive(full, rel));
+    } else if (item.isFile()) {
+      entries.push({ name: `.superdex-web/web/${rel}`, data: fs.readFileSync(full), mode: 0o644 });
+    }
+  }
+  return entries;
+}
+
 function buildSashimonoBundle({
   rootDir = ROOT,
   configPath = null,
@@ -206,6 +222,8 @@ function buildSashimonoBundle({
   outZipPath = null,
   verifyUnzip = false,
   keyDirEnv = null,
+  includeWebTerminal = null,
+  clusterWebMeta = null,
 } = {}) {
   let fileConfig = {};
   if (configPath) {
@@ -242,21 +260,54 @@ function buildSashimonoBundle({
     hpOverride.mesh = { ...hpOverride.mesh, known_peers: knownPeers };
   }
 
-  const installSh = [
+  const bundleWeb = includeWebTerminal !== null ? Boolean(includeWebTerminal) : Boolean(clusterWebMeta);
+  const installLines = [
     '#!/bin/sh',
     'set -e',
     'mkdir -p -m 700 /contract/keys /contract/cache',
     'if [ -d /var/tmp ] && [ -w /var/tmp ]; then mkdir -p -m 700 /var/tmp/superdex-keys || true; fi',
-    'exit 0',
-    '',
-  ].join('\n');
+  ];
+  if (bundleWeb) {
+    installLines.push(
+      'if [ -f ./.superdex-web/sashimono-web-daemon.js ]; then',
+      '  mkdir -p /contract/web-terminal /contract/cache',
+      '  cp -r ./.superdex-web/* /contract/web-terminal/',
+      '  if [ -x /bin/bash ]; then',
+      '    /bin/bash -c \'cd /contract/web-terminal && if [ -d /proc/$$/fd ]; then for p in /proc/$$/fd/*; do fd=${p##*/}; case "$fd" in ""|*[!0-9]*) continue ;; esac; [ "$fd" -gt 2 ] && eval "exec ${fd}>&-" 2>/dev/null || true; done; else for ((fd=3; fd<128; fd++)); do eval "exec ${fd}>&-" 2>/dev/null || true; done; fi; if [ -x /usr/bin/setsid ]; then /usr/bin/setsid /usr/bin/node /contract/web-terminal/sashimono-web-daemon.js >>/contract/cache/web-daemon.log 2>&1 </dev/null & else nohup /usr/bin/node /contract/web-terminal/sashimono-web-daemon.js >>/contract/cache/web-daemon.log 2>&1 </dev/null & fi; echo $! > /contract/web-terminal/web-daemon.pid\'',
+      '  else',
+      '    sh -c \'cd /contract/web-terminal && for fd in 3 4 5 6 7 8 9; do eval "exec ${fd}>&-" 2>/dev/null || true; done; if [ -x /usr/bin/setsid ]; then /usr/bin/setsid /usr/bin/node /contract/web-terminal/sashimono-web-daemon.js >>/contract/cache/web-daemon.log 2>&1 </dev/null & else nohup /usr/bin/node /contract/web-terminal/sashimono-web-daemon.js >>/contract/cache/web-daemon.log 2>&1 </dev/null & fi; echo $! > /contract/web-terminal/web-daemon.pid\'',
+      '  fi',
+      'fi'
+    );
+  }
+  installLines.push('exit 0', '');
+  const installSh = installLines.join('\n');
 
-  const zipBuffer = buildDeterministicZip([
+  const zipEntries = [
     { name: 'index.js', data: fs.readFileSync(built.bundleFile), mode: 0o644 },
     { name: 'superdex.config.json', data: fs.readFileSync(path.join(built.outDir, 'superdex.config.json')), mode: 0o644 },
     { name: 'hp.cfg.override', data: Buffer.from(JSON.stringify(hpOverride, null, 2) + '\n', 'utf8'), mode: 0o644 },
     { name: 'install.sh', data: Buffer.from(installSh, 'utf8'), mode: 0o755 },
-  ]);
+  ];
+
+  if (bundleWeb) {
+    const webDir = path.join(rootDir, 'web');
+    if (!fs.existsSync(path.join(webDir, 'superdex-browser.js'))) {
+      buildWebBundle({ rootDir });
+    }
+    const daemonSrc = path.join(rootDir, 'deploy', 'sashimono-web-daemon.js');
+    if (!fs.existsSync(daemonSrc)) {
+      throw new Error(`Missing embedded web daemon source: ${daemonSrc}`);
+    }
+    const { operatorToken: _neverPackPlaintext, ...safeMeta } = clusterWebMeta || {};
+    zipEntries.push(
+      { name: '.superdex-web/sashimono-web-daemon.js', data: fs.readFileSync(daemonSrc), mode: 0o755 },
+      { name: '.superdex-web/cluster-web.json', data: Buffer.from(JSON.stringify(safeMeta, null, 2) + '\n', 'utf8'), mode: 0o644 },
+      ...collectWebFilesRecursive(webDir)
+    );
+  }
+
+  const zipBuffer = buildDeterministicZip(zipEntries);
 
   const zipPath = outZipPath || path.join(built.outDir, 'superdex-sashimono-bundle.zip');
   fs.mkdirSync(path.dirname(zipPath), { recursive: true });

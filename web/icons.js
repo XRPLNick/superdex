@@ -8,7 +8,7 @@
    * - RLUSD: official Ripple USD #006AFF blue disc + verbatim white Ripple triskelion
    * - USDC / EURC: official Circle stablecoin broken-ring system (#2775CA / #1E56DF)
    * - BTC, LTC, XMR, SOL, ALGO, NEAR, ADA, XRP, XLM: verbatim official upstream vector geometry
-   * 100% inline SVG — zero external CDNs, works offline and on IPFS.
+   * 100% inline SVG — works completely offline.
    */
 
   let _uid = 0;
@@ -18,6 +18,8 @@
     BTC: 'BTC',
     LTC: 'LTC',
     XMR: 'XMR',
+    ZEC: 'ZEC',
+    DASH: 'DASH',
     SOL: 'SOL',
     ALGO: 'ALGO',
     NEAR: 'NEAR',
@@ -37,6 +39,8 @@
     BTC: 'Bitcoin',
     LTC: 'Litecoin',
     XMR: 'Monero',
+    ZEC: 'Zcash',
+    DASH: 'Dash',
     SOL: 'Solana',
     ALGO: 'Algorand',
     NEAR: 'NEAR',
@@ -50,6 +54,8 @@
     BTC:       { hex: '#F7931A', rgb: '247, 147, 26',  chain: 'BTC' },
     LTC:       { hex: '#345D9D', rgb: '52, 93, 157',   chain: 'LTC' },
     XMR:       { hex: '#FF6600', rgb: '255, 102, 0',   chain: 'XMR' },
+    ZEC:       { hex: '#F4B728', rgb: '244, 183, 40',  chain: 'ZEC' },
+    DASH:      { hex: '#008CE7', rgb: '0, 140, 231',   chain: 'DASH' },
     SOL:       { hex: '#9945FF', rgb: '153, 69, 255',  chain: 'SOL' },
     ALGO:      { hex: '#17CAC6', rgb: '23, 202, 198',  chain: 'ALGO' },
     NEAR:      { hex: '#00EC97', rgb: '0, 236, 151',   chain: 'NEAR' },
@@ -96,6 +102,25 @@
           </g>
         </svg>`;
       }
+
+      // Official CoinMarketCap #1437 Zcash (#141414 outer coin rim + #F4B728 gold disc + #141414 Z-bar)
+      case 'ZEC':
+        return `<svg ${wh} viewBox="0 0 32 32" fill="none" aria-hidden="true">
+          <circle cx="16" cy="16" r="16" fill="#141414"/>
+          <circle cx="16" cy="16" r="13.2" fill="#F4B728"/>
+          <g transform="translate(4, 4) scale(1)">
+            <path fill="#141414" d="M10.992 4.418h2.014v2.014l3.275-.002v1.826l-5.08 6.889h5.08v2.423h-3.275v2.006h-2.012v-2.006H7.72v-1.826l5.074-6.888H7.719V6.432h3.273z"/>
+          </g>
+        </svg>`;
+
+      // Official CoinMarketCap #131 Dash (#008CE7 Dash blue disc + forward-leaning white D & center dash bar)
+      case 'DASH':
+        return `<svg ${wh} viewBox="0 0 32 32" fill="none" aria-hidden="true">
+          <circle cx="16" cy="16" r="16" fill="#008CE7"/>
+          <g transform="translate(6.1, 6.4) scale(0.80)">
+            <path fill="#FFFFFF" d="M3.21 9.967c-2.288 0-2.615 1.49-2.83 2.393A41 41 0 0 0 0 14.02h8.947c2.29 0 2.617-1.492 2.832-2.394.285-1.178.379-1.66.379-1.66zM15.72 2.26H6.982L6.26 6.307l7.884.01c3.885 0 5.03 1.41 4.997 3.748-.019 1.196-.537 3.225-.762 3.884-.598 1.753-1.827 3.749-6.435 3.744l-7.666-.004-.725 4.052h8.718c3.075 0 4.38-.36 5.767-.995 3.071-1.426 4.9-4.455 5.633-8.41C24.76 6.448 23.403 2.26 15.72 2.26z"/>
+          </g>
+        </svg>`;
 
       // Official CoinMarketCap #5426 Solana Foundation 3-bar chevron mark on pure black disc
       case 'SOL': {
