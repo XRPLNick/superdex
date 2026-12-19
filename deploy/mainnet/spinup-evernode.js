@@ -214,6 +214,7 @@ async function queryXrplAccount(rpcUrl, address, lineFilter = null) {
       hasLine: false,
       lineBalance: 0,
       lineBalanceStr: '0',
+      lineLimit: 0,
     };
   }
   const drops = info.account_data.Balance || '0';
@@ -228,6 +229,7 @@ async function queryXrplAccount(rpcUrl, address, lineFilter = null) {
     hasLine: false,
     lineBalance: 0,
     lineBalanceStr: '0',
+    lineLimit: 0,
   };
   if (lineFilter) {
     const lines = await jsonRpcPost(rpcUrl, 'account_lines', {
@@ -240,6 +242,7 @@ async function queryXrplAccount(rpcUrl, address, lineFilter = null) {
       out.hasLine = true;
       out.lineBalance = Number(hit.balance || 0);
       out.lineBalanceStr = String(hit.balance || '0');
+      out.lineLimit = Number(hit.limit || 0);
     }
   }
   return out;
@@ -1911,6 +1914,20 @@ async function spinupEvernode({
     xahTenant = await queryXrplAccount(XAHAU_RPC_URL, wallets.tenant.address, { peer: EVR_ISSUER, currency: 'EVR' });
     xahVaultInfo = await queryXrplAccount(XAHAU_RPC_URL, xahVaultAddr, { peer: EVR_ISSUER, currency: 'EVR' });
   }
+  if (xahVaultInfo.exists && (xahVaultInfo.flags & LSF_DISABLE_MASTER) === 0 && (!xahVaultInfo.hasLine || Number(xahVaultInfo.lineLimit || 0) < 1_000_000)) {
+    console.log(`[Phase 0] Authorizing EVR trustline limit (1B EVR) on Xahau vault ${xahVaultAddr} before master-key retirement...`);
+    const vaultEvrLineTx = buildXrplTrustSet({
+      account: xahVaultAddr,
+      currency: 'EVR',
+      issuer: EVR_ISSUER,
+      limitValue: '1000000000',
+      feeDrops: '50',
+      sequence: xahVaultInfo.sequence,
+      networkId: 21337,
+    });
+    await submitAndWaitXrplTx(XAHAU_RPC_URL, 'XAH', signXrplSingleSigAny(vaultEvrLineTx, wallets.vaultBootstrap.XAH.seed));
+    xahVaultInfo = await queryXrplAccount(XAHAU_RPC_URL, xahVaultAddr, { peer: EVR_ISSUER, currency: 'EVR' });
+  }
 
   // Probe optional funded MultiSign bootstrap vaults for XRP & XLM; when unfunded ($0 default),
   // omit them from configuredVaultAccounts so the cluster derives born-masterless ed25519_FROST vaults!
@@ -1918,7 +1935,7 @@ async function spinupEvernode({
     XRPL_RPC_URL,
     wallets.vaultBootstrap.XRP.address,
     { peer: RLUSD_ISSUER, currency: RLUSD_HEX }
-  ).catch(() => ({ exists: false, balance: 0, flags: 0, sequence: 0, hasLine: false }));
+  ).catch(() => ({ exists: false, balance: 0, flags: 0, sequence: 0, hasLine: false, lineLimit: 0 }));
   const xrpRot = rotateRetiredVaultBootstrapIfNeeded(
     wallets,
     'XRP',
@@ -1927,10 +1944,10 @@ async function spinupEvernode({
   );
   if (xrpRot.rotated) {
     console.log(`[Phase 0] Rotated previously retired XRPL vault (${xrpRot.previousAddress}) -> fresh bootstrap ${xrpRot.wallet.address}`);
-    xrpVaultInfo = { exists: false, balance: 0, flags: 0, sequence: 0, hasLine: false };
+    xrpVaultInfo = { exists: false, balance: 0, flags: 0, sequence: 0, hasLine: false, lineLimit: 0 };
   }
   let xrpBootstrapActive = Boolean(xrpVaultInfo.exists && xrpVaultInfo.balance >= 1.50);
-  if (xrpBootstrapActive && !xrpVaultInfo.hasLine) {
+  if (xrpBootstrapActive && (!xrpVaultInfo.hasLine || Number(xrpVaultInfo.lineLimit || 0) < 1_000_000)) {
     console.log(`[Phase 0] Setting RLUSD trustline on funded XRPL vault ${wallets.vaultBootstrap.XRP.address} before master-key retirement...`);
     const rlusdTx = buildXrplTrustSet({
       account: wallets.vaultBootstrap.XRP.address,

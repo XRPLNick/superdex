@@ -712,7 +712,8 @@ class XrplRpcAdapter {
 
   async submitMultiSigned(txBlobHex, expectedTxHash = null) {
     const res = await this.rpc('submit', { tx_blob: txBlobHex });
-    const engine = res.engine_result || '';
+    const engine = String(res.engine_result || '');
+    const msg = res.engine_result_message ? `: ${res.engine_result_message}` : '';
     const ok = engine === 'tesSUCCESS' || engine === 'terQUEUED' || engine === 'tefALREADY';
     if (ok) {
       return {
@@ -723,19 +724,22 @@ class XrplRpcAdapter {
       };
     }
     // Idempotent geo-anycast recovery: if a sibling validator's identical MultiSigned blob already
-    // closed in a ledger (e.g. tefPAST_SEQ), verify the exact txHash directly via `tx` lookup!
+    // closed in a ledger (e.g. tefPAST_SEQ), verify the exact expectedTxHash directly via `tx` lookup.
+    // Never treat hard failures (tec*, tem*, tel*) or unvalidated fee-claim txs as ok!
     const lookupHash = expectedTxHash || res.tx_json?.hash || null;
-    if (lookupHash) {
+    const isHardFailure = engine.startsWith('tec') || engine.startsWith('tem') || engine.startsWith('tel');
+    if (expectedTxHash && !isHardFailure) {
       try {
-        const txRes = await this.rpc('tx', { transaction: lookupHash });
+        const txRes = await this.rpc('tx', { transaction: expectedTxHash });
+        const metaRes = txRes?.meta?.TransactionResult || txRes?.engine_result || null;
         const confirmedOk = txRes?.validated === true
-          ? txRes?.meta?.TransactionResult === 'tesSUCCESS'
-          : Boolean(txRes?.Account || txRes?.tx_json?.Account);
+          ? metaRes === 'tesSUCCESS'
+          : (Boolean(txRes?.Account || txRes?.tx_json?.Account) && (!metaRes || metaRes === 'tesSUCCESS'));
         if (confirmedOk) {
           return {
             ok: true,
             engineResult: engine || 'tefALREADY_CONFIRMED',
-            txHash: lookupHash,
+            txHash: expectedTxHash,
             duplicate: true,
             error: null,
           };
@@ -748,7 +752,7 @@ class XrplRpcAdapter {
       ok: false,
       engineResult: engine,
       txHash: lookupHash,
-      error: engine || 'submit_failed',
+      error: engine ? `${engine}${msg}` : 'submit_failed',
     };
   }
 

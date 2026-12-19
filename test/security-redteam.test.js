@@ -1025,6 +1025,79 @@ describe('Red-Team Cybersecurity Audit Regression Suite (All 11 Audit Vectors)',
         }),
         /stale signer set/
       );
+
+      // Case C5: tecINSUFFICIENT_RESERVE MUST fail immediately in retireMasterKey (never falsely succeed via open-ledger tx lookup)
+      const lowReserveVault = makeXrplKey();
+      const tecServer = http.createServer((req, res) => {
+        let body = '';
+        req.on('data', (c) => { body += c; });
+        req.on('end', () => {
+          const parsed = JSON.parse(body || '{}');
+          if (parsed.method === 'account_info') {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              result: {
+                status: 'success',
+                account_data: { Account: lowReserveVault.address, Sequence: 1, Flags: 0 },
+                signer_lists: [],
+              },
+            }));
+            return;
+          }
+          if (parsed.method === 'submit') {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              result: {
+                status: 'success',
+                engine_result: 'tecINSUFFICIENT_RESERVE',
+                engine_result_message: 'Insufficient reserve to add signer list.',
+                tx_json: { hash: 'AA'.repeat(32) },
+              },
+            }));
+            return;
+          }
+          if (parsed.method === 'tx') {
+            // Simulate open-ledger fee-claim tx appearing with Account set and validated=false
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              result: {
+                status: 'success',
+                Account: lowReserveVault.address,
+                validated: false,
+              },
+            }));
+            return;
+          }
+          res.writeHead(404);
+          res.end('{}');
+        });
+      });
+      await new Promise((resolve) => tecServer.listen(0, '127.0.0.1', resolve));
+      const tecRpcUrl = `http://127.0.0.1:${tecServer.address().port}`;
+      try {
+        const t0 = Date.now();
+        await assert.rejects(
+          () => retireMasterKey({
+            clusterNodes: nodes,
+            chain: 'XAH',
+            rpcUrl: tecRpcUrl,
+            masterSecret: lowReserveVault.seed,
+            expectedVaultAccount: lowReserveVault.address,
+            networkId: 21337,
+            pollIntervalMs: 10,
+            queryNodeStatusFn: async () => ({
+              ok: true,
+              vaultAddresses: { XAH: lowReserveVault.address },
+              signerList: { quorum: 7, xrplSigners },
+            }),
+            logger: () => {},
+          }),
+          /tecINSUFFICIENT_RESERVE/
+        );
+        assert.ok(Date.now() - t0 < 5000, 'tecINSUFFICIENT_RESERVE must fail immediately instead of timing out');
+      } finally {
+        await new Promise((resolve) => tecServer.close(resolve));
+      }
     } finally {
       await new Promise((resolve) => xrplRpcServer.close(resolve));
       await new Promise((resolve) => horizonServer.close(resolve));
