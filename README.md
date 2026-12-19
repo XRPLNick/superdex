@@ -165,25 +165,27 @@ docker run --rm \
     --federation-peers https://cluster-a.example:30333,https://cluster-b.example:30333
 ```
 
-### Multi-Cluster `FederatedSolverMesh`, Persistent Reservations & Pluggable Stores
+### Multi-Cluster `FederatedSolverMesh`, Persistent Reservations & Distributed Stores
 
 Run **one** `FederatedSolverMesh` process against any number of SuperDex clusters rather than launching multiple uncoordinated solver processes against the same L1 wallet file:
 
-- **Persistent `0600` Reservations (`AtomicFileReservationStore`)**: `SolverQuoteResponder` saves active commitments atomically (`tmp` -> `0600` -> `rename`) into `<stateDir>/solver-reservations-<scopeKey>.json` keyed by wallet/solver scope, prunes expired entries on startup, and promotes quoted reservations to `locked` / `delivery_submitted` holds until BFT settlement completes or expires.
+- **Persistent `0600` Reservations & Fail-Closed Corruption Pause (`AtomicFileReservationStore`)**: `SolverQuoteResponder` saves active commitments atomically (`tmp` -> `0600` -> `rename`) into `<stateDir>/solver-reservations-<scopeKey>.json` keyed by wallet/solver scope, prunes expired entries on startup, and promotes quoted reservations to `locked` / `delivery_submitted` holds until BFT settlement completes or expires. If an existing reservation file cannot be read, parsed, or schema-validated, the store throws `RESERVATION_STORE_CORRUPTED`, refuses all overwrites, and `SolverQuoteResponder` **pauses quoting (`quotingPaused = true`)** so live inventory cannot be over-committed while in-flight locked swaps finish settling. Operators recover safely via `recoverCorruptedStore({ intentsByCluster })`, which archives the damaged file to `*.corrupt-<ts>.bak` (`0600`), re-adopts live `locked`/`delivery_submitted` BFT intents, and then resumes quoting.
 - **Cross-Instance Wallet Lock (`WalletScopedLock`)**: Before quoting or solving, `--solve-rfq` and `npm run up -- --mode evernode` acquire an exclusive `0600` lockfile (`solver-wallet-<scopeKey>.lock`) backed by PID liveness and a heartbeat lease (`SOLVER_WALLET_LOCKED` on live contention; automatic reclamation after an abrupt crash).
-- **Pluggable Store Interface (`SolverReservationStore`)**: Multi-server liquidity providers that coordinate across hosts can pass a custom Redis or PostgreSQL store to `FederatedSolverMesh` / `SolverQuoteResponder` (set `shared: true` to reload cross-node reservations inside each check-and-reserve critical section):
+- **Atomic Distributed Inventory Coordination (`tryReserve` & `createCasReservationStore`)**: Multi-server liquidity providers using a shared database (`shared: true`) **must** perform check-and-reserve atomically inside a database transaction (`tryReserve({ scopeKey, reservation, spendableByAsset, maxActiveReservations, nowMs })`) to prevent simultaneous cross-server double-reservation; `SolverQuoteResponder` fails closed (`non_transactional_shared_store`) if a `shared: true` store lacks `tryReserve`. Use either:
+  - A direct SQL transaction (`BEGIN` -> `SELECT pg_advisory_xact_lock(...)` / `SELECT ... FOR UPDATE` -> `NUMERIC(78,0)` sum check -> `INSERT` -> `COMMIT`), or
+  - `createCasReservationStore({ loadVersioned, saveVersioned })` over Redis `WATCH`/`MULTI`/`EXEC`, DynamoDB `ConditionExpression`, or versioned SQL rows — providing exact arbitrary-precision `BigInt` atomic `tryReserve` without 53-bit Lua float precision loss:
 
 ```js
-const { FederatedSolverMesh } = require('./sdk/keeper');
+const { FederatedSolverMesh, createCasReservationStore } = require('./sdk/keeper');
 
-const redisReservationStore = {
-  shared: true,
-  async loadAll() { /* return Reservation[] */ },
-  async upsert(reservation) { /* HSET / INSERT ON CONFLICT */ },
-  async remove(quoteId) { /* HDEL / DELETE */ },
-  async pruneExpired(nowMs) { /* delete expiresAtMs <= nowMs */ },
-  async close() { /* disconnect client */ },
-};
+// Option A: Optimistic CAS store (Redis WATCH/MULTI/EXEC, Postgres version column, DynamoDB)
+const sharedReservationStore = createCasReservationStore({
+  async loadVersioned(scopeKey) { /* return { version, reservations } */ },
+  async saveVersioned(scopeKey, expectedVersion, nextReservations) { /* atomic CAS -> boolean */ },
+});
+
+// Option B: Direct SQL transaction store implementing tryReserve(...)
+// const pgStore = { shared: true, loadAll, tryReserve, upsert, remove, pruneExpired, close };
 
 const mesh = new FederatedSolverMesh({
   secretKeyHex: process.env.SUPERDEX_KEEPER_SECRET_HEX,
@@ -197,7 +199,7 @@ const mesh = new FederatedSolverMesh({
     'https://cluster-ap.example:31400',
   ],
   minRemoteQuorumThreshold: 7,
-  reservationStore: redisReservationStore, // or omit & pass stateDir for atomic 0600 JSON
+  reservationStore: sharedReservationStore, // or omit & pass stateDir for atomic 0600 JSON
 });
 
 await mesh.quoteResponder.init();

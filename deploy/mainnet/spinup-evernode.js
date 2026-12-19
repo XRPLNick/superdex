@@ -877,9 +877,16 @@ async function runAutonomousJitSolver({
     quoteResponder.start();
   }
 
+  if (quoteResponder && quoteResponder.isQuotingPaused()) {
+    console.warn(
+      `  [WARN] Solver quoting is PAUSED (${quoteResponder.pauseReason}): ${quoteResponder.pauseError || quoteResponder.reservationFilePath}. ` +
+      'Existing locked swaps will continue settling; inspect or recover the reservation file before resuming quotes.'
+    );
+  }
+
   console.log(
     `  [jit-solver] Connected to ${nodes.length}/${nodes.length} Evernode validators · ` +
-    `executable quote responder active (${quotePeerUrls.length} endpoint(s), lock=${path.basename(walletLock.lockFilePath)}) · ` +
+    `executable quote responder ${quoteResponder?.isQuotingPaused() ? 'PAUSED' : 'active'} (${quotePeerUrls.length} endpoint(s), lock=${path.basename(walletLock.lockFilePath)}) · ` +
     `polling open RFQ intents every ${Math.round(solverIntervalMs / 1000)}s (Press Ctrl+C to stop).`
   );
   process.on('SIGINT', stopAll);

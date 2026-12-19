@@ -4322,37 +4322,28 @@ describe('Universal 10-Chain / 16-Asset Zero-Prefund JIT Liquidity Aggregator', 
       assert.equal(infoD.instanceId, lockD.instanceId);
       lockD.release();
 
-      // 5. Pluggable async shared reservationStore (Redis/DB style) coordinates two separate responders
-      const backingDb = new Map();
-      let upsertCalls = 0;
-      const sharedRedisStyleStore = {
-        shared: true,
-        async loadAll() {
+      // 5. Pluggable async transactional shared reservationStore (CAS Redis/DB style) coordinates two separate responders
+      const { createCasReservationStore } = require('../sdk/solver-federation');
+      const casState = new Map();
+      let casCommits = 0;
+      const sharedCasStore = createCasReservationStore({
+        async loadVersioned(scopeKey) {
           await new Promise((r) => setTimeout(r, 2));
-          return [...backingDb.values()].map((v) => JSON.parse(JSON.stringify(v)));
+          const cur = casState.get(scopeKey) || { version: 0, reservations: {} };
+          return { version: cur.version, reservations: JSON.parse(JSON.stringify(cur.reservations)) };
         },
-        async upsert(rec) {
-          upsertCalls += 1;
+        async saveVersioned(scopeKey, expectedVersion, nextReservations) {
           await new Promise((r) => setTimeout(r, 2));
-          backingDb.set(rec.quoteId, JSON.parse(JSON.stringify(rec)));
-          return rec;
+          const cur = casState.get(scopeKey) || { version: 0, reservations: {} };
+          if (cur.version !== expectedVersion) return false;
+          casCommits += 1;
+          casState.set(scopeKey, {
+            version: cur.version + 1,
+            reservations: JSON.parse(JSON.stringify(nextReservations)),
+          });
+          return true;
         },
-        async remove(quoteId) {
-          await new Promise((r) => setTimeout(r, 2));
-          return backingDb.delete(quoteId);
-        },
-        async pruneExpired(nowMs) {
-          const removed = [];
-          for (const [k, rec] of backingDb.entries()) {
-            if (Number(rec.expiresAtMs || 0) <= nowMs) {
-              backingDb.delete(k);
-              removed.push(k);
-            }
-          }
-          return removed;
-        },
-        async close() {},
-      };
+      });
 
       const sharedRouter = {
         config: mainnetCfg,
@@ -4377,7 +4368,7 @@ describe('Universal 10-Chain / 16-Asset Zero-Prefund JIT Liquidity Aggregator', 
         inventoryProvider: async () => 1_000_000_000_000n,
         wallets: { XMR: xmrWallet },
         config: mainnetCfg,
-        reservationStore: sharedRedisStyleStore,
+        reservationStore: sharedCasStore,
         minEdgeBps: 0,
         quoteTtlMs: 30_000,
         inventoryCacheTtlMs: 0,
@@ -4389,7 +4380,7 @@ describe('Universal 10-Chain / 16-Asset Zero-Prefund JIT Liquidity Aggregator', 
         inventoryProvider: async () => 1_000_000_000_000n,
         wallets: { XMR: xmrWallet },
         config: mainnetCfg,
-        reservationStore: sharedRedisStyleStore,
+        reservationStore: sharedCasStore,
         minEdgeBps: 0,
         quoteTtlMs: 30_000,
         inventoryCacheTtlMs: 0,
@@ -4402,7 +4393,7 @@ describe('Universal 10-Chain / 16-Asset Zero-Prefund JIT Liquidity Aggregator', 
         amountInAtomic: '1500000000',
       });
       assert.ok(qFromServer1, 'Server 1 must sign first 0.60 XMR quote');
-      assert.equal(upsertCalls, 1);
+      assert.equal(casCommits, 1);
 
       const qFromServer2Blocked = await resp2.quoteAndSignRequest({
         inputAsset: 'EVR',
@@ -4422,6 +4413,381 @@ describe('Universal 10-Chain / 16-Asset Zero-Prefund JIT Liquidity Aggregator', 
       for (const l of locks) {
         try { l.release(); } catch {}
       }
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Distributed atomic tryReserve prevents simultaneous multi-server double-reservation (CAS + SQL tx) and fails closed on non-transactional shared stores', async () => {
+    const { generateTraderIdentity } = require('../sdk/superdex-client');
+    const {
+      SolverQuoteResponder,
+      createCasReservationStore,
+    } = require('../sdk/solver-federation');
+    const { generateMoneroStandardWallet } = require('../src/chains/monero');
+
+    const mainnetCfg = JSON.parse(
+      fs.readFileSync(path.join(__dirname, '..', 'config', 'superdex.config.mainnet.json'), 'utf8')
+    );
+    const xmrWallet = generateMoneroStandardWallet();
+    const clockMs = 1_750_500_000_000;
+
+    const router = {
+      config: mainnetCfg,
+      async quoteBestRoute() {
+        return {
+          ok: true,
+          best: {
+            venue: 'bitrue_l2+kraken_l2',
+            route: ['EVR', 'USD', 'XMR'],
+            amountOutAtomic: 600_000_000_000n, // 0.60 XMR
+            netSolverOutAtomic: 600_000_000_000n,
+          },
+        };
+      },
+    };
+
+    // --- Part A: 3 concurrent servers racing against a CAS store with real async latency ---
+    const casStoreMap = new Map();
+    let casConflicts = 0;
+    const casStore = createCasReservationStore({
+      maxRetries: 24,
+      retryBaseDelayMs: 2,
+      async loadVersioned(scopeKey) {
+        await new Promise((r) => setTimeout(r, 8)); // Forces all 3 servers to read version 0 simultaneously
+        const row = casStoreMap.get(scopeKey) || { version: 0, reservations: {} };
+        return { version: row.version, reservations: JSON.parse(JSON.stringify(row.reservations)) };
+      },
+      async saveVersioned(scopeKey, expectedVersion, nextReservations) {
+        await new Promise((r) => setTimeout(r, 5));
+        const row = casStoreMap.get(scopeKey) || { version: 0, reservations: {} };
+        if (row.version !== expectedVersion) {
+          casConflicts += 1;
+          return false;
+        }
+        casStoreMap.set(scopeKey, {
+          version: row.version + 1,
+          reservations: JSON.parse(JSON.stringify(nextReservations)),
+        });
+        return true;
+      },
+    });
+
+    const casServers = [0, 1, 2].map(() => {
+      const id = generateTraderIdentity();
+      return new SolverQuoteResponder({
+        secretKeyHex: id.secretKeyHex,
+        router,
+        inventoryProvider: async () => 1_000_000_000_000n, // 1.00 XMR spendable -> only 1 of 3 can win!
+        wallets: { XMR: xmrWallet },
+        config: mainnetCfg,
+        reservationStore: casStore,
+        minEdgeBps: 0,
+        quoteTtlMs: 30_000,
+        inventoryCacheTtlMs: 0,
+        nowFn: () => clockMs,
+      });
+    });
+
+    const casResults = await Promise.all(
+      casServers.map((s) =>
+        s.quoteAndSignRequest({
+          inputAsset: 'EVR',
+          outputAsset: 'XMR',
+          amountInAtomic: '1500000000',
+        })
+      )
+    );
+    const casWinners = casResults.filter(Boolean);
+    assert.equal(casWinners.length, 1, `Expected exactly 1 winner out of 3 simultaneous CAS servers, got ${casWinners.length}`);
+    assert.ok(casConflicts >= 1, `Expected real CAS conflict retries under concurrency, got ${casConflicts}`);
+    const persistedCas = await casStore.loadAll(casServers[0].scopeKey);
+    assert.equal(persistedCas.length, 1);
+    assert.equal(persistedCas[0].quoteId, casWinners[0].quoteId);
+
+    // --- Part B: 3 concurrent servers racing against a SQL-style serialized FOR UPDATE tryReserve store ---
+    const sqlRows = new Map();
+    let sqlTxLock = Promise.resolve();
+    let tryReserveCalls = 0;
+    const withSqlTx = (fn) => {
+      const run = sqlTxLock.then(fn, fn);
+      sqlTxLock = run.then(() => undefined, () => undefined);
+      return run;
+    };
+    const sqlTxStore = {
+      shared: true,
+      async loadAll() {
+        return [...sqlRows.values()];
+      },
+      async tryReserve({ reservation, spendableByAsset, maxActiveReservations, nowMs }) {
+        return withSqlTx(async () => {
+          tryReserveCalls += 1;
+          await new Promise((r) => setTimeout(r, 5));
+          for (const [k, rec] of sqlRows.entries()) {
+            if (Number(rec.expiresAtMs || 0) <= nowMs) sqlRows.delete(k);
+          }
+          if (sqlRows.size >= maxActiveReservations) {
+            return { ok: false, reason: 'max_active_reservations_reached' };
+          }
+          for (const [asset, neededStr] of Object.entries(reservation.amountsByAsset)) {
+            let reserved = 0n;
+            for (const rec of sqlRows.values()) {
+              if (rec.amountsByAsset?.[asset]) reserved += BigInt(rec.amountsByAsset[asset]);
+            }
+            if (reserved + BigInt(neededStr) > BigInt(spendableByAsset[asset] || '0')) {
+              return {
+                ok: false,
+                reason: 'insufficient_spendable_inventory',
+                asset,
+                liveSpendable: spendableByAsset[asset] || '0',
+                reserved: reserved.toString(),
+                needed: neededStr,
+              };
+            }
+          }
+          sqlRows.set(reservation.quoteId, reservation);
+          return { ok: true, reservation };
+        });
+      },
+      async upsert(rec) {
+        return withSqlTx(() => {
+          sqlRows.set(rec.quoteId, rec);
+          return rec;
+        });
+      },
+      async remove(quoteId) {
+        return withSqlTx(() => sqlRows.delete(quoteId));
+      },
+      async pruneExpired(nowMs) {
+        return withSqlTx(() => {
+          const out = [];
+          for (const [k, rec] of sqlRows.entries()) {
+            if (Number(rec.expiresAtMs || 0) <= nowMs) {
+              sqlRows.delete(k);
+              out.push(k);
+            }
+          }
+          return out;
+        });
+      },
+      async close() {},
+    };
+
+    const sqlServers = [0, 1, 2].map(() => {
+      const id = generateTraderIdentity();
+      return new SolverQuoteResponder({
+        secretKeyHex: id.secretKeyHex,
+        router,
+        inventoryProvider: async () => 1_000_000_000_000n,
+        wallets: { XMR: xmrWallet },
+        config: mainnetCfg,
+        reservationStore: sqlTxStore,
+        minEdgeBps: 0,
+        quoteTtlMs: 30_000,
+        inventoryCacheTtlMs: 0,
+        nowFn: () => clockMs,
+      });
+    });
+
+    const sqlResults = await Promise.all(
+      sqlServers.map((s) =>
+        s.quoteAndSignRequest({
+          inputAsset: 'EVR',
+          outputAsset: 'XMR',
+          amountInAtomic: '1500000000',
+        })
+      )
+    );
+    assert.equal(sqlResults.filter(Boolean).length, 1, 'Expected exactly 1 winner out of 3 simultaneous SQL-tx servers');
+    assert.equal(tryReserveCalls, 3);
+    assert.equal(sqlRows.size, 1);
+
+    // --- Part C: Fail-closed rejection when a shared=true store omits atomic tryReserve ---
+    const unsafeSharedStore = {
+      shared: true,
+      async loadAll() { return []; },
+      async upsert(rec) { return rec; },
+      async remove() { return false; },
+      async pruneExpired() { return []; },
+    };
+    const unsafeResponder = new SolverQuoteResponder({
+      secretKeyHex: generateTraderIdentity().secretKeyHex,
+      router,
+      inventoryProvider: async () => 1_000_000_000_000n,
+      wallets: { XMR: xmrWallet },
+      config: mainnetCfg,
+      reservationStore: unsafeSharedStore,
+      minEdgeBps: 0,
+      nowFn: () => clockMs,
+    });
+    const initUnsafe = await unsafeResponder.init();
+    assert.equal(initUnsafe.paused, true);
+    assert.equal(unsafeResponder.isQuotingPaused(), true);
+    assert.equal(unsafeResponder.pauseReason, 'non_transactional_shared_store');
+    const refusedQuote = await unsafeResponder.quoteAndSignRequest({
+      inputAsset: 'EVR',
+      outputAsset: 'XMR',
+      amountInAtomic: '1500000000',
+    });
+    assert.equal(refusedQuote, null, 'Non-transactional shared=true store must refuse to sign quotes');
+  });
+
+  it('Corrupted reservation file pauses quoting fail-closed without overwriting disk state and recovers via forensic archive + live BFT adoption', async () => {
+    const { generateTraderIdentity } = require('../sdk/superdex-client');
+    const {
+      SolverQuoteResponder,
+      RESERVATION_STORE_CORRUPTED,
+    } = require('../sdk/solver-federation');
+    const { generateMoneroStandardWallet } = require('../src/chains/monero');
+
+    const mainnetCfg = JSON.parse(
+      fs.readFileSync(path.join(__dirname, '..', 'config', 'superdex.config.mainnet.json'), 'utf8')
+    );
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sdex-corrupt-res-'));
+    const xmrWallet = generateMoneroStandardWallet();
+    const solverId = generateTraderIdentity();
+    const clockMs = 1_750_600_000_000;
+
+    const router = {
+      config: mainnetCfg,
+      async quoteBestRoute() {
+        return {
+          ok: true,
+          best: {
+            venue: 'bitrue_l2+kraken_l2',
+            route: ['EVR', 'USD', 'XMR'],
+            amountOutAtomic: 600_000_000_000n,
+            netSolverOutAtomic: 600_000_000_000n,
+          },
+        };
+      },
+    };
+
+    try {
+      const corruptCases = [
+        { name: 'malformed_json', content: '{"version":1,"reservations":{"q1":' },
+        { name: 'empty_truncated', content: '' },
+        {
+          name: 'invalid_bigint_schema',
+          content: JSON.stringify({
+            version: 1,
+            reservations: {
+              q_bad: {
+                quoteId: 'q_bad',
+                status: 'quoted',
+                expiresAtMs: clockMs + 60_000,
+                amountsByAsset: { XMR: 'NaN' },
+              },
+            },
+          }),
+        },
+      ];
+
+      for (const tc of corruptCases) {
+        const caseFile = path.join(tmpDir, `${tc.name}.json`);
+        fs.writeFileSync(caseFile, tc.content, { mode: 0o600 });
+
+        let httpCalled = false;
+        const responder = new SolverQuoteResponder({
+          secretKeyHex: solverId.secretKeyHex,
+          router,
+          httpClient: async () => {
+            httpCalled = true;
+            return { statusCode: 200, text: '{"requests":[]}' };
+          },
+          inventoryProvider: async () => 1_000_000_000_000n,
+          wallets: { XMR: xmrWallet },
+          config: mainnetCfg,
+          reservationFilePath: caseFile,
+          minEdgeBps: 0,
+          quoteTtlMs: 30_000,
+          inventoryCacheTtlMs: 0,
+          nowFn: () => clockMs,
+        });
+
+        const initRes = await responder.init();
+        assert.equal(initRes.paused, true, `${tc.name}: init must pause quoting`);
+        assert.equal(responder.isQuotingPaused(), true);
+        assert.equal(responder.pauseReason, 'corrupted_reservation_store');
+        assert.equal(responder.getReservationSummary(clockMs).quotingPaused, true);
+
+        // Must refuse to sign quotes AND skip peer polling while paused
+        const blocked = await responder.quoteAndSignRequest({
+          inputAsset: 'EVR',
+          outputAsset: 'XMR',
+          amountInAtomic: '1500000000',
+        });
+        assert.equal(blocked, null, `${tc.name}: quoting must stay paused and return null`);
+
+        const pollRes = await responder.pollPeerOnce('http://127.0.0.1:8420');
+        assert.equal(pollRes.paused, true);
+        assert.equal(httpCalled, false, `${tc.name}: paused responder must not poll peer for quotes`);
+
+        // Must refuse manual resumeQuoting() while the underlying store is still corrupted
+        assert.throws(
+          () => responder.resumeQuoting(),
+          (err) => err && err.code === RESERVATION_STORE_CORRUPTED
+        );
+
+        // Reconciling cluster intents must NOT overwrite the corrupted file on disk!
+        await responder.reconcileClusterIntents({
+          clusterId: 'cluster-corrupt-test',
+          solverId: solverId.traderId,
+          intents: [{
+            id: 'rfq-inflight-1',
+            status: 'delivery_submitted',
+            winningSolver: solverId.traderId,
+            inputAsset: 'EVR',
+            outputAsset: 'XMR',
+            promisedAmountOut: '600000000000',
+          }],
+        });
+        assert.equal(
+          fs.readFileSync(caseFile, 'utf8'),
+          tc.content,
+          `${tc.name}: corrupted file on disk must remain completely untouched for forensics`
+        );
+
+        // Recover safely: archive corrupted file -> adopt live BFT delivery_submitted swap -> resume quoting
+        const recov = await responder.recoverCorruptedStore({
+          intentsByCluster: {
+            'cluster-corrupt-test': [{
+              id: 'rfq-inflight-1',
+              status: 'delivery_submitted',
+              winningSolver: solverId.traderId,
+              inputAsset: 'EVR',
+              outputAsset: 'XMR',
+              promisedAmountOut: '600000000000',
+              deliveryTxid: 'bb'.repeat(32),
+            }],
+          },
+        });
+        assert.equal(recov.ok, true);
+        assert.equal(recov.adoptedCount, 1);
+        assert.ok(recov.backupFilePath && fs.existsSync(recov.backupFilePath));
+        assert.equal(fs.readFileSync(recov.backupFilePath, 'utf8'), tc.content);
+        assert.equal(fs.statSync(recov.backupFilePath).mode & 0o777, 0o600);
+        assert.equal(fs.statSync(caseFile).mode & 0o777, 0o600);
+        assert.equal(responder.isQuotingPaused(), false);
+
+        // Because the 0.60 XMR in-flight swap was adopted during recovery, another 0.60 XMR quote is STILL blocked!
+        assert.equal(responder.getReservedAtomic('XMR', clockMs), 600_060_000_000n);
+        const stillBlockedByAdopted = await responder.quoteAndSignRequest({
+          inputAsset: 'EVR',
+          outputAsset: 'XMR',
+          amountInAtomic: '1500000000',
+        });
+        assert.equal(stillBlockedByAdopted, null, 'Adopted in-flight swap must remain reserved after recovery');
+
+        // Once the adopted in-flight swap settles, quoting immediately succeeds on the clean 0600 file
+        await responder.completeIntentReservation('rfq-inflight-1', { clusterId: 'cluster-corrupt-test' });
+        const qAfterRecovery = await responder.quoteAndSignRequest({
+          inputAsset: 'EVR',
+          outputAsset: 'XMR',
+          amountInAtomic: '1500000000',
+        });
+        assert.ok(qAfterRecovery, `${tc.name}: quoting must work normally after recovery and settlement`);
+      }
+    } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

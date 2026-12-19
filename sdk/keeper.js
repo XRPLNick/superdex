@@ -4258,12 +4258,15 @@ class SuperDexJitSolver {
 }
 
 const {
+  RESERVATION_STORE_CORRUPTED,
   signFederationAnnouncement,
   verifyFederationAnnouncement,
   normalizePeerUrl,
   computeSolverWalletScopeKey,
   InMemoryReservationStore,
   AtomicFileReservationStore,
+  CasReservationStoreAdapter,
+  createCasReservationStore,
   WalletScopedLock,
   isPidAlive,
   SolverQuoteResponder,
@@ -4293,9 +4296,12 @@ module.exports = {
   DirectL1DeliveryExecutor,
   LiquidityAggregatorRouter,
   SuperDexJitSolver,
+  RESERVATION_STORE_CORRUPTED,
   computeSolverWalletScopeKey,
   InMemoryReservationStore,
   AtomicFileReservationStore,
+  CasReservationStoreAdapter,
+  createCasReservationStore,
   WalletScopedLock,
   isPidAlive,
   SolverQuoteResponder,

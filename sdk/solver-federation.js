@@ -39,6 +39,7 @@ const { httpRequest } = require('../src/bridge/rpc-adapters');
 const BPS_DENOM = 10000n;
 const SLOW_FINALITY_CHAINS = new Set(['XMR', 'BTC', 'LTC', 'ZEC', 'DASH', 'ADA']);
 const TERMINAL_INTENT_STATUSES = new Set(['settled', 'cancelled', 'expired', 'refunded', 'failed']);
+const RESERVATION_STORE_CORRUPTED = 'RESERVATION_STORE_CORRUPTED';
 
 const DEFAULT_QUOTE_FEE_BUFFER_BY_ASSET = {
   XMR: 60_000_000n,
@@ -219,47 +220,208 @@ function cloneReservationRecord(rec) {
   };
 }
 
+function isPlainObject(v) {
+  return Boolean(v && typeof v === 'object' && !Array.isArray(v));
+}
+
+function validateReservationRecordStrict(raw, fallbackKey = null) {
+  if (!isPlainObject(raw)) {
+    throw new Error('Reservation entry must be a plain object');
+  }
+  const quoteId = String(raw.quoteId || fallbackKey || '').trim();
+  if (!quoteId) {
+    throw new Error('Reservation entry is missing quoteId');
+  }
+  const expiresAtMs = Number(raw.expiresAtMs);
+  if (!Number.isFinite(expiresAtMs) || expiresAtMs <= 0) {
+    throw new Error(`Reservation ${quoteId} has invalid expiresAtMs`);
+  }
+  if (!isPlainObject(raw.amountsByAsset)) {
+    throw new Error(`Reservation ${quoteId} has invalid amountsByAsset`);
+  }
+  const amountsByAsset = {};
+  for (const [k, v] of Object.entries(raw.amountsByAsset)) {
+    const asset = String(k || '').trim().toUpperCase();
+    if (!asset) {
+      throw new Error(`Reservation ${quoteId} has empty asset key`);
+    }
+    const str = typeof v === 'bigint' ? v.toString() : String(v);
+    if (!/^\d+$/.test(str)) {
+      throw new Error(`Reservation ${quoteId} has non-integer atomic amount for ${asset}: ${str}`);
+    }
+    amountsByAsset[asset] = str;
+  }
+  const status = raw.status === undefined
+    ? 'quoted'
+    : (raw.status === 'quoted' || raw.status === 'locked' || raw.status === 'delivery_submitted' ? raw.status : null);
+  if (!status) {
+    throw new Error(`Reservation ${quoteId} has invalid status: ${String(raw.status)}`);
+  }
+  return {
+    quoteId,
+    status,
+    intentId: raw.intentId ? String(raw.intentId) : null,
+    clusterId: raw.clusterId ? String(raw.clusterId) : null,
+    deliveryTxid: raw.deliveryTxid ? String(raw.deliveryTxid) : null,
+    createdAtMs: Number.isFinite(Number(raw.createdAtMs)) ? Number(raw.createdAtMs) : 0,
+    updatedAtMs: Number.isFinite(Number(raw.updatedAtMs))
+      ? Number(raw.updatedAtMs)
+      : (Number.isFinite(Number(raw.createdAtMs)) ? Number(raw.createdAtMs) : 0),
+    expiresAtMs,
+    inputAsset: raw.inputAsset ? String(raw.inputAsset).toUpperCase() : '',
+    outputAsset: raw.outputAsset ? String(raw.outputAsset).toUpperCase() : '',
+    amountsByAsset,
+  };
+}
+
+function evaluateTryReserveOnMap(
+  currentMap,
+  { reservation, spendableByAsset = {}, maxActiveReservations = 256, nowMs = Date.now() } = {}
+) {
+  const refNow = Number(nowMs);
+  const nextMap = {};
+  const prunedIds = [];
+  for (const [k, rec] of Object.entries(currentMap || {})) {
+    if (!rec || Number(rec.expiresAtMs || 0) <= refNow) {
+      prunedIds.push(k);
+    } else {
+      nextMap[k] = cloneReservationRecord(rec);
+    }
+  }
+
+  const candidate = validateReservationRecordStrict(reservation);
+  if (Object.prototype.hasOwnProperty.call(nextMap, candidate.quoteId)) {
+    return { ok: false, reason: 'duplicate_quote_id', nextMap, prunedIds };
+  }
+
+  const activeCount = Object.keys(nextMap).length;
+  const maxCap = Math.max(1, Number(maxActiveReservations || 256));
+  if (activeCount >= maxCap) {
+    return { ok: false, reason: 'max_active_reservations_reached', activeCount, nextMap, prunedIds };
+  }
+
+  const reservedBigByAsset = {};
+  for (const rec of Object.values(nextMap)) {
+    for (const [asset, amtStr] of Object.entries(rec.amountsByAsset || {})) {
+      reservedBigByAsset[asset] = (reservedBigByAsset[asset] || 0n) + BigInt(amtStr);
+    }
+  }
+
+  for (const [asset, neededStr] of Object.entries(candidate.amountsByAsset)) {
+    const neededBig = BigInt(neededStr);
+    let liveBig = 0n;
+    try {
+      const rawLive = spendableByAsset?.[asset];
+      const parsed = BigInt(rawLive ?? '0');
+      liveBig = parsed > 0n ? parsed : 0n;
+    } catch {
+      liveBig = 0n;
+    }
+    const reservedBig = reservedBigByAsset[asset] || 0n;
+    if (reservedBig + neededBig > liveBig) {
+      return {
+        ok: false,
+        reason: 'insufficient_spendable_inventory',
+        asset,
+        liveSpendable: liveBig.toString(),
+        reserved: reservedBig.toString(),
+        needed: neededBig.toString(),
+        nextMap,
+        prunedIds,
+      };
+    }
+  }
+
+  nextMap[candidate.quoteId] = candidate;
+  const reservedByAsset = {};
+  for (const [asset, amtBig] of Object.entries(reservedBigByAsset)) {
+    reservedByAsset[asset] = amtBig.toString();
+  }
+  for (const [asset, neededStr] of Object.entries(candidate.amountsByAsset)) {
+    reservedByAsset[asset] = ((reservedBigByAsset[asset] || 0n) + BigInt(neededStr)).toString();
+  }
+  return {
+    ok: true,
+    reservation: cloneReservationRecord(candidate),
+    activeCount: Object.keys(nextMap).length,
+    reservedByAsset,
+    nextMap,
+    prunedIds,
+  };
+}
+
 /**
  * Default pluggable in-memory reservation store implementing the SolverReservationStore contract:
  *   - async loadAll() -> Reservation[]
+ *   - async tryReserve({ scopeKey, reservation, spendableByAsset, maxActiveReservations, nowMs }) -> { ok, ... }
  *   - async upsert(reservation) -> Reservation
  *   - async remove(quoteId) -> boolean
  *   - async pruneExpired(nowMs) -> string[] (removed quoteIds)
  *   - async close() -> void
- * Multi-server LPs can pass any Redis/Postgres implementation with this interface (set `shared = true`
- * to refresh cross-instance reservations inside each check-and-reserve critical section).
+ * Multi-server LPs with `shared: true` MUST implement atomic `tryReserve(...)` (e.g. via SQL
+ * `SELECT ... FOR UPDATE` / `SERIALIZABLE` transaction or `createCasReservationStore` over Redis
+ * `WATCH`/`MULTI`/`EXEC`); `SolverQuoteResponder` fails closed if `shared === true` lacks `tryReserve`.
  */
 class InMemoryReservationStore {
   constructor() {
     this._records = new Map();
+    this._txChain = Promise.resolve();
     this.shared = false;
   }
 
+  _withTx(fn) {
+    const run = this._txChain.then(fn, fn);
+    this._txChain = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
   async loadAll() {
-    return [...this._records.values()].map(cloneReservationRecord);
+    return this._withTx(() => [...this._records.values()].map(cloneReservationRecord));
+  }
+
+  async tryReserve({ scopeKey = null, reservation, spendableByAsset = {}, maxActiveReservations = 256, nowMs = Date.now() } = {}) {
+    return this._withTx(() => {
+      const currentMap = Object.fromEntries(this._records.entries());
+      const evalRes = evaluateTryReserveOnMap(currentMap, {
+        scopeKey,
+        reservation,
+        spendableByAsset,
+        maxActiveReservations,
+        nowMs,
+      });
+      if (evalRes.prunedIds.length > 0 || evalRes.ok) {
+        this._records = new Map(Object.entries(evalRes.nextMap));
+      }
+      const { nextMap: _drop, ...publicRes } = evalRes;
+      return publicRes;
+    });
   }
 
   async upsert(reservation) {
-    const cloned = cloneReservationRecord(reservation);
-    if (!cloned || !cloned.quoteId) throw new Error('InMemoryReservationStore.upsert requires reservation.quoteId');
-    this._records.set(cloned.quoteId, cloned);
-    return cloneReservationRecord(cloned);
+    return this._withTx(() => {
+      const cloned = cloneReservationRecord(reservation);
+      if (!cloned || !cloned.quoteId) throw new Error('InMemoryReservationStore.upsert requires reservation.quoteId');
+      this._records.set(cloned.quoteId, cloned);
+      return cloneReservationRecord(cloned);
+    });
   }
 
   async remove(quoteId) {
-    return this._records.delete(String(quoteId || ''));
+    return this._withTx(() => this._records.delete(String(quoteId || '')));
   }
 
   async pruneExpired(nowMs = Date.now()) {
-    const refNow = Number(nowMs);
-    const removed = [];
-    for (const [k, rec] of this._records.entries()) {
-      if (!rec || Number(rec.expiresAtMs || 0) <= refNow) {
-        this._records.delete(k);
-        removed.push(k);
+    return this._withTx(() => {
+      const refNow = Number(nowMs);
+      const removed = [];
+      for (const [k, rec] of this._records.entries()) {
+        if (!rec || Number(rec.expiresAtMs || 0) <= refNow) {
+          this._records.delete(k);
+          removed.push(k);
+        }
       }
-    }
-    return removed;
+      return removed;
+    });
   }
 
   async close() {}
@@ -268,6 +430,9 @@ class InMemoryReservationStore {
 /**
  * Crash-safe atomic 0600 JSON reservation store keyed by wallet/solver scope.
  * Writes via unique temp file -> explicit chmod 0600 -> atomic rename into place.
+ * Fail-closed on corruption: if an existing reservation file cannot be read, parsed, or validated,
+ * marks `corrupted = true`, throws `RESERVATION_STORE_CORRUPTED`, and refuses all overwrites
+ * until explicitly archived and reset via `archiveAndReset()`.
  */
 class AtomicFileReservationStore {
   constructor({
@@ -288,31 +453,79 @@ class AtomicFileReservationStore {
     this.dirMode = dirMode;
     this.logger = logger;
     this.shared = false;
+    this.corrupted = false;
+    this.corruptionError = null;
     this._cache = null;
+    this._txChain = Promise.resolve();
   }
 
-  _readDiskMap() {
-    if (!fs.existsSync(this.filePath)) return {};
-    try {
-      const raw = fs.readFileSync(this.filePath, 'utf8');
-      if (!raw || !raw.trim()) return {};
-      const parsed = JSON.parse(raw);
-      const source = parsed && typeof parsed === 'object' && parsed.reservations && typeof parsed.reservations === 'object'
-        ? parsed.reservations
-        : (parsed && typeof parsed === 'object' ? parsed : {});
-      const out = {};
-      for (const [k, v] of Object.entries(source)) {
-        const cloned = cloneReservationRecord({ ...v, quoteId: v?.quoteId || k });
-        if (cloned && cloned.quoteId) out[cloned.quoteId] = cloned;
-      }
-      return out;
-    } catch (err) {
-      this.logger(`[reservation-store] Warning: could not parse ${this.filePath} (${err?.message || err}); starting fresh`);
-      return {};
+  _withTx(fn) {
+    const run = this._txChain.then(fn, fn);
+    this._txChain = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  _makeCorruptionError(message, cause = null) {
+    const err = new Error(`Corrupted reservation file ${this.filePath}: ${message}`);
+    err.code = RESERVATION_STORE_CORRUPTED;
+    err.filePath = this.filePath;
+    if (cause) err.cause = cause;
+    this.corrupted = true;
+    this.corruptionError = err;
+    this.logger(`[reservation-store] CORRUPTED ${this.filePath}: ${message}`);
+    return err;
+  }
+
+  _assertNotCorrupted() {
+    if (this.corrupted) {
+      throw this.corruptionError || this._makeCorruptionError('Reservation store is marked corrupted');
     }
   }
 
+  _readDiskMap() {
+    this._assertNotCorrupted();
+    if (!fs.existsSync(this.filePath)) return {};
+    let raw;
+    try {
+      raw = fs.readFileSync(this.filePath, 'utf8');
+    } catch (err) {
+      throw this._makeCorruptionError(`Failed to read file (${err?.message || err})`, err);
+    }
+    if (!raw || !raw.trim()) {
+      throw this._makeCorruptionError('File is empty or truncated (0 bytes)');
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      throw this._makeCorruptionError(`Invalid JSON (${err?.message || err})`, err);
+    }
+    if (!isPlainObject(parsed)) {
+      throw this._makeCorruptionError('Root JSON value must be an object');
+    }
+    let source;
+    if (Object.prototype.hasOwnProperty.call(parsed, 'reservations')) {
+      if (!isPlainObject(parsed.reservations)) {
+        throw this._makeCorruptionError('Expected "reservations" field to be an object');
+      }
+      source = parsed.reservations;
+    } else {
+      source = parsed;
+    }
+    const out = {};
+    for (const [k, v] of Object.entries(source)) {
+      try {
+        const validated = validateReservationRecordStrict(v, k);
+        out[validated.quoteId] = validated;
+      } catch (err) {
+        throw this._makeCorruptionError(`Invalid reservation entry "${k}": ${err?.message || err}`, err);
+      }
+    }
+    return out;
+  }
+
   _writeDiskMap(mapObj) {
+    this._assertNotCorrupted();
     const dir = path.dirname(this.filePath);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true, mode: this.dirMode });
@@ -345,6 +558,7 @@ class AtomicFileReservationStore {
   }
 
   _ensureCache() {
+    this._assertNotCorrupted();
     if (this._cache === null) {
       this._cache = this._readDiskMap();
     }
@@ -352,47 +566,290 @@ class AtomicFileReservationStore {
   }
 
   async loadAll() {
-    this._cache = this._readDiskMap();
-    return Object.values(this._cache).map(cloneReservationRecord);
+    return this._withTx(() => {
+      this._cache = this._readDiskMap();
+      return Object.values(this._cache).map(cloneReservationRecord);
+    });
+  }
+
+  async tryReserve({ scopeKey = null, reservation, spendableByAsset = {}, maxActiveReservations = 256, nowMs = Date.now() } = {}) {
+    return this._withTx(() => {
+      const mapObj = this._ensureCache();
+      const evalRes = evaluateTryReserveOnMap(mapObj, {
+        scopeKey,
+        reservation,
+        spendableByAsset,
+        maxActiveReservations,
+        nowMs,
+      });
+      if (evalRes.prunedIds.length > 0 || evalRes.ok) {
+        this._cache = evalRes.nextMap;
+        this._writeDiskMap(this._cache);
+      }
+      const { nextMap: _drop, ...publicRes } = evalRes;
+      return publicRes;
+    });
   }
 
   async upsert(reservation) {
-    const cloned = cloneReservationRecord(reservation);
-    if (!cloned || !cloned.quoteId) {
-      throw new Error('AtomicFileReservationStore.upsert requires reservation.quoteId');
-    }
-    const mapObj = this._ensureCache();
-    mapObj[cloned.quoteId] = cloned;
-    this._writeDiskMap(mapObj);
-    return cloneReservationRecord(cloned);
+    return this._withTx(() => {
+      const validated = validateReservationRecordStrict(reservation);
+      const mapObj = this._ensureCache();
+      mapObj[validated.quoteId] = validated;
+      this._writeDiskMap(mapObj);
+      return cloneReservationRecord(validated);
+    });
   }
 
   async remove(quoteId) {
-    const key = String(quoteId || '');
-    const mapObj = this._ensureCache();
-    if (!Object.prototype.hasOwnProperty.call(mapObj, key)) return false;
-    delete mapObj[key];
-    this._writeDiskMap(mapObj);
-    return true;
+    return this._withTx(() => {
+      const key = String(quoteId || '');
+      const mapObj = this._ensureCache();
+      if (!Object.prototype.hasOwnProperty.call(mapObj, key)) return false;
+      delete mapObj[key];
+      this._writeDiskMap(mapObj);
+      return true;
+    });
   }
 
   async pruneExpired(nowMs = Date.now()) {
-    const refNow = Number(nowMs);
-    const mapObj = this._ensureCache();
-    const removed = [];
-    for (const [k, rec] of Object.entries(mapObj)) {
-      if (!rec || Number(rec.expiresAtMs || 0) <= refNow) {
-        delete mapObj[k];
-        removed.push(k);
+    return this._withTx(() => {
+      const refNow = Number(nowMs);
+      const mapObj = this._ensureCache();
+      const removed = [];
+      for (const [k, rec] of Object.entries(mapObj)) {
+        if (!rec || Number(rec.expiresAtMs || 0) <= refNow) {
+          delete mapObj[k];
+          removed.push(k);
+        }
       }
-    }
-    if (removed.length > 0) {
-      this._writeDiskMap(mapObj);
-    }
-    return removed;
+      if (removed.length > 0) {
+        this._writeDiskMap(mapObj);
+      }
+      return removed;
+    });
+  }
+
+  async archiveAndReset({ initialReservations = {}, nowMs = Date.now() } = {}) {
+    return this._withTx(() => {
+      const validatedMap = {};
+      const entries = Array.isArray(initialReservations)
+        ? initialReservations.map((r) => [r?.quoteId, r])
+        : Object.entries(initialReservations || {});
+      for (const [k, v] of entries) {
+        const rec = validateReservationRecordStrict(v, k);
+        validatedMap[rec.quoteId] = rec;
+      }
+
+      let backupFilePath = null;
+      if (fs.existsSync(this.filePath)) {
+        let candidate = `${this.filePath}.corrupt-${Number(nowMs)}.bak`;
+        if (fs.existsSync(candidate)) {
+          candidate = `${this.filePath}.corrupt-${Number(nowMs)}-${crypto.randomBytes(4).toString('hex')}.bak`;
+        }
+        fs.renameSync(this.filePath, candidate);
+        try {
+          fs.chmodSync(candidate, this.mode);
+        } catch {
+          // ignore best-effort chmod
+        }
+        backupFilePath = candidate;
+      }
+
+      this.corrupted = false;
+      this.corruptionError = null;
+      this._cache = validatedMap;
+      this._writeDiskMap(this._cache);
+      return {
+        backupFilePath,
+        restoredCount: Object.keys(validatedMap).length,
+      };
+    });
   }
 
   async close() {}
+}
+
+/**
+ * Distributed Compare-And-Swap (CAS) reservation store adapter (`shared = true`).
+ * Wraps any optimistic versioned KV/DB backend (`loadVersioned(scopeKey)` + `saveVersioned(scopeKey, expectedVersion, nextReservations)`)
+ * — such as Redis `WATCH`/`MULTI`/`EXEC`, PostgreSQL `UPDATE ... WHERE version = $expected`, DynamoDB
+ * conditional writes, or etcd ModRevision — to deliver exact arbitrary-precision BigInt atomic
+ * `tryReserve`, `upsert`, `remove`, and `pruneExpired` across multiple solver servers.
+ */
+class CasReservationStoreAdapter {
+  constructor({
+    loadVersioned,
+    saveVersioned,
+    scopeKey = 'default',
+    maxRetries = 16,
+    retryBaseDelayMs = 2,
+    closeFn = null,
+    logger = () => {},
+  } = {}) {
+    if (typeof loadVersioned !== 'function' || typeof saveVersioned !== 'function') {
+      throw new Error('CasReservationStoreAdapter requires loadVersioned and saveVersioned functions');
+    }
+    this.loadVersioned = loadVersioned;
+    this.saveVersioned = saveVersioned;
+    this.defaultScopeKey = String(scopeKey || 'default');
+    this.maxRetries = Math.max(1, Number(maxRetries || 16));
+    this.retryBaseDelayMs = Math.max(0, Number(retryBaseDelayMs ?? 2));
+    this.closeFn = typeof closeFn === 'function' ? closeFn : null;
+    this.logger = logger;
+    this.shared = true;
+    this.corrupted = false;
+    this.corruptionError = null;
+  }
+
+  _normalizeSnapshot(snap) {
+    if (snap === null || snap === undefined) {
+      return { version: 0, mapObj: {} };
+    }
+    if (!isPlainObject(snap)) {
+      const err = new Error('Distributed reservation snapshot must be an object');
+      err.code = RESERVATION_STORE_CORRUPTED;
+      this.corrupted = true;
+      this.corruptionError = err;
+      throw err;
+    }
+    const version = snap.version ?? 0;
+    const rawMap = snap.reservations ?? {};
+    if (!isPlainObject(rawMap)) {
+      const err = new Error('Distributed reservation snapshot "reservations" must be an object');
+      err.code = RESERVATION_STORE_CORRUPTED;
+      this.corrupted = true;
+      this.corruptionError = err;
+      throw err;
+    }
+    const mapObj = {};
+    for (const [k, v] of Object.entries(rawMap)) {
+      try {
+        const rec = validateReservationRecordStrict(v, k);
+        mapObj[rec.quoteId] = rec;
+      } catch (parseErr) {
+        const err = new Error(`Invalid distributed reservation entry "${k}": ${parseErr?.message || parseErr}`);
+        err.code = RESERVATION_STORE_CORRUPTED;
+        err.cause = parseErr;
+        this.corrupted = true;
+        this.corruptionError = err;
+        throw err;
+      }
+    }
+    return { version, mapObj };
+  }
+
+  async _casLoop(scopeKey, mutatorFn, { returnOnExhausted = null } = {}) {
+    const resolvedScope = String(scopeKey || this.defaultScopeKey);
+    for (let attempt = 0; attempt < this.maxRetries; attempt += 1) {
+      const snap = await this.loadVersioned(resolvedScope);
+      const { version, mapObj } = this._normalizeSnapshot(snap);
+      const step = mutatorFn(mapObj);
+      if (!step.shouldCommit) {
+        return step.result;
+      }
+      const saved = await this.saveVersioned(resolvedScope, version, step.nextMap);
+      const committed = typeof saved === 'boolean' ? saved : Boolean(saved?.ok);
+      if (committed) {
+        return step.result;
+      }
+      if (this.retryBaseDelayMs > 0) {
+        const delayMs = this.retryBaseDelayMs * (attempt + 1) + Math.floor(Math.random() * Math.max(1, this.retryBaseDelayMs));
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+    }
+    if (returnOnExhausted) {
+      return returnOnExhausted();
+    }
+    throw new Error(`CAS reservation store contention exhausted after ${this.maxRetries} retries (scope=${resolvedScope})`);
+  }
+
+  async loadAll(scopeKey = null) {
+    const resolvedScope = String(scopeKey || this.defaultScopeKey);
+    const snap = await this.loadVersioned(resolvedScope);
+    const { mapObj } = this._normalizeSnapshot(snap);
+    return Object.values(mapObj).map(cloneReservationRecord);
+  }
+
+  async tryReserve({
+    scopeKey = null,
+    reservation,
+    spendableByAsset = {},
+    maxActiveReservations = 256,
+    nowMs = Date.now(),
+  } = {}) {
+    return this._casLoop(
+      scopeKey,
+      (mapObj) => {
+        const evalRes = evaluateTryReserveOnMap(mapObj, {
+          scopeKey,
+          reservation,
+          spendableByAsset,
+          maxActiveReservations,
+          nowMs,
+        });
+        const { nextMap, ...publicRes } = evalRes;
+        return {
+          shouldCommit: Boolean(evalRes.ok),
+          nextMap,
+          result: publicRes,
+        };
+      },
+      { returnOnExhausted: () => ({ ok: false, reason: 'cas_contention_exhausted' }) }
+    );
+  }
+
+  async upsert(reservation, scopeKey = null) {
+    const validated = validateReservationRecordStrict(reservation);
+    return this._casLoop(scopeKey, (mapObj) => {
+      const nextMap = { ...mapObj, [validated.quoteId]: validated };
+      return {
+        shouldCommit: true,
+        nextMap,
+        result: cloneReservationRecord(validated),
+      };
+    });
+  }
+
+  async remove(quoteId, scopeKey = null) {
+    const key = String(quoteId || '');
+    return this._casLoop(scopeKey, (mapObj) => {
+      if (!Object.prototype.hasOwnProperty.call(mapObj, key)) {
+        return { shouldCommit: false, nextMap: mapObj, result: false };
+      }
+      const nextMap = { ...mapObj };
+      delete nextMap[key];
+      return { shouldCommit: true, nextMap, result: true };
+    });
+  }
+
+  async pruneExpired(nowMs = Date.now(), scopeKey = null) {
+    const refNow = Number(nowMs);
+    return this._casLoop(scopeKey, (mapObj) => {
+      const nextMap = {};
+      const removed = [];
+      for (const [k, rec] of Object.entries(mapObj)) {
+        if (!rec || Number(rec.expiresAtMs || 0) <= refNow) {
+          removed.push(k);
+        } else {
+          nextMap[k] = rec;
+        }
+      }
+      return {
+        shouldCommit: removed.length > 0,
+        nextMap,
+        result: removed,
+      };
+    });
+  }
+
+  async close() {
+    if (this.closeFn) await this.closeFn();
+  }
+}
+
+function createCasReservationStore(opts) {
+  return new CasReservationStoreAdapter(opts);
 }
 
 function isPidAlive(pid) {
@@ -1354,10 +1811,147 @@ class SolverQuoteResponder {
     this._storeOpTail = Promise.resolve();
     this._initialized = false;
     this._initPromise = null;
+    this.quotingPaused = false;
+    this.pauseReason = null;
+    this.pauseError = null;
+    this.pausedAtMs = null;
     this._peerUrls = new Set();
     this._activeLoops = new Map();
     this._running = false;
     this.setPeerUrls(peerUrls);
+  }
+
+  isQuotingPaused() {
+    return Boolean(this.quotingPaused);
+  }
+
+  pauseQuoting(reason = 'manual_pause', err = null) {
+    const reasonStr = String(reason || 'manual_pause');
+    const errMsg = err ? (err.message || String(err)) : null;
+    const changed = !this.quotingPaused || this.pauseReason !== reasonStr || this.pauseError !== errMsg;
+    this.quotingPaused = true;
+    this.pauseReason = reasonStr;
+    this.pauseError = errMsg;
+    if (!this.pausedAtMs) this.pausedAtMs = Number(this.nowFn());
+    if (changed) {
+      this.logger(
+        `[quote-responder] Quoting PAUSED (${reasonStr})${errMsg ? `: ${errMsg}` : ''}`
+      );
+    }
+    return {
+      quotingPaused: this.quotingPaused,
+      pauseReason: this.pauseReason,
+      pauseError: this.pauseError,
+      pausedAtMs: this.pausedAtMs,
+    };
+  }
+
+  resumeQuoting() {
+    if (this.reservationStore?.corrupted === true) {
+      const err =
+        this.reservationStore.corruptionError ||
+        Object.assign(new Error('Cannot resume quoting while reservation store is corrupted'), {
+          code: RESERVATION_STORE_CORRUPTED,
+        });
+      throw err;
+    }
+    this.quotingPaused = false;
+    this.pauseReason = null;
+    this.pauseError = null;
+    this.pausedAtMs = null;
+    return true;
+  }
+
+  async recoverCorruptedStore({ intentsByCluster = {}, archiveCorruptedFile = true } = {}) {
+    return this._withReserveLock(async () => {
+      const nowMs = Number(this.nowFn());
+      let backupFilePath = null;
+      if (archiveCorruptedFile && typeof this.reservationStore?.archiveAndReset === 'function') {
+        const resetRes = await this.reservationStore.archiveAndReset({
+          initialReservations: {},
+          nowMs,
+        });
+        backupFilePath = resetRes?.backupFilePath || null;
+      } else if (this.reservationStore?.corrupted === true) {
+        const err =
+          this.reservationStore.corruptionError ||
+          Object.assign(new Error('Reservation store is corrupted and does not support archiveAndReset'), {
+            code: RESERVATION_STORE_CORRUPTED,
+          });
+        throw err;
+      }
+
+      this.activeReservations.clear();
+      this._intentToReservationKey.clear();
+      this._inventoryCache.clear();
+      this._initialized = true;
+
+      let adoptedCount = 0;
+      const entries = intentsByCluster instanceof Map
+        ? [...intentsByCluster.entries()]
+        : Object.entries(intentsByCluster || {});
+      for (const [cid, intents] of entries) {
+        const list = Array.isArray(intents) ? intents : [];
+        for (const intent of list) {
+          if (!intent || !intent.id) continue;
+          if (intent.winningSolver && intent.winningSolver !== this.solverId) continue;
+          if (intent.status !== 'locked' && intent.status !== 'delivery_submitted') continue;
+          const outAmt = intent.promisedAmountOut ?? intent.minAmountOut;
+          if (!intent.outputAsset || outAmt === undefined || outAmt === null) continue;
+          const req = this.computeRequiredInventory({
+            outputAsset: intent.outputAsset,
+            guaranteedOutAtomic: outAmt,
+            activateXahAccount: Boolean(intent.activateXahAccount),
+          });
+          const amountsByAsset = {};
+          for (const [asset, amtBig] of Object.entries(req)) {
+            amountsByAsset[asset] = amtBig.toString();
+          }
+          const holdMs = this._holdTtlForAsset(intent.outputAsset);
+          const key = intent.quoteId || `intent:${cid || 'local'}:${intent.id}`;
+          const adopted = cloneReservationRecord({
+            quoteId: key,
+            status: intent.status,
+            intentId: intent.id,
+            clusterId: cid || this.clusterId || null,
+            deliveryTxid: intent.deliveryTxid || null,
+            createdAtMs: nowMs,
+            updatedAtMs: nowMs,
+            expiresAtMs: nowMs + holdMs,
+            inputAsset: intent.inputAsset || '',
+            outputAsset: intent.outputAsset,
+            amountsByAsset,
+          });
+          this.activeReservations.set(key, adopted);
+          this._indexReservation(adopted);
+          await this.reservationStore.upsert(adopted);
+          adoptedCount += 1;
+        }
+      }
+
+      this.resumeQuoting();
+      this.logger(
+        `[quote-responder] Recovered reservation store (backup=${backupFilePath || 'none'}, adoptedActiveSwaps=${adoptedCount}); quoting resumed`
+      );
+      return { ok: true, backupFilePath, adoptedCount };
+    }, { skipInit: true, skipSharedSync: true });
+  }
+
+  async _safeStoreWrite(fn) {
+    if (this.reservationStore?.corrupted === true) {
+      this.pauseQuoting('corrupted_reservation_store', this.reservationStore.corruptionError);
+      return { ok: false, skipped: true };
+    }
+    try {
+      const value = await fn();
+      return { ok: true, value };
+    } catch (err) {
+      if (err?.code === RESERVATION_STORE_CORRUPTED) {
+        this.pauseQuoting('corrupted_reservation_store', err);
+        return { ok: false, corrupted: true, error: err };
+      }
+      throw err;
+    }
   }
 
   _enqueueStoreOp(fn) {
@@ -1418,7 +2012,20 @@ class SolverQuoteResponder {
   }
 
   async _syncFromStore(nowMs = Number(this.nowFn())) {
-    const rawLoaded = await this.reservationStore.loadAll();
+    if (this.reservationStore?.corrupted === true) {
+      this.pauseQuoting('corrupted_reservation_store', this.reservationStore.corruptionError);
+      return { ok: false, paused: true, pauseReason: this.pauseReason, loaded: 0, pruned: 0 };
+    }
+    let rawLoaded;
+    try {
+      rawLoaded = await this.reservationStore.loadAll(this.scopeKey);
+    } catch (err) {
+      const reason = err?.code === RESERVATION_STORE_CORRUPTED
+        ? 'corrupted_reservation_store'
+        : 'reservation_store_error';
+      this.pauseQuoting(reason, err);
+      return { ok: false, paused: true, pauseReason: this.pauseReason, error: err?.message || String(err), loaded: 0, pruned: 0 };
+    }
     const list = Array.isArray(rawLoaded)
       ? rawLoaded
       : (rawLoaded && typeof rawLoaded === 'object' ? Object.values(rawLoaded) : []);
@@ -1426,8 +2033,15 @@ class SolverQuoteResponder {
     this._intentToReservationKey.clear();
     let expiredCount = 0;
     for (const item of list) {
-      const rec = cloneReservationRecord(item);
-      if (!rec || !rec.quoteId) continue;
+      let rec;
+      try {
+        rec = validateReservationRecordStrict(item);
+      } catch (err) {
+        this.activeReservations.clear();
+        this._intentToReservationKey.clear();
+        this.pauseQuoting('corrupted_reservation_store', err);
+        return { ok: false, paused: true, pauseReason: this.pauseReason, error: err?.message || String(err), loaded: 0, pruned: 0 };
+      }
       if (Number(rec.expiresAtMs || 0) <= nowMs) {
         expiredCount += 1;
         continue;
@@ -1436,23 +2050,51 @@ class SolverQuoteResponder {
       this._indexReservation(rec);
     }
     if (expiredCount > 0) {
-      if (typeof this.reservationStore.pruneExpired === 'function') {
-        await this.reservationStore.pruneExpired(nowMs);
-      } else {
-        for (const item of list) {
-          if (item?.quoteId && Number(item.expiresAtMs || 0) <= nowMs) {
-            await this.reservationStore.remove(item.quoteId);
+      try {
+        if (typeof this.reservationStore.pruneExpired === 'function') {
+          await this.reservationStore.pruneExpired(nowMs, this.scopeKey);
+        } else {
+          for (const item of list) {
+            if (item?.quoteId && Number(item.expiresAtMs || 0) <= nowMs) {
+              await this.reservationStore.remove(item.quoteId, this.scopeKey);
+            }
           }
         }
+      } catch (err) {
+        if (err?.code === RESERVATION_STORE_CORRUPTED) {
+          this.pauseQuoting('corrupted_reservation_store', err);
+          return { ok: false, paused: true, pauseReason: this.pauseReason, error: err?.message || String(err), loaded: 0, pruned: 0 };
+        }
+        throw err;
       }
     }
-    return { loaded: this.activeReservations.size, pruned: expiredCount };
+    return { ok: true, paused: false, loaded: this.activeReservations.size, pruned: expiredCount };
   }
 
   async init() {
-    if (this._initialized) return { loaded: this.activeReservations.size, pruned: 0 };
+    if (this._initialized) {
+      return {
+        ok: !this.quotingPaused,
+        paused: this.quotingPaused,
+        pauseReason: this.pauseReason,
+        loaded: this.activeReservations.size,
+        pruned: 0,
+      };
+    }
     if (!this._initPromise) {
       this._initPromise = (async () => {
+        if (
+          this.requireSpendableInventory &&
+          this.reservationStore?.shared === true &&
+          typeof this.reservationStore.tryReserve !== 'function'
+        ) {
+          this.pauseQuoting(
+            'non_transactional_shared_store',
+            new Error('shared=true reservationStore must implement atomic tryReserve() to prevent cross-server double-reservation')
+          );
+          this._initialized = true;
+          return { ok: false, paused: true, pauseReason: this.pauseReason, loaded: 0, pruned: 0 };
+        }
         const res = await this._syncFromStore(Number(this.nowFn()));
         this._initialized = true;
         return res;
@@ -1464,24 +2106,17 @@ class SolverQuoteResponder {
     return this._initPromise;
   }
 
-  _withReserveLock(fn) {
-    const run = this._reserveLock.then(async () => {
-      if (!this._initialized) {
+  _withReserveLock(fn, { skipInit = false, skipSharedSync = false } = {}) {
+    const exec = async () => {
+      if (!skipInit && !this._initialized) {
         await this.init();
       }
-      if (this.reservationStore?.shared === true) {
+      if (!skipSharedSync && !this.quotingPaused && this.reservationStore?.shared === true) {
         await this._syncFromStore(Number(this.nowFn()));
       }
       return fn();
-    }, async () => {
-      if (!this._initialized) {
-        await this.init();
-      }
-      if (this.reservationStore?.shared === true) {
-        await this._syncFromStore(Number(this.nowFn()));
-      }
-      return fn();
-    });
+    };
+    const run = this._reserveLock.then(exec, exec);
     this._reserveLock = run.then(() => undefined, () => undefined);
     return run;
   }
@@ -1506,8 +2141,8 @@ class SolverQuoteResponder {
         removed.push(qId);
       }
     }
-    if (removed.length > 0 && typeof this.reservationStore?.pruneExpired === 'function') {
-      this._enqueueStoreOp(() => this.reservationStore.pruneExpired(refNow)).catch((err) => {
+    if (removed.length > 0 && !this.reservationStore?.corrupted && typeof this.reservationStore?.pruneExpired === 'function') {
+      this._enqueueStoreOp(() => this._safeStoreWrite(() => this.reservationStore.pruneExpired(refNow, this.scopeKey))).catch((err) => {
         this.logger(`[quote-responder] Reservation prune persist warning: ${err?.message || err}`);
       });
     }
@@ -1525,13 +2160,15 @@ class SolverQuoteResponder {
       }
     }
     if (removed.length > 0) {
-      if (typeof this.reservationStore.pruneExpired === 'function') {
-        await this.reservationStore.pruneExpired(refNow);
-      } else {
-        for (const qId of removed) {
-          await this.reservationStore.remove(qId);
+      await this._safeStoreWrite(async () => {
+        if (typeof this.reservationStore.pruneExpired === 'function') {
+          await this.reservationStore.pruneExpired(refNow, this.scopeKey);
+        } else {
+          for (const qId of removed) {
+            await this.reservationStore.remove(qId, this.scopeKey);
+          }
         }
-      }
+      });
     }
     return removed;
   }
@@ -1561,6 +2198,10 @@ class SolverQuoteResponder {
     }
     return {
       scopeKey: this.scopeKey,
+      quotingPaused: this.quotingPaused,
+      pauseReason: this.pauseReason,
+      pauseError: this.pauseError,
+      pausedAtMs: this.pausedAtMs,
       activeQuotesCount: this.activeReservations.size,
       lockedSwapsCount: lockedCount,
       deliverySubmittedCount,
@@ -1576,9 +2217,11 @@ class SolverQuoteResponder {
     for (const asset of Object.keys(rec.amountsByAsset || {})) {
       this._inventoryCache.delete(asset);
     }
-    this._enqueueStoreOp(() => this.reservationStore.remove(quoteId)).catch((err) => {
-      this.logger(`[quote-responder] Reservation remove persist warning: ${err?.message || err}`);
-    });
+    if (!this.reservationStore?.corrupted) {
+      this._enqueueStoreOp(() => this._safeStoreWrite(() => this.reservationStore.remove(quoteId, this.scopeKey))).catch((err) => {
+        this.logger(`[quote-responder] Reservation remove persist warning: ${err?.message || err}`);
+      });
+    }
     return true;
   }
 
@@ -1626,7 +2269,7 @@ class SolverQuoteResponder {
       for (const asset of Object.keys(rec.amountsByAsset || {})) {
         this._inventoryCache.delete(asset);
       }
-      await this.reservationStore.upsert(rec);
+      await this._safeStoreWrite(() => this.reservationStore.upsert(rec, this.scopeKey));
       return cloneReservationRecord(rec);
     });
   }
@@ -1655,7 +2298,7 @@ class SolverQuoteResponder {
       for (const asset of Object.keys(rec.amountsByAsset || {})) {
         this._inventoryCache.delete(asset);
       }
-      await this.reservationStore.upsert(rec);
+      await this._safeStoreWrite(() => this.reservationStore.upsert(rec, this.scopeKey));
       return cloneReservationRecord(rec);
     });
   }
@@ -1672,7 +2315,7 @@ class SolverQuoteResponder {
       for (const asset of Object.keys(rec.amountsByAsset || {})) {
         this._inventoryCache.delete(asset);
       }
-      await this.reservationStore.remove(key);
+      await this._safeStoreWrite(() => this.reservationStore.remove(key, this.scopeKey));
       return true;
     });
   }
@@ -1752,14 +2395,14 @@ class SolverQuoteResponder {
         for (const asset of Object.keys(rec.amountsByAsset || {})) {
           this._inventoryCache.delete(asset);
         }
-        await this.reservationStore.remove(key);
+        await this._safeStoreWrite(() => this.reservationStore.remove(key, this.scopeKey));
         stats.released += 1;
       }
 
       for (const { key, rec } of toUpsert) {
         this.activeReservations.set(key, rec);
         this._indexReservation(rec);
-        await this.reservationStore.upsert(rec);
+        await this._safeStoreWrite(() => this.reservationStore.upsert(rec, this.scopeKey));
       }
 
       // Adopt any active locked/delivery_submitted intent owned by this solver not yet tracked (e.g. crash recovery)
@@ -1800,7 +2443,7 @@ class SolverQuoteResponder {
         for (const asset of Object.keys(adopted.amountsByAsset || {})) {
           this._inventoryCache.delete(asset);
         }
-        await this.reservationStore.upsert(adopted);
+        await this._safeStoreWrite(() => this.reservationStore.upsert(adopted, this.scopeKey));
         stats.adopted += 1;
       }
 
@@ -1877,6 +2520,7 @@ class SolverQuoteResponder {
   }
 
   async quoteAndSignRequest(reqObj, { clusterId = null } = {}) {
+    if (this.quotingPaused) return null;
     if (!reqObj || typeof reqObj !== 'object') return null;
     const inputAsset = String(reqObj.inputAsset || '').trim().toUpperCase();
     const outputAsset = String(reqObj.outputAsset || '').trim().toUpperCase();
@@ -1957,17 +2601,23 @@ class SolverQuoteResponder {
     }
 
     return this._withReserveLock(async () => {
+      if (this.quotingPaused) {
+        return null;
+      }
       const nowMs = Number(this.nowFn());
-      await this._pruneExpiredPersist(nowMs);
 
       let requiredByAsset = null;
+      const spendableByAsset = {};
       if (this.requireSpendableInventory) {
         if (!this.inventoryProvider && !this.chainStateProvider) {
           this.logger('[quote-responder] Refusing to sign quote: requireSpendableInventory=true without inventory/chainStateProvider');
           return null;
         }
-        if (this.activeReservations.size >= this.maxIssuedQuotes) {
-          this.logger('[quote-responder] Refusing to sign quote: active soft-reservation cap reached');
+        if (this.reservationStore?.shared === true && typeof this.reservationStore.tryReserve !== 'function') {
+          this.pauseQuoting(
+            'non_transactional_shared_store',
+            new Error('shared=true reservationStore must implement atomic tryReserve() to prevent cross-server double-reservation')
+          );
           return null;
         }
         requiredByAsset = this.computeRequiredInventory({
@@ -1975,17 +2625,9 @@ class SolverQuoteResponder {
           guaranteedOutAtomic: bestQuoteData.guaranteedOutAtomic,
           activateXahAccount: wantActivateXah,
         });
-        for (const [asset, neededBig] of Object.entries(requiredByAsset)) {
+        for (const asset of Object.keys(requiredByAsset)) {
           const liveSpendable = await this._fetchLiveSpendableAtomic(asset, nowMs);
-          const reservedBig = this.getReservedAtomic(asset, nowMs);
-          const netFreeBig = liveSpendable > reservedBig ? (liveSpendable - reservedBig) : 0n;
-          if (netFreeBig < neededBig) {
-            this.logger(
-              `[quote-responder] Insufficient spendable ${asset} for ${inputAsset}->${outputAsset} quote ` +
-              `(free=${netFreeBig}, needed=${neededBig}, live=${liveSpendable}, reserved=${reservedBig})`
-            );
-            return null;
-          }
+          spendableByAsset[asset] = liveSpendable.toString();
         }
       }
 
@@ -2024,8 +2666,70 @@ class SolverQuoteResponder {
           outputAsset,
           amountsByAsset,
         });
-        this.activeReservations.set(signed.quoteId, rec);
-        await this.reservationStore.upsert(rec);
+
+        if (typeof this.reservationStore.tryReserve === 'function') {
+          let txRes;
+          try {
+            txRes = await this.reservationStore.tryReserve({
+              scopeKey: this.scopeKey,
+              reservation: rec,
+              spendableByAsset,
+              maxActiveReservations: this.maxIssuedQuotes,
+              nowMs,
+            });
+          } catch (err) {
+            const reason = err?.code === RESERVATION_STORE_CORRUPTED
+              ? 'corrupted_reservation_store'
+              : 'reservation_store_error';
+            this.pauseQuoting(reason, err);
+            return null;
+          }
+          if (!txRes?.ok) {
+            if (txRes?.reason === 'insufficient_spendable_inventory') {
+              this.logger(
+                `[quote-responder] Insufficient spendable ${txRes.asset || outputAsset} for ${inputAsset}->${outputAsset} quote ` +
+                `(live=${txRes.liveSpendable ?? '?'}, reserved=${txRes.reserved ?? '?'}, needed=${txRes.needed ?? '?'})`
+              );
+            } else {
+              this.logger(
+                `[quote-responder] Atomic reservation rejected for ${inputAsset}->${outputAsset}: ${txRes?.reason || 'rejected'}`
+              );
+            }
+            return null;
+          }
+          this.pruneExpiredReservations(nowMs);
+          this.activeReservations.set(signed.quoteId, rec);
+        } else {
+          // Single-process legacy custom store without tryReserve (shared=true is rejected above)
+          await this._pruneExpiredPersist(nowMs);
+          if (this.quotingPaused) return null;
+          if (this.activeReservations.size >= this.maxIssuedQuotes) {
+            this.logger('[quote-responder] Refusing to sign quote: active soft-reservation cap reached');
+            return null;
+          }
+          for (const [asset, neededBig] of Object.entries(requiredByAsset)) {
+            const liveSpendable = BigInt(spendableByAsset[asset] || '0');
+            const reservedBig = this.getReservedAtomic(asset, nowMs);
+            const netFreeBig = liveSpendable > reservedBig ? (liveSpendable - reservedBig) : 0n;
+            if (netFreeBig < neededBig) {
+              this.logger(
+                `[quote-responder] Insufficient spendable ${asset} for ${inputAsset}->${outputAsset} quote ` +
+                `(free=${netFreeBig}, needed=${neededBig}, live=${liveSpendable}, reserved=${reservedBig})`
+              );
+              return null;
+            }
+          }
+          try {
+            await this.reservationStore.upsert(rec, this.scopeKey);
+          } catch (err) {
+            const reason = err?.code === RESERVATION_STORE_CORRUPTED
+              ? 'corrupted_reservation_store'
+              : 'reservation_store_error';
+            this.pauseQuoting(reason, err);
+            return null;
+          }
+          this.activeReservations.set(signed.quoteId, rec);
+        }
       }
 
       if (this.issuedQuotes.size >= this.maxIssuedQuotes) {
@@ -2034,10 +2738,16 @@ class SolverQuoteResponder {
       }
       this.issuedQuotes.set(signed.quoteId, signed);
       return signed;
-    });
+    }, { skipSharedSync: typeof this.reservationStore?.tryReserve === 'function' });
   }
 
   async pollPeerOnce(peerBase) {
+    if (!this._initialized) {
+      await this.init();
+    }
+    if (this.quotingPaused) {
+      return { ok: false, paused: true, pauseReason: this.pauseReason, answered: 0 };
+    }
     const base = normalizePeerUrl(peerBase);
     if (!base) return { ok: false, answered: 0 };
     const url = `${base}/api/federation/quote-requests?solverId=${encodeURIComponent(this.solverId)}&waitMs=${this.waitMs}`;
@@ -2083,12 +2793,17 @@ class SolverQuoteResponder {
 
     const run = async () => {
       while (this._running && this._peerUrls.has(base)) {
+        let backoffMs = 0;
         try {
-          await this.pollPeerOnce(base);
+          const pollRes = await this.pollPeerOnce(base);
+          if (pollRes?.paused) backoffMs = 1000;
+          else if (pollRes && pollRes.ok === false) backoffMs = 300;
         } catch {
-          if (!this._running) break;
+          backoffMs = 300;
+        }
+        if (backoffMs > 0 && this._running) {
           await new Promise((resolve) => {
-            loopState.timer = setTimeout(resolve, 300);
+            loopState.timer = setTimeout(resolve, backoffMs);
             if (typeof loopState.timer.unref === 'function') loopState.timer.unref();
           });
           loopState.timer = null;
@@ -2124,12 +2839,15 @@ class SolverQuoteResponder {
 }
 
 module.exports = {
+  RESERVATION_STORE_CORRUPTED,
   signFederationAnnouncement,
   verifyFederationAnnouncement,
   normalizePeerUrl,
   computeSolverWalletScopeKey,
   InMemoryReservationStore,
   AtomicFileReservationStore,
+  CasReservationStoreAdapter,
+  createCasReservationStore,
   WalletScopedLock,
   isPidAlive,
   SolverQuoteResponder,

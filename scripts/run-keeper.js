@@ -340,6 +340,13 @@ async function main() {
         logger: (msg) => console.log(msg),
       });
       await mesh.quoteResponder.init();
+      if (mesh.quoteResponder.isQuotingPaused()) {
+        console.warn(
+          `[WARN] Solver quoting is PAUSED (${mesh.quoteResponder.pauseReason}): ` +
+          `${mesh.quoteResponder.pauseError || mesh.quoteResponder.reservationFilePath}. ` +
+          'Inspect or recover the reservation store before quoting resumes.'
+        );
+      }
       if (!opts.dryRun && !opts.once) {
         mesh.startQuoteResponder();
       }
@@ -387,6 +394,13 @@ async function main() {
         logger: (msg) => console.log(msg),
       });
       await quoteResponder.init();
+      if (quoteResponder.isQuotingPaused()) {
+        console.warn(
+          `[WARN] Solver quoting is PAUSED (${quoteResponder.pauseReason}): ` +
+          `${quoteResponder.pauseError || quoteResponder.reservationFilePath}. ` +
+          'Inspect or recover the reservation store before quoting resumes.'
+        );
+      }
     }
     const solver = new SuperDexJitSolver({
       config,
