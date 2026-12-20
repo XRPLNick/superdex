@@ -16,17 +16,20 @@
 const { ed25519 } = require('@noble/curves/ed25519.js');
 const { keccak_256 } = require('@noble/hashes/sha3.js');
 
-const SUPPORTED_CHAINS = ['BTC', 'LTC', 'XMR', 'ZEC', 'DASH', 'SOL', 'ALGO', 'NEAR', 'ADA', 'XRP', 'XAH', 'XLM'];
+const SUPPORTED_CHAINS = [
+  'BTC', 'LTC', 'XMR', 'ZEC', 'DASH', 'SOL', 'ALGO', 'NEAR', 'ADA', 'XRP', 'XAH', 'XLM',
+  'ETH', 'HBAR', 'XDC', 'XPR', 'DOGE', 'AVAX', 'CC', 'SUI', 'ATOM', 'DOT', 'FLR', 'NIGHT', 'VET', 'KAS', 'IOTA',
+];
 const VALID_EXECUTION_MODES = new Set(['rfq_vault', 'native_l1_dex', 'passthrough_upstream']);
 
 /**
- * Browser-safe (zero Node built-ins) L1 address syntax validator across all 12 chains.
+ * Browser-safe (zero Node built-ins) L1 address syntax validator across all 27 chains.
  * Used for both destination & refund address validation and pass-through deposit verification.
  */
 function isValidChainAddress(chain, address) {
   const c = String(chain || '').trim().toUpperCase();
   const s = String(address || '').trim();
-  if (!c || !s || s.length < 2 || s.length > 140) return false;
+  if (!c || !s || s.length < 2 || s.length > 160) return false;
   if (c === 'XMR') return isValidMoneroAddress(s);
   if (c === 'XRP' || c === 'XAH') return /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(s);
   if (c === 'BTC') {
@@ -55,6 +58,42 @@ function isValidChainAddress(chain, address) {
   }
   if (c === 'NEAR') {
     return /^[0-9a-f]{64}$/.test(s) || /^(?=.{2,64}$)[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?)*$/.test(s);
+  }
+  if (c === 'ETH' || c === 'AVAX' || c === 'FLR' || c === 'VET') {
+    return /^0x[0-9a-fA-F]{40}$/.test(s);
+  }
+  if (c === 'XDC') {
+    return /^(?:xdc|0x)[0-9a-fA-F]{40}$/.test(s);
+  }
+  if (c === 'HBAR') {
+    return /^0\.0\.[1-9]\d{0,11}$/.test(s) || /^0x[0-9a-fA-F]{40}$/.test(s);
+  }
+  if (c === 'XPR') {
+    return /^[a-z1-5](?:[a-z1-5.]{0,10}[a-z1-5])?$/.test(s) && !s.includes('..');
+  }
+  if (c === 'DOGE') {
+    return /^[DA9][1-9A-HJ-NP-Za-km-z]{32,33}$/.test(s);
+  }
+  if (c === 'CC') {
+    return /^[a-zA-Z0-9._-]{1,64}::[0-9a-fA-F]{64,72}$/.test(s);
+  }
+  if (c === 'SUI') {
+    return /^0x[0-9a-fA-F]{64}$/.test(s);
+  }
+  if (c === 'ATOM') {
+    return /^cosmos1[ac-hj-np-z02-9]{38,58}$/.test(s);
+  }
+  if (c === 'DOT') {
+    return /^[15][1-9A-HJ-NP-Za-km-z]{45,47}$/.test(s);
+  }
+  if (c === 'NIGHT') {
+    return /^mn_[a-z0-9_-]{1,32}1[ac-hj-np-z02-9]{32,120}$/.test(s) || /^(addr1|addr_test1)[02-9ac-hj-np-z]{40,120}$/i.test(s);
+  }
+  if (c === 'KAS') {
+    return /^kaspa:[qp][ac-hj-np-z02-9]{58,64}$/.test(s);
+  }
+  if (c === 'IOTA') {
+    return /^0x[0-9a-fA-F]{64}$/.test(s) || /^iota1[ac-hj-np-z02-9]{58,64}$/.test(s);
   }
   return false;
 }
@@ -309,6 +348,246 @@ const SUPERDEX_COMPLIANT_CATALOG = {
     finality: '~3s Instant',
     badges: ['Circle Regulated', 'ASA #31566704', 'FROST Ed25519'],
     memoMode: 'Tx Note',
+  },
+  ETH: {
+    symbol: 'ETH',
+    name: 'Ethereum',
+    chain: 'ETH',
+    decimals: 18,
+    aliases: ['ethereum', 'ether'],
+    custody: 'Direct L1 Pass-Through / Solver',
+    finality: '~12m Finalized (12 confs)',
+    badges: ['Smart Contract L1', 'NEAR 1Click', 'THORChain'],
+    memoMode: 'EIP-681 / Intent',
+  },
+  QNT: {
+    symbol: 'QNT',
+    name: 'Quant',
+    chain: 'ETH',
+    decimals: 18,
+    tokenContract: '0x4a220e6096b25eadb88358cb44068a3248254675',
+    aliases: ['quant', 'overledger'],
+    custody: 'ERC-20 Direct L1 / Solver',
+    finality: '~12m Finalized (12 confs)',
+    badges: ['Overledger', 'ISO 20022 Aligned', 'ERC-20'],
+    memoMode: 'EIP-681 ERC-20',
+  },
+  LINK: {
+    symbol: 'LINK',
+    name: 'Chainlink',
+    chain: 'ETH',
+    decimals: 18,
+    tokenContract: '0x514910771af9ca656af840dff83e8264ecf986ca',
+    aliases: ['chainlink'],
+    custody: 'ERC-20 Direct L1 / NEAR 1Click',
+    finality: '~12m Finalized (12 confs)',
+    badges: ['Oracle Network', 'CCIP', 'ERC-20'],
+    memoMode: 'EIP-681 ERC-20',
+  },
+  ONDO: {
+    symbol: 'ONDO',
+    name: 'Ondo',
+    chain: 'ETH',
+    decimals: 18,
+    tokenContract: '0xfAbA6f8e4a5E8Ab82F62fe7C39859FA577269BE3',
+    aliases: ['ondo finance', 'ondo'],
+    custody: 'ERC-20 Direct L1 / Solver',
+    finality: '~12m Finalized (12 confs)',
+    badges: ['Institutional RWA', 'ERC-20', 'Direct L1'],
+    memoMode: 'EIP-681 ERC-20',
+  },
+  WLFI: {
+    symbol: 'WLFI',
+    name: 'World Liberty Financial',
+    chain: 'ETH',
+    decimals: 18,
+    tokenContract: '0xdA5e1988097297dCdc1f90D4dFE7909e847CBeF6',
+    aliases: ['wfi', 'wlfi', 'world liberty', 'world liberty financial'],
+    custody: 'ERC-20 Direct L1 / Solver',
+    finality: '~12m Finalized (12 confs)',
+    badges: ['DeFi Governance', 'ERC-20', 'Direct L1'],
+    memoMode: 'EIP-681 ERC-20',
+  },
+  HBAR: {
+    symbol: 'HBAR',
+    name: 'Hedera',
+    chain: 'HBAR',
+    decimals: 8,
+    aliases: ['hedera', 'hashgraph'],
+    custody: 'Direct L1 Solver',
+    finality: '~3s aBFT Finality',
+    badges: ['ISO 20022 Aligned', 'Hashgraph aBFT', 'Direct L1'],
+    memoMode: 'Hedera Tx Memo',
+  },
+  XDC: {
+    symbol: 'XDC',
+    name: 'XDC Network',
+    chain: 'XDC',
+    decimals: 18,
+    aliases: ['xdc network', 'xinfin'],
+    custody: 'Direct L1 Solver',
+    finality: '~12s XDPoS 2.0',
+    badges: ['ISO 20022 Aligned', 'Trade Finance', 'XDPoS 2.0'],
+    memoMode: 'XDC Address / Intent',
+  },
+  SHX: {
+    symbol: 'SHX',
+    name: 'Stronghold',
+    chain: 'XLM',
+    decimals: 7,
+    onChainCode: 'SHX',
+    issuer: 'GDSTRSHXHGJ7ZIVRBXEYE5Q74XUVCUSEKEBR7UCHEUUEK72N7I7KJ6JH',
+    aliases: ['stronghold', 'shx'],
+    custody: 'Stellar Native SDEX / MultiSign',
+    finality: '~5s SCP Finality',
+    badges: ['Stellar Native', 'Stellar SDEX', 'ISO 20022 Rail'],
+    memoMode: 'MEMO_TEXT',
+  },
+  ZBCN: {
+    symbol: 'ZBCN',
+    name: 'Zebec Network',
+    chain: 'SOL',
+    decimals: 6,
+    mint: 'ZBCNpuD7YMXzTHB2fhGkGi78MNsHGLRXUhRewNRm9RU',
+    tokenProgram: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+    aliases: ['zbec', 'zbc', 'zebec', 'zebec network'],
+    custody: 'Solana Jupiter / SPL Direct L1',
+    finality: '~12s Finalized',
+    badges: ['Real-Time Payroll', 'Solana SPL', 'Jupiter Native'],
+    memoMode: 'SPL Memo',
+  },
+  XPR: {
+    symbol: 'XPR',
+    name: 'XPR Network',
+    chain: 'XPR',
+    decimals: 4,
+    aliases: ['proton', 'xpr network', 'metal'],
+    custody: 'Direct L1 Solver',
+    finality: '~1s Antelope DPoS',
+    badges: ['ISO 20022 Aligned', 'Zero-Gas Names', 'Direct L1'],
+    memoMode: 'XPR Transfer Memo',
+  },
+  DOGE: {
+    symbol: 'DOGE',
+    name: 'Dogecoin',
+    chain: 'DOGE',
+    decimals: 8,
+    aliases: ['dogecoin'],
+    custody: 'Direct L1 Pass-Through / Solver',
+    finality: '6 confs (~6m Scrypt)',
+    badges: ['Proof of Work', 'NEAR 1Click', 'THORChain'],
+    memoMode: 'OP_RETURN / Intent',
+  },
+  AVAX: {
+    symbol: 'AVAX',
+    name: 'Avalanche',
+    chain: 'AVAX',
+    decimals: 18,
+    aliases: ['avalanche'],
+    custody: 'Direct L1 Pass-Through / Solver',
+    finality: '~2s Snowman Sub-Second',
+    badges: ['C-Chain EVM', 'NEAR 1Click', 'THORChain'],
+    memoMode: 'EIP-681 / Intent',
+  },
+  CC: {
+    symbol: 'CC',
+    name: 'Canton',
+    chain: 'CC',
+    decimals: 10,
+    aliases: ['canton', 'canton coin', 'amulet', 'canton network'],
+    custody: 'CIP-0056 Amulet / Direct L1',
+    finality: '~2s Synchronizer Finality',
+    badges: ['Institutional Privacy', 'CIP-0056', 'PartyId Native'],
+    memoMode: 'PartyId Transfer',
+  },
+  SUI: {
+    symbol: 'SUI',
+    name: 'Sui',
+    chain: 'SUI',
+    decimals: 9,
+    aliases: ['sui network'],
+    custody: 'Direct L1 Pass-Through / Solver',
+    finality: '~400ms Mysticeti',
+    badges: ['Move Object L1', 'NEAR 1Click', 'Direct L1'],
+    memoMode: 'Sui Address / Intent',
+  },
+  ATOM: {
+    symbol: 'ATOM',
+    name: 'Cosmos',
+    chain: 'ATOM',
+    decimals: 6,
+    aliases: ['cosmos', 'cosmos hub', 'ibc'],
+    custody: 'Direct L1 Pass-Through / Solver',
+    finality: '~6s CometBFT Instant',
+    badges: ['IBC Interoperability', 'THORChain', 'CometBFT'],
+    memoMode: 'Cosmos Tx Memo',
+  },
+  DOT: {
+    symbol: 'DOT',
+    name: 'Polkadot',
+    chain: 'DOT',
+    decimals: 10,
+    aliases: ['polkadot'],
+    custody: 'Direct L1 Solver',
+    finality: '~12s GRANDPA Finality',
+    badges: ['Relay Chain', 'XCM Native', 'SS58 Direct L1'],
+    memoMode: 'SS58 Address / Intent',
+  },
+  FLR: {
+    symbol: 'FLR',
+    name: 'Flare',
+    chain: 'FLR',
+    decimals: 18,
+    aliases: ['flare', 'flare network'],
+    custody: 'Direct L1 Solver',
+    finality: '~2s Snowman++',
+    badges: ['FTSO Enshrined Data', 'FAssets', 'EVM L1'],
+    memoMode: 'EIP-681 / Intent',
+  },
+  NIGHT: {
+    symbol: 'NIGHT',
+    name: 'Midnight',
+    chain: 'NIGHT',
+    decimals: 6,
+    policyId: '0691b2fecca1ac4f53cb6dfb00b7013e561d1f34403b957cbb5af1fa',
+    aliases: ['midnight', 'midnight network', 'dust'],
+    custody: 'Midnight Partner / Cardano Native',
+    finality: '~20s Partner Finality',
+    badges: ['ZK Data Protection', 'Cardano Partner', 'Direct L1'],
+    memoMode: 'CIP-20 / Shielded Addr',
+  },
+  VET: {
+    symbol: 'VET',
+    name: 'VeChain',
+    chain: 'VET',
+    decimals: 18,
+    aliases: ['vechain', 'vechainthor'],
+    custody: 'Direct L1 Solver',
+    finality: '~60s PoA 2.0 (6 blocks)',
+    badges: ['Enterprise Supply Chain', 'Dual-Token', 'PoA 2.0'],
+    memoMode: 'EIP-681 / Intent',
+  },
+  KAS: {
+    symbol: 'KAS',
+    name: 'Kaspa',
+    chain: 'KAS',
+    decimals: 8,
+    aliases: ['kaspa'],
+    custody: 'Direct L1 Solver',
+    finality: '~10s GHOSTDAG BlockDAG',
+    badges: ['GHOSTDAG PoW', '10 BPS BlockDAG', 'Direct L1'],
+    memoMode: 'Kaspa CashAddr / Intent',
+  },
+  IOTA: {
+    symbol: 'IOTA',
+    name: 'IOTA',
+    chain: 'IOTA',
+    decimals: 9,
+    aliases: ['iota', 'iota rebased'],
+    custody: 'Direct L1 Solver',
+    finality: '~1s Mysticeti Rebased',
+    badges: ['Move Object L1', 'ISO 20022 Aligned', 'Direct L1'],
+    memoMode: 'IOTA Rebased / Intent',
   },
 };
 
@@ -663,7 +942,7 @@ function buildSwapMemo({
   }
 
   const cleanDest = String(destAddr || '').trim();
-  if (!cleanDest || cleanDest.length < 2 || cleanDest.length > 130) {
+  if (!cleanDest || cleanDest.length < 2 || cleanDest.length > 160) {
     throw new Error('Invalid destination address');
   }
   const minOutStr = typeof minOutAtomic === 'bigint' ? minOutAtomic.toString() : String(minOutAtomic ?? '0').trim();
@@ -705,7 +984,7 @@ function buildRfqMemo({
     throw new Error(`activateXahAccount (XLS-55d Remit) is only supported for XAH destination chain (got ${chain})`);
   }
   const cleanDest = String(destAddr || '').trim();
-  if (!cleanDest || cleanDest.length < 2 || cleanDest.length > 130) {
+  if (!cleanDest || cleanDest.length < 2 || cleanDest.length > 160) {
     throw new Error('Invalid destination address');
   }
   const minOutStr = typeof minOutAtomic === 'bigint' ? minOutAtomic.toString() : String(minOutAtomic ?? '0').trim();
@@ -948,28 +1227,234 @@ function buildL1DepositUri({
     };
   }
 
-  // Stellar (SEP-0007)
+  if (normChain === 'XLM') {
+    // Stellar (SEP-0007)
+    const qs = new URLSearchParams();
+    qs.set('destination', addr);
+    if (amt) qs.set('amount', amt);
+    if (assetConfig?.onChainCode && assetConfig?.issuer) {
+      qs.set('asset_code', assetConfig.onChainCode);
+      qs.set('asset_issuer', assetConfig.issuer);
+    }
+    if (cleanMemo) {
+      qs.set('memo', cleanMemo);
+      qs.set('memo_type', 'MEMO_TEXT');
+    }
+    return {
+      chain: 'XLM',
+      uri: `web+stellar:pay?${qs.toString()}`,
+      vaultAddress: addr,
+      issuer: assetConfig?.issuer || null,
+      memo: cleanMemo,
+      memoHex,
+      supportsNativeMemoInUri: true,
+      intentRecommended: false,
+      note: 'Stellar SEP-0007 payment URI with MEMO_TEXT.',
+    };
+  }
+
+  if (normChain === 'ETH' || normChain === 'AVAX' || normChain === 'FLR' || normChain === 'VET') {
+    const chainIds = { ETH: 1, AVAX: 43114, FLR: 14, VET: 100009 };
+    const cid = chainIds[normChain];
+    const dec = Number(assetConfig?.decimals ?? 18);
+    let uri;
+    if (assetConfig?.tokenContract) {
+      const qs = new URLSearchParams();
+      qs.set('address', addr);
+      if (amt) qs.set('uint256', decimalToAtomicString(amt, dec));
+      uri = `ethereum:${assetConfig.tokenContract}@${cid}/transfer?${qs.toString()}`;
+    } else {
+      const qs = new URLSearchParams();
+      if (amt) qs.set('value', decimalToAtomicString(amt, dec));
+      uri = `ethereum:${addr}${cid !== 1 ? `@${cid}` : ''}${qs.toString() ? `?${qs.toString()}` : ''}`;
+    }
+    return {
+      chain: normChain,
+      uri,
+      vaultAddress: addr,
+      tokenContract: assetConfig?.tokenContract || null,
+      memo: cleanMemo,
+      memoHex,
+      supportsNativeMemoInUri: false,
+      intentRecommended: true,
+      note: assetConfig?.tokenContract
+        ? `EIP-681 ERC-20 transfer (${assetConfig.tokenContract}) on ${normChain}.`
+        : `EIP-681 native ${normChain} transfer.`,
+    };
+  }
+
+  if (normChain === 'XDC') {
+    const qs = new URLSearchParams();
+    if (amt) qs.set('amount', amt);
+    return {
+      chain: 'XDC',
+      uri: `xdc:${addr}${qs.toString() ? `?${qs.toString()}` : ''}`,
+      vaultAddress: addr,
+      memo: cleanMemo,
+      memoHex,
+      supportsNativeMemoInUri: false,
+      intentRecommended: true,
+      note: 'Send native XDC to the destination address (xdc... or 0x... format).',
+    };
+  }
+
+  if (normChain === 'HBAR') {
+    const qs = new URLSearchParams();
+    qs.set('to', addr);
+    if (amt) qs.set('amount', amt);
+    if (cleanMemo) qs.set('memo', cleanMemo);
+    return {
+      chain: 'HBAR',
+      uri: `hedera:mainnet:pay?${qs.toString()}`,
+      vaultAddress: addr,
+      memo: cleanMemo,
+      memoHex,
+      supportsNativeMemoInUri: true,
+      intentRecommended: false,
+      note: 'Hedera HBAR transfer with optional UTF-8 transaction memo.',
+    };
+  }
+
+  if (normChain === 'XPR') {
+    const qs = new URLSearchParams();
+    qs.set('to', addr);
+    if (amt) qs.set('amount', amt);
+    if (cleanMemo) qs.set('memo', cleanMemo);
+    return {
+      chain: 'XPR',
+      uri: `web+xpr:transfer?${qs.toString()}`,
+      vaultAddress: addr,
+      memo: cleanMemo,
+      memoHex,
+      supportsNativeMemoInUri: true,
+      intentRecommended: false,
+      note: 'XPR Network native transfer with zero-gas account name and memo.',
+    };
+  }
+
+  if (normChain === 'DOGE') {
+    const qs = new URLSearchParams();
+    if (amt) qs.set('amount', amt);
+    qs.set('label', 'SuperDex Deposit');
+    if (cleanMemo) qs.set('message', cleanMemo);
+    return {
+      chain: 'DOGE',
+      uri: `dogecoin:${addr}?${qs.toString()}`,
+      vaultAddress: addr,
+      memo: cleanMemo,
+      memoHex,
+      supportsNativeMemoInUri: false,
+      intentRecommended: true,
+      note: 'Send native DOGE to the exact deposit address (6-conf finality).',
+    };
+  }
+
+  if (normChain === 'CC') {
+    const qs = new URLSearchParams();
+    if (amt) qs.set('amount', amt);
+    if (cleanMemo) qs.set('memo', cleanMemo);
+    return {
+      chain: 'CC',
+      uri: `canton:${addr}${qs.toString() ? `?${qs.toString()}` : ''}`,
+      vaultAddress: addr,
+      memo: cleanMemo,
+      memoHex,
+      supportsNativeMemoInUri: true,
+      intentRecommended: false,
+      note: 'Canton Network CIP-0056 Amulet transfer to PartyId (<hint>::<fingerprint>).',
+    };
+  }
+
+  if (normChain === 'SUI') {
+    const qs = new URLSearchParams();
+    if (amt) qs.set('amount', decimalToAtomicString(amt, Number(assetConfig?.decimals ?? 9)));
+    return {
+      chain: 'SUI',
+      uri: `sui:${addr}${qs.toString() ? `?${qs.toString()}` : ''}`,
+      vaultAddress: addr,
+      memo: cleanMemo,
+      memoHex,
+      supportsNativeMemoInUri: false,
+      intentRecommended: true,
+      note: 'Send native SUI (0x... 32-byte address) with sub-second Mysticeti finality.',
+    };
+  }
+
+  if (normChain === 'ATOM') {
+    const qs = new URLSearchParams();
+    if (amt) qs.set('amount', amt);
+    if (cleanMemo) qs.set('memo', cleanMemo);
+    return {
+      chain: 'ATOM',
+      uri: `cosmos:${addr}${qs.toString() ? `?${qs.toString()}` : ''}`,
+      vaultAddress: addr,
+      memo: cleanMemo,
+      memoHex,
+      supportsNativeMemoInUri: true,
+      intentRecommended: false,
+      note: 'Cosmos Hub MsgSend with native UTF-8 transaction memo.',
+    };
+  }
+
+  if (normChain === 'DOT') {
+    const qs = new URLSearchParams();
+    if (amt) qs.set('amount', amt);
+    return {
+      chain: 'DOT',
+      uri: `polkadot:${addr}${qs.toString() ? `?${qs.toString()}` : ''}`,
+      vaultAddress: addr,
+      memo: cleanMemo,
+      memoHex,
+      supportsNativeMemoInUri: false,
+      intentRecommended: true,
+      note: 'Send native DOT to the Polkadot SS58 address.',
+    };
+  }
+
+  if (normChain === 'NIGHT') {
+    const qs = new URLSearchParams();
+    if (amt) qs.set('amount', amt);
+    return {
+      chain: 'NIGHT',
+      uri: `midnight:${addr}${qs.toString() ? `?${qs.toString()}` : ''}`,
+      vaultAddress: addr,
+      policyId: assetConfig?.policyId || null,
+      memo: cleanMemo,
+      memoHex,
+      supportsNativeMemoInUri: false,
+      intentRecommended: true,
+      note: 'Send NIGHT via Midnight native address (mn_...) or Cardano partner address (addr1...).',
+    };
+  }
+
+  if (normChain === 'KAS') {
+    const kasBody = addr.replace(/^kaspa:/i, '');
+    const qs = new URLSearchParams();
+    if (amt) qs.set('amount', amt);
+    return {
+      chain: 'KAS',
+      uri: `kaspa:${kasBody}${qs.toString() ? `?${qs.toString()}` : ''}`,
+      vaultAddress: addr,
+      memo: cleanMemo,
+      memoHex,
+      supportsNativeMemoInUri: false,
+      intentRecommended: true,
+      note: 'Send native KAS to the kaspa: CashAddr address.',
+    };
+  }
+
+  // IOTA (IOTA Rebased Move / legacy Stardust)
   const qs = new URLSearchParams();
-  qs.set('destination', addr);
-  if (amt) qs.set('amount', amt);
-  if (assetConfig?.onChainCode && assetConfig?.issuer) {
-    qs.set('asset_code', assetConfig.onChainCode);
-    qs.set('asset_issuer', assetConfig.issuer);
-  }
-  if (cleanMemo) {
-    qs.set('memo', cleanMemo);
-    qs.set('memo_type', 'MEMO_TEXT');
-  }
+  if (amt) qs.set('amount', decimalToAtomicString(amt, Number(assetConfig?.decimals ?? 9)));
   return {
-    chain: 'XLM',
-    uri: `web+stellar:pay?${qs.toString()}`,
+    chain: 'IOTA',
+    uri: `iota:${addr}${qs.toString() ? `?${qs.toString()}` : ''}`,
     vaultAddress: addr,
-    issuer: assetConfig?.issuer || null,
     memo: cleanMemo,
     memoHex,
-    supportsNativeMemoInUri: true,
-    intentRecommended: false,
-    note: 'Stellar SEP-0007 payment URI with MEMO_TEXT.',
+    supportsNativeMemoInUri: false,
+    intentRecommended: true,
+    note: 'Send native IOTA to the IOTA Rebased (0x...) or legacy (iota1...) address.',
   };
 }
 

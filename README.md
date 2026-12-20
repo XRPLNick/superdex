@@ -11,7 +11,7 @@
 <br />
 <br />
 
-**Self-hosted 12-chain decentralized exchange on Evernode — 18 native & regulated assets, zero pre-funded vaults, zero smart contracts.**
+**Self-hosted 27-chain decentralized exchange on Evernode — 39 native & regulated assets, zero pre-funded vaults, zero smart contracts.**
 
 <p>
   <a href="#quickstart">Quickstart</a> &nbsp;·&nbsp;
@@ -27,7 +27,7 @@
 
 ---
 
-**SuperDex** is a self-hosted cross-chain DEX running as a `7-of-10` [HotPocket](https://docs.evernode.org/) BFT cluster on [Evernode](https://evernode.org/). Built on the lineage of [Everlink](https://github.com/XRPLNick/everlink) and [Sovereign Mesh](https://github.com/XRPLNick/evernode-sovereign-mesh), each deployment serves its own Web Trading Terminal (`/`) and Private Operator Dashboard (`/operator`) across **12 native L1 blockchains** and **18 assets** — uniting a hybrid `CLOB + Slip AMM`, `$0`-prefund liquidity aggregation, and threshold `FROST` / `FROST-CLSAG` / `MultiSig` custody with zero L1 smart contracts.
+**SuperDex** is a self-hosted cross-chain DEX running as a `7-of-10` [HotPocket](https://docs.evernode.org/) BFT cluster on [Evernode](https://evernode.org/). Built on the lineage of [Everlink](https://github.com/XRPLNick/everlink) and [Sovereign Mesh](https://github.com/XRPLNick/evernode-sovereign-mesh), each deployment serves its own Web Trading Terminal (`/`) and Private Operator Dashboard (`/operator`) across **27 native L1 blockchains** and **39 assets** — uniting a hybrid `CLOB + Slip AMM`, `$0`-prefund liquidity aggregation, and threshold `FROST` / `FROST-CLSAG` / `MultiSig` custody with zero L1 smart contracts.
 
 > [!NOTE]
 > **Verified Across 5 Public Mainnets** — Live Evernode Mainnet clusters (`evrPanel` Safe Enclaves with permanently retired vault master keys, `lsfDisableMaster = true`) settled bidirectional `EVR ↔ XMR` swaps directly through the Evernode-hosted UI with `$0` vaults and atomic `XLS-55d Remit` wallet activation, a `3-of-4` **`FROST-CLSAG` + `Bulletproofs+`** RingCT v2 spend in Monero block `#3,830,414`, Bitcoin BIP-341 Taproot `schnorr_FROST`, Cardano `ed25519_FROST`, and Everlink `ILP/STREAM` sweeps. Full transaction hashes and JSON receipts: [docs/proof.md](docs/proof.md).
@@ -58,14 +58,15 @@ The exchange runs inside a single deterministic HotPocket round loop (`observe �
 
 ## Supported Chains
 
-12 native L1 blockchains and 18 native & regulated assets from a single dual-curve `FROST` DKG and native L1 `MultiSig`:
+27 native L1 blockchains and 39 native & regulated assets uniting dual-curve `FROST` DKG, native L1 `MultiSig`, and `$0`-vault direct L1 pass-through rails:
 
 | Engine | Assets | Custody & Settlement |
 |---|---|---|
-| **Taproot & UTXO** | `BTC` · `LTC` · `ZEC` · `DASH` | `t-of-n` `schnorr_FROST` BIP-341 Taproot (`bc1p…` / `ltc1p…` + `OP_CSV` recovery) and zero-dep `ZEC` (`ZIP-243 v4`) & `DASH` direct L1 delivery |
-| **Privacy RingCT v2** | `XMR` | 2-round `t-of-n` `FROST-CLSAG` + `Bulletproofs+` (16-member rings), sealed UNL view key, `8…` subaddresses & intent-bound `tx_key` proofs |
-| **Ed25519 FROST** | `SOL` (`USDC`, `EURC`) · `ADA` · `ALGO` (`USDC`) · `NEAR` | Zero-dep binary wire codecs (SPL/ATA, Conway `#6.258` CBOR, MsgPack ASA, Borsh NEP-141) co-signed via `t-of-n` `ed25519_FROST` |
-| **Native MultiSig & Remit** | `XAH` (`EVR`) · `XRP` (`RLUSD`, `USDC`) · `XLM` (`USDC`) | Irreversible master-key retirement (`asfDisableMaster` / `masterWeight=0`), `PayChannel` claims, and atomic Xahau `XLS-55d Remit` |
+| **Taproot & UTXO** | `BTC` · `LTC` · `ZEC` · `DASH` · `DOGE` · `KAS` | `t-of-n` `schnorr_FROST` BIP-341 Taproot (`bc1p…` / `ltc1p…` + `OP_CSV`) and `$0`-vault direct L1 / THORChain / NEAR 1Click |
+| **Privacy & Institutional** | `XMR` · `NIGHT` · `CC` | 2-round `t-of-n` `FROST-CLSAG` + `Bulletproofs+` (`XMR`), Midnight (`NIGHT`) ZK partner, and Canton (`CC`) CIP-0056 `PartyId` |
+| **Ed25519 FROST & Move** | `SOL` (`USDC`, `EURC`, `ZBCN`) · `ADA` · `ALGO` (`USDC`) · `NEAR` · `SUI` · `IOTA` | Zero-dep binary wire codecs (SPL/ATA, Conway CBOR, MsgPack, Borsh) co-signed via `ed25519_FROST`, Jupiter & NEAR 1Click |
+| **Native MultiSig & Remit** | `XAH` (`EVR`) · `XRP` (`RLUSD`) · `XLM` (`USDC`, `SHX`) | Irreversible master-key retirement (`asfDisableMaster` / `masterWeight=0`), Stellar SDEX, `PayChannel`, and Xahau `XLS-55d Remit` |
+| **EVM, Cosmos & ISO 20022** | `ETH` (`QNT`, `LINK`, `ONDO`, `WLFI`) · `AVAX` · `FLR` · `VET` · `XDC` · `HBAR` · `XPR` · `ATOM` · `DOT` | `$0`-vault direct pass-through (NEAR 1Click, THORChain) and federated solver delivery with native EIP-681 / Cosmos / SS58 URIs |
 
 ## Quickstart
 
@@ -90,7 +91,7 @@ npm run up -- --mode evernode --teardown      # Terminate leases & reclaim XAH r
 npm run up                                    # Instant local sandbox terminal (< 2s)
 npm run operator                              # Local Private Operator Dashboard (/operator)
 npm run update                                # Fast-forward pull & rebuild contract + browser bundle
-npm test                                      # Run full 98-test / 14-suite cryptographic & red-team verification
+npm test                                      # Run full 100-test / 14-suite cryptographic & red-team verification
 docker run --rm -p 8420:8420 ghcr.io/xrplnick/superdex:latest
 ```
 
@@ -103,7 +104,7 @@ docker run --rm -p 8420:8420 ghcr.io/xrplnick/superdex:latest
 | [`src/bridge/`](src/bridge/) | Multi-chain NPL DKG, ASN/subnet quorum guard, Sovereign Mesh loopback profile, and local-first L1 RPC adapters |
 | [`sdk/`](sdk/) · [`web/`](web/) | Browser/Node Ed25519 Client SDK, JIT Liquidity Aggregator & `FederatedSolverMesh`, Web Terminal (`/`), and Operator Dashboard (`/operator`) |
 | [`deploy/`](deploy/) | All-in-one Sashimono web daemon, Evernode Mainnet spin-up & lease extender, Safe Enclave discovery, and master-key retirement |
-| [`sim/`](sim/) · [`test/`](test/) | 5-of-7 cluster simulator (`npm run demo`) and 98-test cryptographic, aggregator, enclave & red-team verification suite |
+| [`sim/`](sim/) · [`test/`](test/) | 5-of-7 cluster simulator (`npm run demo`) and 100-test cryptographic, aggregator, enclave & red-team verification suite |
 
 ## Documentation
 

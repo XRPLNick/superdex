@@ -52,6 +52,42 @@
       'DASH/BTC',
       'DASH/USDC_SOL',
       'EVR/DASH',
+      'BTC/ETH',
+      'SOL/ETH',
+      'EVR/ETH',
+      'USDC_SOL/ETH',
+      'QNT/ETH',
+      'LINK/ETH',
+      'AVAX/ETH',
+      'ONDO/ETH',
+      'WLFI/ETH',
+      'XDC/ETH',
+      'FLR/ETH',
+      'VET/ETH',
+      'USDC_SOL/QNT',
+      'USDC_SOL/LINK',
+      'USDC_SOL/AVAX',
+      'USDC_SOL/ONDO',
+      'USDC_SOL/WLFI',
+      'USDC_SOL/XDC',
+      'USDC_SOL/FLR',
+      'USDC_SOL/VET',
+      'DOGE/USDC_SOL',
+      'DOGE/BTC',
+      'HBAR/USDC_SOL',
+      'KAS/USDC_SOL',
+      'SUI/USDC_SOL',
+      'IOTA/USDC_SOL',
+      'CC/USDC_SOL',
+      'DOT/USDC_SOL',
+      'ATOM/USDC_SOL',
+      'NIGHT/USDC_SOL',
+      'NIGHT/ADA',
+      'ZBCN/USDC_SOL',
+      'ZBCN/SOL',
+      'SHX/USDC_XLM',
+      'SHX/XLM',
+      'XPR/USDC_SOL',
     ],
   };
 
@@ -68,6 +104,21 @@
     XRP: 'rasuPvuvCFo7zURopW4mxekwVPwNbJjq7e',
     XAH: 'rsCbmjKCT4wcn7owXQxf4c4EQ2XQ8KGnME',
     XLM: 'GDDE4VJO5Y47LLBAOEL4ZMK2E3QRM3AMJ7XGPJIMF62GXUMVPFY6FUJB',
+    ETH: '0x5D3E7a1B2C94F08123456789aBcDeF0123456789',
+    HBAR: '0.0.4829104',
+    XDC: 'xdc5D3E7a1B2C94F08123456789aBcDeF0123456789',
+    XPR: 'superdex.io',
+    DOGE: 'D8vFz4p1L37jdg47HXKtSujChhP9f3doTK',
+    AVAX: '0x5D3E7a1B2C94F08123456789aBcDeF0123456789',
+    CC: 'superdex::1220a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0',
+    SUI: '0x5d3e7a1b2c94f08123456789abcdef0123456789abcdef0123456789abcdef01',
+    ATOM: 'cosmos1superdex0000000000000000000000000000q8x7k',
+    DOT: '15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5',
+    FLR: '0x5D3E7a1B2C94F08123456789aBcDeF0123456789',
+    NIGHT: 'addr1vx69cyxt8qj8qz6z4mwrdrledh2ka3m2f0gfykrz96g2umsxl5qjc',
+    VET: '0x5D3E7a1B2C94F08123456789aBcDeF0123456789',
+    KAS: 'kaspa:qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqkx9awp4e',
+    IOTA: '0x5d3e7a1b2c94f08123456789abcdef0123456789abcdef0123456789abcdef02',
   };
 
   const SAMPLE_DEST_ADDRESSES = {
@@ -83,6 +134,21 @@
     XRP: 'rTraderDestinationXrpl111111111111',
     XAH: 'rTraderDestinationXahau11111111111',
     XLM: 'GTRADERDESTINATIONSTELLAR1111111111111111111111111111111',
+    ETH: '0x71C7656EC7ab88b098defB751B7401B5f6d8976F',
+    HBAR: '0.0.1000001',
+    XDC: 'xdc71C7656EC7ab88b098defB751B7401B5f6d8976F',
+    XPR: 'traderacct',
+    DOGE: 'D7Y55r5h2A6m3s9z8v2c4x1n7b5m9k3p2q',
+    AVAX: '0x71C7656EC7ab88b098defB751B7401B5f6d8976F',
+    CC: 'trader::12209876543210fedcba9876543210fedcba9876543210fedcba9876543210fedcba',
+    SUI: '0x71c7656ec7ab88b098defb751b7401b5f6d8976f71c7656ec7ab88b098defb75',
+    ATOM: 'cosmos1traderdest0000000000000000000000000009k2x4',
+    DOT: '14ShUZUYUR35RBZW6uVVt1zXDxmSQddkeDdXf1JkMA6P721N',
+    FLR: '0x71C7656EC7ab88b098defB751B7401B5f6d8976F',
+    NIGHT: 'addr1vy9traderdest00000000000000000000000000000000000000q9t2x7',
+    VET: '0x71C7656EC7ab88b098defB751B7401B5f6d8976F',
+    KAS: 'kaspa:qpzpfcdj27ypwpwwtf0a2t498r44f3v9u7r6w4x2t9e8v2n3m5p6q7s8w9y2c',
+    IOTA: '0x71c7656ec7ab88b098defb751b7401b5f6d8976f71c7656ec7ab88b098defb76',
   };
 
   const SEED_USD_PRICES = {
@@ -104,6 +170,27 @@
     EURC_SOL: 1.067,
     USDC_XLM: 1.0,
     USDC_ALGO: 1.0,
+    ETH: 1546.15,
+    QNT: 123.50,
+    LINK: 7.952,
+    ONDO: 0.1945,
+    WLFI: 0.00684,
+    HBAR: 0.04741,
+    XDC: 0.02452,
+    SHX: 0.002826,
+    ZBCN: 0.00148,
+    XPR: 0.001329,
+    DOGE: 0.04939,
+    AVAX: 6.02,
+    CC: 0.07625,
+    SUI: 0.5921,
+    ATOM: 0.9548,
+    DOT: 0.5863,
+    FLR: 0.00417,
+    NIGHT: 0.04099,
+    VET: 0.004572,
+    KAS: 0.02133,
+    IOTA: 0.0244,
   };
 
   const TOKEN_PROFILES = {
@@ -250,6 +337,174 @@
       explorerLabel: 'Pera Explorer', explorerUrl: 'https://explorer.perawallet.app',
       siteUrl: 'https://www.circle.com/usdc', twitterUrl: 'https://x.com/circle',
       about: 'USDC (USD Coin) is a fully collateralized U.S. dollar stablecoin issued by Circle and pegged 1:1 to the U.S. dollar, backed 100% by cash and short-duration U.S. Treasury reserves with monthly third-party attestations. Issued natively on Algorand as Algorand Standard Asset (ASA 31566704), Algorand USDC combines regulated dollar stability with instant Pure Proof-of-Stake finality and sub-cent network fees.',
+    },
+    ETH: {
+      routeChain: 'ethereum', routeId: 'NATIVE',
+      accent: '#627EEA', rgb: '98, 126, 234', ink: '#FFFFFF',
+      circ: 120_720_000, total: 120_720_000, ath: 4_891.70, athPeakFrac: 0.44,
+      explorerLabel: 'Etherscan', explorerUrl: 'https://etherscan.io',
+      siteUrl: 'https://ethereum.org', twitterUrl: 'https://x.com/ethereum',
+      about: 'Ethereum is a decentralized open-source blockchain system that features its own cryptocurrency, Ether (ETH). First described in a 2013 whitepaper by Vitalik Buterin and launched in July 2015, Ethereum works as a global platform for smart contracts, ERC-20 tokens, decentralized finance (DeFi), and rollup settlement secured by Proof-of-Stake validators.',
+    },
+    QNT: {
+      routeChain: 'ethereum', routeId: 'QNT',
+      accent: '#E2E8F0', rgb: '226, 232, 240', ink: '#111111',
+      circ: 14_544_176, total: 14_881_364, ath: 428.38, athPeakFrac: 0.34,
+      explorerLabel: 'Etherscan', explorerUrl: 'https://etherscan.io/token/0x4a220e6096b25eadb88358cb44068a3248254675',
+      siteUrl: 'https://quant.network', twitterUrl: 'https://x.com/quant_network',
+      about: 'Quant (QNT) launched in June 2018 with the goal of connecting blockchains and enterprise networks on a global scale without reducing the efficiency and interoperability of the network. Built around the Overledger operating system—the first blockchain API gateway designed for multi-ledger interoperability—QNT powers enterprise licensing, gateway staking, and institutional digital asset workflows across public and permissioned networks.',
+    },
+    LINK: {
+      routeChain: 'ethereum', routeId: 'LINK',
+      accent: '#2A5ADA', rgb: '42, 90, 218', ink: '#FFFFFF',
+      circ: 657_099_970, total: 1_000_000_000, ath: 52.88, athPeakFrac: 0.32,
+      explorerLabel: 'Etherscan', explorerUrl: 'https://etherscan.io/token/0x514910771af9ca656af840dff83e8264ecf986ca',
+      siteUrl: 'https://chain.link', twitterUrl: 'https://x.com/chainlink',
+      about: 'Founded in 2017, Chainlink is a blockchain abstraction layer and decentralized oracle network that enables universally connected smart contracts. Through decentralized price feeds, Proof of Reserve, and the Cross-Chain Interoperability Protocol (CCIP), Chainlink allows blockchains to securely interact with external market data, payment rails, and capital markets infrastructure.',
+    },
+    ONDO: {
+      routeChain: 'ethereum', routeId: 'ONDO',
+      accent: '#94A3B8', rgb: '148, 163, 184', ink: '#0B0E14',
+      circ: 3_159_107_529, total: 10_000_000_000, ath: 2.14, athPeakFrac: 0.68,
+      explorerLabel: 'Etherscan', explorerUrl: 'https://etherscan.io/token/0xfAbA6f8e4a5E8Ab82F62fe7C39859FA577269BE3',
+      siteUrl: 'https://ondo.finance', twitterUrl: 'https://x.com/OndoFinance',
+      about: 'Ondo Finance is an institutional-grade decentralized finance protocol focused on bringing tokenized real-world assets (RWAs)—including U.S. Treasuries and money market funds—on-chain. ONDO is the governance token of the Ondo DAO and Flux Finance, giving token holders direct oversight over protocol upgrades, economic parameters, and institutional liquidity infrastructure.',
+    },
+    WLFI: {
+      routeChain: 'ethereum', routeId: 'WLFI',
+      accent: '#EAAC08', rgb: '234, 172, 8', ink: '#140D02',
+      circ: 24_669_070_265, total: 100_000_000_000, ath: 0.33, athPeakFrac: 0.56,
+      explorerLabel: 'Etherscan', explorerUrl: 'https://etherscan.io/token/0xdA5e1988097297dCdc1f90D4dFE7909e847CBeF6',
+      siteUrl: 'https://worldlibertyfinancial.com', twitterUrl: 'https://x.com/worldlibertyfi',
+      about: 'World Liberty Financial (WLFI) is a decentralized finance protocol and governance ecosystem designed to expand global access to U.S. dollar-denominated stablecoins and non-custodial DeFi liquidity markets. Issued as an ERC-20 token on Ethereum, WLFI serves as the native governance token enabling holders to propose and vote on protocol deployments, treasury allocations, and ecosystem partnerships.',
+    },
+    HBAR: {
+      routeChain: 'hedera', routeId: 'NATIVE',
+      accent: '#CBD5E1', rgb: '203, 213, 225', ink: '#0A0A0A',
+      circ: 42_240_000_000, total: 50_000_000_000, ath: 0.5701, athPeakFrac: 0.28,
+      explorerLabel: 'HashScan', explorerUrl: 'https://hashscan.io/mainnet',
+      siteUrl: 'https://hedera.com', twitterUrl: 'https://x.com/hedera',
+      about: 'Hedera is an enterprise-grade, sustainable public distributed ledger built on the asynchronous Byzantine Fault Tolerant (aBFT) Hashgraph consensus algorithm rather than a conventional blockchain. Governed by a global council of leading organizations, Hedera delivers ~3-second finality, predictable low USD-denominated fees, and native tokenization powered by its HBAR cryptocurrency.',
+    },
+    XDC: {
+      routeChain: 'xdc', routeId: 'NATIVE',
+      accent: '#2563EB', rgb: '37, 99, 235', ink: '#FFFFFF',
+      circ: 16_210_000_000, total: 37_950_000_000, ath: 0.1939, athPeakFrac: 0.28,
+      explorerLabel: 'XDCScan', explorerUrl: 'https://xdcscan.com',
+      siteUrl: 'https://xinfin.org', twitterUrl: 'https://x.com/XDC_Network_',
+      about: 'XDC Network is an enterprise-ready, EVM-compatible hybrid layer-1 blockchain engineered for global trade finance, real-world asset tokenization, and ISO 20022-compatible institutional settlement. Powered by XinFin Delegated Proof-of-Stake (XDPoS 2.0) consensus with 2-second block times and near-zero gas fees, XDC bridges legacy financial messaging with programmable on-chain settlement.',
+    },
+    SHX: {
+      routeChain: 'stellar', routeId: 'SHX',
+      accent: '#38BDF8', rgb: '56, 189, 248', ink: '#06131A',
+      circ: 5_793_905_504, total: 99_759_279_049, ath: 0.0556, athPeakFrac: 0.26,
+      explorerLabel: 'Stellar Expert', explorerUrl: 'https://stellar.expert/explorer/public/asset/SHX-GDSTRSHXHGJ7ZIVRBXEYE5Q74XUVCUSEKEBR7UCHEUUEK72N7I7KJ6JH',
+      siteUrl: 'https://stronghold.co', twitterUrl: 'https://x.com/strongholdpay',
+      about: 'Stronghold Token (SHX) is a native Stellar network utility and settlement token powering Stronghold’s payment infrastructure and merchant financial services. Leveraging Stellar’s built-in decentralized exchange (SDEX) and ~5-second finality, SHX facilitates real-time merchant settlement, liquidity provisioning, fee discounts, and community governance.',
+    },
+    ZBCN: {
+      routeChain: 'solana', routeId: 'ZBCN',
+      accent: '#45C1CB', rgb: '69, 193, 203', ink: '#06131A',
+      circ: 78_640_000_000, total: 100_000_000_000, ath: 0.0070, athPeakFrac: 0.62,
+      explorerLabel: 'Solscan', explorerUrl: 'https://solscan.io/token/ZBCNpuD7YMXzTHB2fhGkGi78MNsHGLRXUhRewNRm9RU',
+      siteUrl: 'https://zebec.io', twitterUrl: 'https://x.com/Zebec_HQ',
+      about: 'Zebec Network (ZBCN) is a decentralized real-world payment and continuous settlement infrastructure network built natively on Solana. Migrated 1:10 from legacy ZBC into the unified ZBCN SPL token, Zebec powers real-time payroll streaming, crypto debit cards, treasury management, and DePIN point-of-sale payment flows.',
+    },
+    XPR: {
+      routeChain: 'xpr', routeId: 'NATIVE',
+      accent: '#7641E4', rgb: '118, 65, 228', ink: '#FFFFFF',
+      circ: 27_650_000_000, total: 31_180_000_000, ath: 0.1000, athPeakFrac: 0.24,
+      explorerLabel: 'XPR Explorer', explorerUrl: 'https://explorer.xprnetwork.org',
+      siteUrl: 'https://xprnetwork.org', twitterUrl: 'https://x.com/XPRNetwork',
+      about: 'XPR Network (formerly Proton) is a public layer-1 blockchain and smart-contract platform designed for consumer applications, peer-to-peer payments, and ISO 20022-ready financial identity. Built on Antelope Delegated Proof-of-Stake with sub-second block times, XPR Network features zero gas fees for users, human-readable @account names, and verified on-chain identity rails.',
+    },
+    DOGE: {
+      routeChain: 'dogecoin', routeId: 'NATIVE',
+      accent: '#C3A634', rgb: '195, 166, 52', ink: '#120E02',
+      circ: 149_120_000_000, total: 149_120_000_000, ath: 0.7376, athPeakFrac: 0.30,
+      explorerLabel: 'Blockchair', explorerUrl: 'https://blockchair.com/dogecoin',
+      siteUrl: 'https://dogecoin.com', twitterUrl: 'https://x.com/dogecoin',
+      about: 'Dogecoin (DOGE) is an open-source, peer-to-peer cryptocurrency created in December 2013 by Billy Markus and Jackson Palmer based on the Scrypt Proof-of-Work algorithm. Featuring 1-minute block intervals, merged-mining security alongside Litecoin, and negligible transfer fees, Dogecoin is widely used for tipping, micropayments, and community-driven digital commerce.',
+    },
+    AVAX: {
+      routeChain: 'avalanche', routeId: 'NATIVE',
+      accent: '#E84142', rgb: '232, 65, 66', ink: '#FFFFFF',
+      circ: 416_380_000, total: 715_748_719, ath: 146.22, athPeakFrac: 0.32,
+      explorerLabel: 'Snowtrace', explorerUrl: 'https://snowtrace.io',
+      siteUrl: 'https://avax.network', twitterUrl: 'https://x.com/avax',
+      about: 'Avalanche is a high-throughput layer-1 blockchain platform for decentralized applications and custom sovereign layer-1 networks (formerly Subnets). Powered by the Snowman probabilistic consensus family with sub-second finality and a three-chain architecture (X-Chain, P-Chain, and EVM-compatible C-Chain), AVAX secures the network through staking and pays transaction fees.',
+    },
+    CC: {
+      routeChain: 'canton', routeId: 'NATIVE',
+      accent: '#F3FF97', rgb: '243, 255, 151', ink: '#030206',
+      circ: 26_500_000_000, total: 26_500_000_000, ath: 0.25, athPeakFrac: 0.64,
+      explorerLabel: 'CantonScan', explorerUrl: 'https://cantonscan.com',
+      siteUrl: 'https://canton.network', twitterUrl: 'https://x.com/CantonNetwork',
+      about: 'Canton Coin (CC) is the native utility token of the Canton Network—the first public, permissionless blockchain network built specifically for institutional finance with configurable sub-transaction privacy. Powered by Daml smart contracts and Global Synchronizer atomic settlement across PartyId participants, Canton connects banks, asset managers, and regulated venues with real-time burn-and-mint tokenomics.',
+    },
+    SUI: {
+      routeChain: 'sui', routeId: 'NATIVE',
+      accent: '#4DA2FF', rgb: '77, 162, 255', ink: '#041224',
+      circ: 3_249_982_900, total: 10_000_000_000, ath: 5.35, athPeakFrac: 0.72,
+      explorerLabel: 'SuiVision', explorerUrl: 'https://suivision.xyz',
+      siteUrl: 'https://sui.io', twitterUrl: 'https://x.com/SuiNetwork',
+      about: 'Sui is a layer-1 blockchain and smart contract platform designed from the ground up to make digital asset ownership fast, private, secure, and accessible to everyone. Built around an object-centric Move programming model and Mysticeti consensus, Sui processes independent transactions in parallel for ~400ms finality and horizontally scalable throughput.',
+    },
+    ATOM: {
+      routeChain: 'cosmos', routeId: 'NATIVE',
+      accent: '#6F7390', rgb: '111, 115, 144', ink: '#FFFFFF',
+      circ: 390_930_671, total: 390_930_671, ath: 44.70, athPeakFrac: 0.30,
+      explorerLabel: 'Mintscan', explorerUrl: 'https://www.mintscan.io/cosmos',
+      siteUrl: 'https://cosmos.network', twitterUrl: 'https://x.com/cosmos',
+      about: 'Cosmos bills itself as the “Internet of Blockchains,” solving slow, expensive, and fragmented networks through a modular ecosystem of connected sovereign blockchains built with the Cosmos SDK and CometBFT consensus. ATOM is the native staking and governance asset of the Cosmos Hub, which routes Inter-Blockchain Communication (IBC) transfers and Interchain Security across dozens of chains.',
+    },
+    DOT: {
+      routeChain: 'polkadot', routeId: 'NATIVE',
+      accent: '#E6007A', rgb: '230, 0, 122', ink: '#FFFFFF',
+      circ: 1_570_000_000, total: 1_570_000_000, ath: 55.00, athPeakFrac: 0.28,
+      explorerLabel: 'Subscan', explorerUrl: 'https://polkadot.subscan.io',
+      siteUrl: 'https://polkadot.com', twitterUrl: 'https://x.com/Polkadot',
+      about: 'Polkadot is an open-source sharded multichain protocol founded by Ethereum co-founder Gavin Wood that connects and secures specialized blockchains (rollups/parachains) via shared Nominated Proof-of-Stake security and Cross-Consensus Messaging (XCM). DOT powers network staking, Agile Coretime allocation, and OpenGov on-chain governance.',
+    },
+    FLR: {
+      routeChain: 'flare', routeId: 'NATIVE',
+      accent: '#E62058', rgb: '230, 32, 88', ink: '#FFFFFF',
+      circ: 63_200_000_000, total: 103_200_000_000, ath: 0.0797, athPeakFrac: 0.20,
+      explorerLabel: 'Flare Explorer', explorerUrl: 'https://flare-explorer.flare.network',
+      siteUrl: 'https://flare.network', twitterUrl: 'https://x.com/FlareNetworks',
+      about: 'Flare (FLR) is an EVM-based layer-1 blockchain for data, enshrining decentralized data acquisition protocols directly at the network layer. Through the Flare Time Series Oracle (FTSO) and Flare Data Connector (FDC), Flare delivers trust-minimized price feeds, cross-chain state proofs, and FAssets bridging for non-smart-contract chains like BTC, XRP, and DOGE.',
+    },
+    NIGHT: {
+      routeChain: 'midnight', routeId: 'NATIVE',
+      accent: '#3B82F6', rgb: '59, 130, 246', ink: '#FFFFFF',
+      circ: 16_607_000_000, total: 24_000_000_000, ath: 0.14, athPeakFrac: 0.66,
+      explorerLabel: 'Midnight Explorer', explorerUrl: 'https://midnight.network',
+      siteUrl: 'https://midnight.network', twitterUrl: 'https://x.com/MidnightNtwrk',
+      about: 'Midnight (NIGHT) is a fourth-generation, zero-knowledge data-protection partner blockchain in the Cardano ecosystem built to safeguard commercial and personal data while enabling regulatory compliance. Using Compact smart contracts and zk-SNARK selective disclosure, NIGHT serves as the native unshielded utility and governance token that continuously generates shielded DUST capacity for private transactions.',
+    },
+    VET: {
+      routeChain: 'vechain', routeId: 'NATIVE',
+      accent: '#15BDFF', rgb: '21, 189, 255', ink: '#041224',
+      circ: 85_985_041_177, total: 86_712_634_466, ath: 0.2782, athPeakFrac: 0.28,
+      explorerLabel: 'VeChainStats', explorerUrl: 'https://vechainstats.com',
+      siteUrl: 'https://vechain.org', twitterUrl: 'https://x.com/vechainofficial',
+      about: 'VeChain (VET) is a versatile enterprise-grade layer-1 smart contract platform launched in 2015 to combine IoT sensors, NFC/RFID tracking, and blockchain verification for global supply chains and sustainability applications. Running Proof-of-Authority 2.0 consensus with a dual-token economic model, VET stores and transfers value while generating VTHO to keep transaction gas costs predictable.',
+    },
+    KAS: {
+      routeChain: 'kaspa', routeId: 'NATIVE',
+      accent: '#6FC7BA', rgb: '111, 199, 186', ink: '#041411',
+      circ: 26_120_000_000, total: 28_704_026_601, ath: 0.2075, athPeakFrac: 0.62,
+      explorerLabel: 'Kaspa Explorer', explorerUrl: 'https://explorer.kaspa.org',
+      siteUrl: 'https://kaspa.org', twitterUrl: 'https://x.com/KaspaCurrency',
+      about: 'Kaspa (KAS) is a decentralized, fair-launched Proof-of-Work cryptocurrency implementing the GHOSTDAG protocol—a scalable generalization of Nakamoto consensus. Rather than orphaning concurrent blocks, Kaspa’s BlockDAG orders parallel blocks in consensus to deliver rapid multi-block-per-second confirmations while preserving pure Proof-of-Work security and a fixed ~28.7B supply schedule.',
+    },
+    IOTA: {
+      routeChain: 'iota', routeId: 'NATIVE',
+      accent: '#60A5FA', rgb: '96, 165, 250', ink: '#07112D',
+      circ: 3_760_000_000, total: 4_600_000_000, ath: 5.69, athPeakFrac: 0.14,
+      explorerLabel: 'IOTA Explorer', explorerUrl: 'https://explorer.iota.org',
+      siteUrl: 'https://www.iota.org', twitterUrl: 'https://x.com/iota',
+      about: 'IOTA is a distributed ledger built for real-world trade, digital identity, supply chain digitization, and the Internet of Things. Upgraded through IOTA Rebased to an object-based MoveVM architecture with Mysticeti Delegated Proof-of-Stake consensus and full EVM interoperability, IOTA combines sub-second finality, low transaction costs, and sponsored gasless user experiences.',
     },
   };
 
@@ -476,7 +731,7 @@
       'stats.markets': 'Cross-chain markets', 'stats.enclave': 'Safe Enclave sealed',
       'bento.heading': 'Swap any coin, your way.',
       'bento.c1Cat': 'Self-Hosted Web App', 'bento.c1Title': 'Pick a coin.<br/>Swap native.',
-      'bento.c1Sub': 'Trade real L1 coins across 12 blockchains from your own self-hosted app — zero bridges, zero gas.',
+      'bento.c1Sub': 'Trade real L1 coins across 27 blockchains from your own self-hosted app — zero bridges, zero gas.',
       'bento.c1Cta': 'Explore tokens',
       'bento.c2Cat': 'Safe Enclave Custody', 'bento.c2Title': 'Simple. Safe.<br/>Sealed in RAM.',
       'bento.c2Sub': 'Keys stay encrypted in volatile RAM while threshold FROST validators co-sign native payouts.',
@@ -496,7 +751,7 @@
       'exp.kpiAmm': 'Slip AMM TVL', 'exp.kpiEvr': 'EVR lease treasury', 'exp.trending': 'Trending', 'exp.viewAll': 'View all',
       'exp.tokens': 'Tokens', 'exp.pools': 'Pools', 'exp.tx': 'Transactions', 'exp.filterTokens': 'Filter tokens',
       'exp.catAll': 'All', 'exp.catGainers': 'Top Gainers', 'exp.catL1': 'Layer 1s', 'exp.catStables': 'Stablecoins',
-      'book.orderBook': 'Order Book', 'book.allPools': 'All 28 Pools',
+      'book.orderBook': 'Order Book', 'book.allPools': 'All 71 Pools',
       'modal.selectToken': 'Select a token', 'modal.searchPlaceholder': 'Search tokens or chains',
     },
     es: {
@@ -517,13 +772,13 @@
       'bento.eyebrow': 'Pila de Ejecución Soberana',
       'bento.heading': 'Cada riel para liquidez L1 nativa.',
       'bento.sublead': 'Seis primitivas criptográficas — sin tokens envueltos, sin puentes, sin servidores centrales.',
-      'bento.c1Cat': '10 Cadenas L1 Nativas', 'bento.c1Title': 'Monedas L1 reales.<br/>Cero tokens envueltos.',
+      'bento.c1Cat': '27 Cadenas L1 Nativas', 'bento.c1Title': 'Monedas L1 reales.<br/>Cero tokens envueltos.',
       'bento.c1Cta': 'Explorar mercados', 'bento.c3Cta': 'Probar 0-Prefund', 'bento.c4Cta': 'Abrir libro',
       'bento.c5Cta': 'Transmitir swap', 'bento.c6Cta': 'Elegir validadores',
       'exp.kpiVol': 'Volumen 1D', 'exp.kpiTvl': 'TVL total SuperDex', 'exp.trending': 'Tendencias', 'exp.viewAll': 'Ver todo',
       'exp.tokens': 'Tokens', 'exp.pools': 'Pools', 'exp.tx': 'Transacciones', 'exp.filterTokens': 'Filtrar tokens',
       'exp.catAll': 'Todos', 'exp.catGainers': 'Mayores alzas', 'exp.catL1': 'Capa 1', 'exp.catStables': 'Estables',
-      'book.orderBook': 'Libro de órdenes', 'book.allPools': 'Los 28 Pools',
+      'book.orderBook': 'Libro de órdenes', 'book.allPools': 'Los 71 Pools',
       'modal.selectToken': 'Selecciona un token', 'modal.searchPlaceholder': 'Buscar tokens o cadenas',
     },
     fr: {
@@ -549,7 +804,7 @@
       'exp.kpiVol': 'Volume 24h', 'exp.trending': 'Tendances', 'exp.viewAll': 'Tout voir',
       'exp.tokens': 'Jetons', 'exp.pools': 'Pools', 'exp.tx': 'Transactions', 'exp.filterTokens': 'Filtrer les jetons',
       'exp.catAll': 'Tous', 'exp.catGainers': 'Meilleures hausses', 'exp.catStables': 'Stablecoins',
-      'book.orderBook': 'Carnet d’ordres', 'book.allPools': 'Les 28 Pools',
+      'book.orderBook': 'Carnet d’ordres', 'book.allPools': 'Les 71 Pools',
       'modal.selectToken': 'Choisir un jeton', 'modal.searchPlaceholder': 'Rechercher jetons ou réseaux',
     },
     de: {
@@ -588,13 +843,13 @@
       'bento.eyebrow': 'ソブリン実行スタック',
       'bento.heading': 'ネイティブL1流動性の全レール。',
       'bento.sublead': '6つの暗号プリミティブ — ラップトークン不要、ブリッジ不要、中央サーバー不要。',
-      'bento.c1Cat': '10ネイティブL1チェーン', 'bento.c1Title': '本物のL1資産。<br/>ラップリスクゼロ。',
+      'bento.c1Cat': '27ネイティブL1チェーン', 'bento.c1Title': '本物のL1資産。<br/>ラップリスクゼロ。',
       'bento.c1Cta': '市場を見る', 'bento.c3Cta': '0-Prefundを試す', 'bento.c4Cta': '板情報を開く',
       'bento.c5Cta': '分割スワップ', 'bento.c6Cta': 'バリデータを選択',
       'exp.kpiVol': '24時間出来高', 'exp.kpiTvl': 'SuperDex総TVL', 'exp.trending': 'トレンド', 'exp.viewAll': 'すべて表示',
       'exp.tokens': 'トークン', 'exp.pools': 'プール', 'exp.tx': '取引履歴', 'exp.filterTokens': 'トークンを絞り込む',
       'exp.catAll': 'すべて', 'exp.catGainers': '上昇率トップ', 'exp.catL1': 'レイヤー1', 'exp.catStables': 'ステーブルコイン',
-      'book.orderBook': 'オーダーブック', 'book.allPools': '全28プール',
+      'book.orderBook': 'オーダーブック', 'book.allPools': '全71プール',
       'modal.selectToken': 'トークンを選択', 'modal.searchPlaceholder': 'トークンまたはチェーンを検索',
     },
     ko: {
@@ -1111,8 +1366,8 @@
     const makerOwner = 'clob_market_maker';
 
     for (const [asset, usdPrice] of Object.entries(SEED_USD_PRICES)) {
-      orderbook.creditBalance(state, lpOwner, asset, toAtomic((15_000_000 / usdPrice).toFixed(Math.min(6, decOf(asset))), asset));
-      orderbook.creditBalance(state, makerOwner, asset, toAtomic((6_000_000 / usdPrice).toFixed(Math.min(6, decOf(asset))), asset));
+      orderbook.creditBalance(state, lpOwner, asset, toAtomic((45_000_000 / usdPrice).toFixed(Math.min(6, decOf(asset))), asset));
+      orderbook.creditBalance(state, makerOwner, asset, toAtomic((25_000_000 / usdPrice).toFixed(Math.min(6, decOf(asset))), asset));
       orderbook.creditBalance(state, traderIdentity.traderId, asset, toAtomic((25_000 / usdPrice).toFixed(Math.min(6, decOf(asset))), asset));
     }
 
@@ -1138,7 +1393,7 @@
         const sizeBase = toAtomic((levelUsd / baseUsd).toFixed(Math.min(6, baseDec)), baseAsset);
         if (sizeBase <= 0n) continue;
 
-        const pricePrec = mid >= 10 ? 4 : (mid >= 0.01 ? 6 : 9);
+        const pricePrec = mid >= 10 ? 4 : (mid >= 0.01 ? 6 : (mid >= 0.0001 ? 9 : 11));
         const bidStr = (mid * (1 - offset)).toFixed(pricePrec);
         const askStr = (mid * (1 + offset)).toFixed(pricePrec);
         const bidScaled = amounts.priceFromHumanDecimal(bidStr, baseDec, quoteDec);
@@ -1629,6 +1884,14 @@
     { sym: 'USDC_SOL', size: 74, top: 75, right: 25.5, fg: true,  side: 'left',  op: 0.74, path: 'c', fx: '11px', fy: '12px', dur: '7.1s', rotDur: '16.0s', delay: '-3.8s', enter: '155ms', initRot: '-10deg', hoverRot: '7deg',  labelColor: '#60BFFE' },
     { sym: 'ZEC',      size: 62, top: 20, left: 26.0,  fg: true,  side: 'right', op: 0.82, path: 'b', fx: '10px', fy: '12px', dur: '6.3s', rotDur: '13.4s', delay: '-2.1s', enter: '105ms', initRot: '10deg',  hoverRot: '-6deg', labelColor: '#F4B728', darkDisc: true },
     { sym: 'DASH',     size: 60, top: 61, right: 17.5, fg: true,  side: 'left',  op: 0.80, path: 'c', fx: '10px', fy: '12px', dur: '6.8s', rotDur: '14.1s', delay: '-2.7s', enter: '150ms', initRot: '-9deg',  hoverRot: '6deg',  labelColor: '#008CE7' },
+    { sym: 'ETH',      size: 76, top: 32, left: 14.5,  fg: true,  side: 'right', op: 0.88, path: 'a', fx: '12px', fy: '14px', dur: '6.2s', rotDur: '12.8s', delay: '-1.6s', enter: '70ms',  initRot: '-10deg', hoverRot: '7deg',  labelColor: '#627EEA' },
+    { sym: 'LINK',     size: 62, top: 53, left: 4.5,   fg: true,  side: 'right', op: 0.80, path: 'c', fx: '10px', fy: '12px', dur: '6.9s', rotDur: '14.4s', delay: '-3.0s', enter: '130ms', initRot: '11deg',  hoverRot: '-6deg', labelColor: '#2A5ADA' },
+    { sym: 'DOGE',     size: 64, top: 27, right: 27.5, fg: true,  side: 'left',  op: 0.78, path: 'b', fx: '10px', fy: '12px', dur: '6.5s', rotDur: '13.6s', delay: '-2.4s', enter: '115ms', initRot: '-11deg', hoverRot: '6deg',  labelColor: '#C3A634' },
+    { sym: 'AVAX',     size: 62, top: 47, right: 15.0, fg: true,  side: 'left',  op: 0.82, path: 'a', fx: '10px', fy: '13px', dur: '6.1s', rotDur: '12.5s', delay: '-1.3s', enter: '100ms', initRot: '12deg',  hoverRot: '-7deg', labelColor: '#E84142' },
+    { sym: 'SUI',      size: 60, top: 64, left: 15.0,  fg: true,  side: 'right', op: 0.80, path: 'c', fx: '10px', fy: '12px', dur: '7.0s', rotDur: '15.0s', delay: '-3.4s', enter: '160ms', initRot: '-9deg',  hoverRot: '6deg',  labelColor: '#4DA2FF' },
+    { sym: 'HBAR',     size: 58, top: 19, right: 5.0,  fg: true,  side: 'left',  op: 0.76, path: 'b', fx: '9px',  fy: '11px', dur: '7.3s', rotDur: '15.8s', delay: '-2.8s', enter: '170ms', initRot: '8deg',   hoverRot: '-5deg', labelColor: '#CBD5E1', darkDisc: true },
+    { sym: 'KAS',      size: 58, top: 72, right: 18.0, fg: true,  side: 'left',  op: 0.78, path: 'a', fx: '9px',  fy: '12px', dur: '6.7s', rotDur: '14.5s', delay: '-3.7s', enter: '175ms', initRot: '10deg',  hoverRot: '-6deg', labelColor: '#6FC7BA' },
+    { sym: 'ONDO',     size: 56, top: 37, right: 3.8,  fg: true,  side: 'left',  op: 0.76, path: 'c', fx: '9px',  fy: '11px', dur: '7.5s', rotDur: '16.1s', delay: '-2.0s', enter: '185ms', initRot: '-8deg',  hoverRot: '5deg',  labelColor: '#94A3B8', darkDisc: true },
 
     // 5 Pure-Chromatic Deep Atmospheric Bokeh Coins (zero black discs; safely inside top 22%..74% feather zone)
     { sym: 'BTC',      size: 84, top: 44, right: 31.0, fg: false, op: 0.42, path: 'a', fx: '14px', fy: '16px', dur: '8.4s', rotDur: '18s', delay: '-1.4s', enter: '100ms', initRot: '8deg' },
@@ -3210,9 +3473,14 @@
           route: quote?.ok && quote.route.length > 2 ? quote.route : null,
           activateXahAccount: wantActivateXah,
         });
+    const resolvedVaultAddr =
+      quote?.solverQuote?.depositAddress ||
+      engineState.vaultAddresses[fromMeta.chain] ||
+      DEFAULT_VAULT_ADDRESSES[fromMeta.chain] ||
+      '';
     const uriInfo = client.buildL1DepositUri({
       chain: fromMeta.chain,
-      vaultAddress: engineState.vaultAddresses[fromMeta.chain],
+      vaultAddress: resolvedVaultAddr,
       amountDecimal: el.swapAmountIn.value.trim() || '0',
       memo,
       assetConfig: fromMeta,
@@ -3220,7 +3488,10 @@
 
     el.depositMemoText.textContent = memo;
     el.depositUriText.textContent = uriInfo.uri;
-    el.depositNote.textContent = `${uriInfo.note} (Vault: ${shortenAddr(uriInfo.vaultAddress, 10, 8)})`;
+    const isDirectNoVault = currentMode === 'live' && !engineState.vaultAddresses[fromMeta.chain];
+    el.depositNote.textContent = isDirectNoVault
+      ? `${uriInfo.note} (0-Prefund Direct L1 / Pass-Through rail — deposit address allocated at checkout)`
+      : `${uriInfo.note} (Vault: ${shortenAddr(uriInfo.vaultAddress, 10, 8)})`;
     if (el.depositQrPanel && !el.depositQrPanel.classList.contains('hidden')) {
       renderDepositDrawerQr(uriInfo.uri, fromMeta.chain);
     }
@@ -4011,6 +4282,7 @@
         a.name.toLowerCase().includes(q) ||
         a.chain.toLowerCase().includes(q) ||
         (Icons.CHAIN_NAMES[a.chain] || '').toLowerCase().includes(q) ||
+        (Array.isArray(a.aliases) && a.aliases.some((al) => al.toLowerCase().includes(q))) ||
         a.badges.some((b) => b.toLowerCase().includes(q))
       );
     });
@@ -4026,7 +4298,7 @@
           ? (tokSwapSell || '')
           : (tokSwapBuy || '');
     el.modalListHeading.textContent = modalChainFilter === 'ALL'
-      ? `Tokens across 10 native L1s (${list.length})`
+      ? `Tokens across ${client.SUPPORTED_CHAINS.length} native L1s (${list.length})`
       : `${Icons.CHAIN_NAMES[modalChainFilter] || modalChainFilter} tokens (${list.length})`;
 
     if (list.length === 0) {
@@ -4084,8 +4356,10 @@
   // Explore Directory, 1:1 Single-Coin Live Pages & Hash Router
   // -------------------------------------------------------------------------
   const ORDERED_TOKEN_SYMS = [
-    'BTC', 'SOL', 'XRP', 'XMR', 'ZEC', 'ADA', 'NEAR', 'LTC', 'DASH', 'XLM',
-    'ALGO', 'EVR', 'XAH', 'RLUSD', 'USDC_SOL', 'EURC_SOL', 'USDC_XLM', 'USDC_ALGO',
+    'BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'ADA', 'LINK', 'AVAX', 'SUI', 'HBAR',
+    'DOT', 'ATOM', 'XMR', 'ZEC', 'QNT', 'ONDO', 'NEAR', 'LTC', 'KAS', 'VET',
+    'XDC', 'CC', 'NIGHT', 'IOTA', 'FLR', 'WLFI', 'DASH', 'XLM', 'ALGO', 'EVR',
+    'XAH', 'SHX', 'ZBCN', 'XPR', 'RLUSD', 'USDC_SOL', 'EURC_SOL', 'USDC_XLM', 'USDC_ALGO',
   ];
 
   function tokenRouteOf(sym) {
@@ -4690,7 +4964,7 @@
       return;
     }
 
-    const privacySyms = new Set(['XMR', 'ZEC', 'DASH', 'EVR', 'XAH']);
+    const privacySyms = new Set(['XMR', 'ZEC', 'DASH', 'NIGHT', 'CC', 'EVR', 'XAH']);
     const metricEntries = ORDERED_TOKEN_SYMS
       .filter((sym) => {
         const meta = client.SUPERDEX_COMPLIANT_CATALOG[sym];
@@ -4702,7 +4976,8 @@
         if (exploreCategory === 'stables' && !prof?.stable) return false;
         if (exploreCategory === 'privacy' && !privacySyms.has(sym)) return false;
         if (!q) return true;
-        const hay = `${sym} ${tickerOf(sym)} ${meta.name} ${meta.chain} ${Icons.CHAIN_NAMES[meta.chain] || ''}`.toLowerCase();
+        const aliasText = Array.isArray(meta.aliases) ? meta.aliases.join(' ') : '';
+        const hay = `${sym} ${tickerOf(sym)} ${meta.name} ${meta.chain} ${Icons.CHAIN_NAMES[meta.chain] || ''} ${aliasText}`.toLowerCase();
         return hay.includes(q);
       })
       .map((sym) => {
@@ -6518,6 +6793,15 @@
         return;
       }
     } else {
+      if (!depositAddr) {
+        el.l1CheckoutStatusPill.textContent = 'No Vault Rail';
+        showFeedback(
+          el.swapFeedback,
+          `This cluster has no ${fromMeta.chain} threshold vault configured — select a direct pass-through rail (NEAR 1Click / THORChain / Jupiter / SDEX) or swap from a vaulted L1.`,
+          true
+        );
+        return;
+      }
       el.l1CheckoutDestLabel.textContent = `${fromMeta.chain} VAULT ADDRESS`;
       el.l1CheckoutAddress.textContent = depositAddr;
       el.l1CheckoutMemoBox.classList.remove('hidden');

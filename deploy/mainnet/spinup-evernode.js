@@ -2160,8 +2160,12 @@ async function retireAndVerifyAllApplicableVaults({
       custodyModelByChain[chain] = 'frost_dkg_masterless';
     }
   }
-  custodyModelByChain.ZEC = 'direct_l1_solver_no_vault';
-  custodyModelByChain.DASH = 'direct_l1_solver_no_vault';
+  for (const noVaultChain of [
+    'ZEC', 'DASH', 'ETH', 'HBAR', 'XDC', 'XPR', 'DOGE', 'AVAX',
+    'CC', 'SUI', 'ATOM', 'DOT', 'FLR', 'NIGHT', 'VET', 'KAS', 'IOTA',
+  ]) {
+    custodyModelByChain[noVaultChain] = 'direct_l1_solver_no_vault';
+  }
 
   const retiredList = Object.keys(retiredProofs);
   const masterlessList = ALL_VAULT_CHAINS.filter((c) => custodyModelByChain[c] === 'frost_dkg_masterless');

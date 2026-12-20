@@ -2607,7 +2607,7 @@ function processRound(prevState, config, round) {
         });
       } else if (input.action === 'register_solver') {
         const supportedAssets = Array.isArray(input.supportedAssets)
-          ? [...new Set(input.supportedAssets.map((a) => String(a || '').trim().toUpperCase()).filter((a) => Boolean(config?.assets?.[a])))].slice(0, 32)
+          ? [...new Set(input.supportedAssets.map((a) => String(a || '').trim().toUpperCase()).filter((a) => Boolean(config?.assets?.[a])))].slice(0, 128)
           : [];
         const venues = Array.isArray(input.venues)
           ? [...new Set(input.venues.map((v) => String(v || '').trim().slice(0, 32)).filter(Boolean))].slice(0, 16)

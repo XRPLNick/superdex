@@ -27,7 +27,7 @@ const { parseDecimalToAtomic, PRICE_SCALE } = require('../src/core/amounts');
 const BPS_DENOM = 10000n;
 const USD_INTERNAL_DECIMALS = 6;
 
-const DEFAULT_PIVOT_ASSETS = Object.freeze(['XAH', 'RLUSD', 'XRP', 'SOL', 'BTC', 'USDC_SOL']);
+const DEFAULT_PIVOT_ASSETS = Object.freeze(['XAH', 'RLUSD', 'XRP', 'SOL', 'BTC', 'USDC_SOL', 'ETH']);
 
 const DEFAULT_ASSET_DECIMALS = Object.freeze({
   BTC: 8,
@@ -48,6 +48,27 @@ const DEFAULT_ASSET_DECIMALS = Object.freeze({
   EURC_SOL: 6,
   USDC_XLM: 7,
   USDC_ALGO: 6,
+  ETH: 18,
+  QNT: 18,
+  LINK: 18,
+  ONDO: 18,
+  WLFI: 18,
+  HBAR: 8,
+  XDC: 18,
+  SHX: 7,
+  ZBCN: 6,
+  XPR: 4,
+  DOGE: 8,
+  AVAX: 18,
+  CC: 10,
+  SUI: 9,
+  ATOM: 6,
+  DOT: 10,
+  FLR: 18,
+  NIGHT: 6,
+  VET: 18,
+  KAS: 8,
+  IOTA: 9,
 });
 
 const DEFAULT_XRPL_ISSUERS = Object.freeze({
@@ -55,10 +76,17 @@ const DEFAULT_XRPL_ISSUERS = Object.freeze({
   EVR: { chain: 'XAH', code: 'EVR', issuer: 'rEvernodee8dJLaFsujS6q1EiXvZYmHXr8' },
 });
 
+const STELLAR_ASSETS = Object.freeze({
+  XLM: { type: 'native' },
+  USDC_XLM: { type: 'credit_alphanum4', code: 'USDC', issuer: 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN' },
+  SHX: { type: 'credit_alphanum4', code: 'SHX', issuer: 'GDSTRSHXHGJ7ZIVRBXEYE5Q74XUVCUSEKEBR7UCHEUUEK72N7I7KJ6JH' },
+});
+
 const JUPITER_MINTS = Object.freeze({
   SOL: 'So11111111111111111111111111111111111111112',
   USDC_SOL: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
   EURC_SOL: 'HzwqbKZw8HxMN6bF2yFZNrht3c2iXXzpKcFu7uBEDKtr',
+  ZBCN: 'ZBCNpuD7YMXzTHB2fhGkGi78MNsHGLRXUhRewNRm9RU',
 });
 
 const THORCHAIN_ASSETS = Object.freeze({
@@ -66,6 +94,11 @@ const THORCHAIN_ASSETS = Object.freeze({
   LTC: 'LTC.LTC',
   XRP: 'XRP.XRP',
   SOL: 'SOL.SOL',
+  ZEC: 'ZEC.ZEC',
+  ETH: 'ETH.ETH',
+  DOGE: 'DOGE.DOGE',
+  AVAX: 'AVAX.AVAX',
+  ATOM: 'GAIA.ATOM',
 });
 
 const KRAKEN_USD_PAIRS = Object.freeze({
@@ -81,11 +114,36 @@ const KRAKEN_USD_PAIRS = Object.freeze({
   ALGO: 'ALGOUSD',
   NEAR: 'NEARUSD',
   EURC_SOL: 'EURUSD',
+  ETH: 'XETHZUSD',
+  QNT: 'QNTUSD',
+  LINK: 'LINKUSD',
+  HBAR: 'HBARUSD',
+  XDC: 'XDCUSD',
+  SHX: 'SHXUSD',
+  ZBCN: 'ZBCNUSD',
+  DOGE: 'XDGUSD',
+  AVAX: 'AVAXUSD',
+  CC: 'CCUSD',
+  SUI: 'SUIUSD',
+  ONDO: 'ONDOUSD',
+  ATOM: 'ATOMUSD',
+  DOT: 'DOTUSD',
+  FLR: 'FLRUSD',
+  NIGHT: 'NIGHTUSD',
+  VET: 'VETUSD',
+  KAS: 'KASUSD',
+  WLFI: 'WLFIUSD',
 });
 
 const BITRUE_USD_PAIRS = Object.freeze({
   XAH: 'XAHUSDT',
   EVR: 'EVRUSDT',
+  IOTA: 'IOTAUSDT',
+});
+
+const GATE_USD_PAIRS = Object.freeze({
+  XPR: 'XPR_USDT',
+  IOTA: 'IOTA_USDT',
 });
 
 const USD_PEGGED_ASSETS = new Set(['RLUSD', 'USDC_SOL', 'USDC_XLM', 'USDC_ALGO']);
@@ -106,17 +164,24 @@ const EXTERNAL_VENUES = Object.freeze([
     baseFeeBps: 10,
   }),
   Object.freeze({
+    id: 'stellar_sdex',
+    label: 'Stellar L1 SDEX',
+    shortLabel: 'Stellar SDEX',
+    assets: Object.freeze(['XLM', 'USDC_XLM', 'SHX']),
+    baseFeeBps: 10,
+  }),
+  Object.freeze({
     id: 'solana_jupiter',
     label: 'Solana Jupiter',
     shortLabel: 'Jupiter',
-    assets: Object.freeze(['SOL', 'USDC_SOL', 'EURC_SOL']),
+    assets: Object.freeze(['SOL', 'USDC_SOL', 'EURC_SOL', 'ZBCN']),
     baseFeeBps: 8,
   }),
   Object.freeze({
     id: 'thorchain_maya',
     label: 'THORChain',
     shortLabel: 'THORChain',
-    assets: Object.freeze(['BTC', 'LTC', 'XRP', 'SOL']),
+    assets: Object.freeze(['BTC', 'LTC', 'XRP', 'SOL', 'ZEC', 'ETH', 'DOGE', 'AVAX', 'ATOM']),
     baseFeeBps: 18,
   }),
   Object.freeze({
@@ -124,18 +189,21 @@ const EXTERNAL_VENUES = Object.freeze([
     label: 'NEAR Intents 1Click',
     shortLabel: 'NEAR 1Click',
     assets: Object.freeze([
-      'BTC', 'LTC', 'ZEC', 'SOL', 'USDC_SOL', 'NEAR', 'ADA',
+      'BTC', 'LTC', 'ZEC', 'DASH', 'SOL', 'USDC_SOL', 'NEAR', 'ADA',
       'XRP', 'XLM', 'USDC_XLM', 'ALGO', 'USDC_ALGO',
+      'ETH', 'LINK', 'DOGE', 'AVAX', 'SUI',
     ]),
     baseFeeBps: 22,
   }),
   Object.freeze({
     id: 'kraken_public_spot',
-    label: 'Kraken / Bitrue Spot',
+    label: 'Kraken / Bitrue / Gate Spot',
     shortLabel: 'Kraken Spot',
     assets: Object.freeze([
       'XMR', 'ZEC', 'DASH', 'BTC', 'LTC', 'SOL', 'ADA', 'XRP', 'XLM', 'ALGO', 'NEAR',
       'EURC_SOL', 'RLUSD', 'USDC_SOL', 'USDC_XLM', 'USDC_ALGO', 'XAH', 'EVR',
+      'ETH', 'QNT', 'LINK', 'ONDO', 'WLFI', 'HBAR', 'XDC', 'SHX', 'ZBCN', 'XPR',
+      'DOGE', 'AVAX', 'CC', 'SUI', 'ATOM', 'DOT', 'FLR', 'NIGHT', 'VET', 'KAS', 'IOTA',
     ]),
     baseFeeBps: 26,
   }),
@@ -170,8 +238,8 @@ function estimateVenueLegFeeBps(venue, inputAsset, outputAsset) {
   }
   const inIsUsd = USD_PEGGED_ASSETS.has(inputAsset);
   const outIsUsd = USD_PEGGED_ASSETS.has(outputAsset);
-  const inOnBitrue = Boolean(BITRUE_USD_PAIRS[inputAsset]);
-  const outOnBitrue = Boolean(BITRUE_USD_PAIRS[outputAsset]);
+  const inOnBitrue = Boolean(BITRUE_USD_PAIRS[inputAsset] || GATE_USD_PAIRS[inputAsset]);
+  const outOnBitrue = Boolean(BITRUE_USD_PAIRS[outputAsset] || GATE_USD_PAIRS[outputAsset]);
 
   if (inIsUsd && outIsUsd) return 14;
   if (inIsUsd || outIsUsd) {
@@ -580,6 +648,64 @@ async function probeXrplDexLive({
   };
 }
 
+async function probeStellarSdexLive({
+  horizonBase,
+  inputAsset,
+  outputAsset,
+  amountInAtomic,
+  getDecimals,
+  fetchImpl,
+  timeoutMs,
+}) {
+  const srcSpec = STELLAR_ASSETS[inputAsset];
+  const dstSpec = STELLAR_ASSETS[outputAsset];
+  if (!srcSpec || !dstSpec || inputAsset === outputAsset) return null;
+  const inDec = Number(getDecimals(inputAsset));
+  const outDec = Number(getDecimals(outputAsset));
+  const scaleIn = 10n ** BigInt(inDec);
+  const intPart = (amountInAtomic / scaleIn).toString();
+  const fracPart = (amountInAtomic % scaleIn).toString().padStart(inDec, '0').replace(/0+$/, '');
+  const srcAmountStr = fracPart ? `${intPart}.${fracPart}` : intPart;
+
+  const qs = new URLSearchParams();
+  qs.set('source_asset_type', srcSpec.type);
+  if (srcSpec.type !== 'native') {
+    qs.set('source_asset_code', srcSpec.code);
+    qs.set('source_asset_issuer', srcSpec.issuer);
+  }
+  qs.set('source_amount', srcAmountStr);
+  qs.set(
+    'destination_assets',
+    dstSpec.type === 'native' ? 'native' : `${dstSpec.code}:${dstSpec.issuer}`
+  );
+  const data = await fetchJsonWithTimeout(
+    fetchImpl,
+    `${horizonBase}/paths/strict-send?${qs.toString()}`,
+    { method: 'GET' },
+    timeoutMs
+  );
+  const records = data?._embedded?.records;
+  if (!Array.isArray(records) || records.length === 0) return null;
+  let bestOut = 0n;
+  for (const r of records) {
+    if (!r?.destination_amount) continue;
+    const cand = parseDecimalToAtomic(String(r.destination_amount), outDec, { truncate: true });
+    if (cand > bestOut) bestOut = cand;
+  }
+  if (bestOut <= 0n) return null;
+  const meta = getVenueMeta('stellar_sdex');
+  return {
+    venue: meta.id,
+    venueLabel: meta.label,
+    shortLabel: meta.shortLabel,
+    inputAsset,
+    outputAsset,
+    amountInAtomic,
+    amountOutAtomic: bestOut,
+    feeBps: meta.baseFeeBps,
+  };
+}
+
 async function probeJupiterLive({
   baseUrl,
   inputAsset,
@@ -774,6 +900,7 @@ async function quoteLiveMatrix({
   const urls = {
     xahauRpc: endpoints.xahauRpc || 'https://xahau.network',
     xrplRpc: endpoints.xrplRpc || 'https://xrplcluster.com',
+    stellarHorizon: String(endpoints.stellarHorizon || 'https://horizon.stellar.org').replace(/\/+$/, ''),
     jupiterBase: String(endpoints.jupiterBase || 'https://lite-api.jup.ag/swap/v1').replace(/\/+$/, ''),
     thorchainBase: String(endpoints.thorchainBase || 'https://thornode.ninerealms.com').replace(/\/+$/, ''),
     krakenBase: String(endpoints.krakenBase || 'https://api.kraken.com').replace(/\/+$/, ''),
@@ -794,6 +921,10 @@ async function quoteLiveMatrix({
     if (venueSupportsPair(VENUE_BY_ID['xrpl_dex:XRP'], a, b)) {
       probedSet.add('xrpl_dex:XRP');
       jobs.push(probeXrplDexLive({ chain: 'XRP', rpcUrl: urls.xrplRpc, inputAsset: a, outputAsset: b, amountInAtomic: qty, getDecimals, fetchImpl, timeoutMs }));
+    }
+    if (venueSupportsPair(VENUE_BY_ID.stellar_sdex, a, b)) {
+      probedSet.add('stellar_sdex');
+      jobs.push(probeStellarSdexLive({ horizonBase: urls.stellarHorizon, inputAsset: a, outputAsset: b, amountInAtomic: qty, getDecimals, fetchImpl, timeoutMs }));
     }
     if (venueSupportsPair(VENUE_BY_ID.solana_jupiter, a, b)) {
       probedSet.add('solana_jupiter');

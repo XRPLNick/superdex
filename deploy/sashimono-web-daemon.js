@@ -50,6 +50,7 @@ const EVR_ISSUER = 'rEvernodee8dJLaFsujS6q1EiXvZYmHXr8';
 const RLUSD_ISSUER = 'rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De';
 const USDC_XRP_ISSUER = 'rGm7WCVp9gb4jZHWTEtGUr4dd74z2XuWhE';
 const XLM_USDC_ISSUER = 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN';
+const XLM_SHX_ISSUER = 'GDSTRSHXHGJ7ZIVRBXEYE5Q74XUVCUSEKEBR7UCHEUUEK72N7I7KJ6JH';
 const XAHAU_RPC_URLS = ['https://xahau.network', 'https://xahau.org'];
 const XRPL_RPC_URLS = ['https://xrplcluster.com', 'https://s1.ripple.com:51234'];
 const SOLANA_RPC_URLS = ['https://api.mainnet-beta.solana.com'];
@@ -84,6 +85,27 @@ const ASSET_DECIMALS = {
   EURC_SOL: 6,
   USDC_XLM: 7,
   USDC_ALGO: 6,
+  ETH: 18,
+  QNT: 18,
+  LINK: 18,
+  ONDO: 18,
+  WLFI: 18,
+  HBAR: 8,
+  XDC: 18,
+  SHX: 7,
+  ZBCN: 6,
+  XPR: 4,
+  DOGE: 8,
+  AVAX: 18,
+  CC: 10,
+  SUI: 9,
+  ATOM: 6,
+  DOT: 10,
+  FLR: 18,
+  NIGHT: 6,
+  VET: 18,
+  KAS: 8,
+  IOTA: 9,
 };
 
 const ASSET_CHAIN_MAP = {
@@ -106,6 +128,33 @@ const ASSET_CHAIN_MAP = {
   EURC_SOL: 'SOL',
   USDC_XLM: 'XLM',
   USDC_ALGO: 'ALGO',
+  ETH: 'ETH',
+  QNT: 'ETH',
+  LINK: 'ETH',
+  ONDO: 'ETH',
+  WLFI: 'ETH',
+  HBAR: 'HBAR',
+  XDC: 'XDC',
+  SHX: 'XLM',
+  ZBCN: 'SOL',
+  XPR: 'XPR',
+  DOGE: 'DOGE',
+  AVAX: 'AVAX',
+  CC: 'CC',
+  SUI: 'SUI',
+  ATOM: 'ATOM',
+  DOT: 'DOT',
+  FLR: 'FLR',
+  NIGHT: 'NIGHT',
+  VET: 'VET',
+  KAS: 'KAS',
+  IOTA: 'IOTA',
+};
+
+const DAEMON_STELLAR_ASSETS = {
+  XLM: { type: 'native' },
+  USDC_XLM: { type: 'credit_alphanum4', code: 'USDC', issuer: XLM_USDC_ISSUER },
+  SHX: { type: 'credit_alphanum4', code: 'SHX', issuer: XLM_SHX_ISSUER },
 };
 
 const DAEMON_NEAR_1CLICK_ASSETS = {
@@ -120,6 +169,11 @@ const DAEMON_NEAR_1CLICK_ASSETS = {
   XRP: 'nep141:xrp.omft.near',
   XLM: 'nep245:v2_1.omni.hot.tg:1100_111bzQBB5v7AhLyPMDwS8uJgQV24KaAPXtwyVWu2KXbbfQU6NXRCz',
   USDC_XLM: 'nep245:v2_1.omni.hot.tg:1100_111bzQBB65GxAPAVoxqmMcgYo5oS3txhqs1Uh1cgahKQUeTUq1TJu',
+  ETH: 'nep141:eth.omft.near',
+  LINK: 'nep141:eth-0x514910771af9ca656af840dff83e8264ecf986ca.omft.near',
+  DOGE: 'nep141:doge.omft.near',
+  AVAX: 'nep141:avax.omdep.near',
+  SUI: 'nep141:sui.omft.near',
 };
 
 const DAEMON_THOR_ASSETS = {
@@ -128,12 +182,17 @@ const DAEMON_THOR_ASSETS = {
   XRP: 'XRP.XRP',
   SOL: 'SOL.SOL',
   ZEC: 'ZEC.ZEC',
+  ETH: 'ETH.ETH',
+  DOGE: 'DOGE.DOGE',
+  AVAX: 'AVAX.AVAX',
+  ATOM: 'GAIA.ATOM',
 };
 
 const DAEMON_JUPITER_MINTS = {
   SOL: 'So11111111111111111111111111111111111111112',
   USDC_SOL: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
   EURC_SOL: 'HzwqbKZw8HxMN6bF2yFZNrht3c2iXXzpKcFu7uBEDKtr',
+  ZBCN: 'ZBCNpuD7YMXzTHB2fhGkGi78MNsHGLRXUhRewNRm9RU',
 };
 
 const DAEMON_PROBE_ADDRESSES = {
@@ -148,6 +207,21 @@ const DAEMON_PROBE_ADDRESSES = {
   XAH: 'rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh',
   XLM: 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN',
   ALGO: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAY5HFKQ',
+  ETH: '0x000000000000000000000000000000000000dEaD',
+  AVAX: '0x000000000000000000000000000000000000dEaD',
+  FLR: '0x000000000000000000000000000000000000dEaD',
+  VET: '0x000000000000000000000000000000000000dEaD',
+  XDC: 'xdc000000000000000000000000000000000000dEaD',
+  HBAR: '0.0.1001',
+  XPR: 'superdex',
+  DOGE: 'D8vFz4p1L37jdg47HXKtSujChhP9f3doTK',
+  CC: 'superdex::12200000000000000000000000000000000000000000000000000000000000000001',
+  SUI: '0x0000000000000000000000000000000000000000000000000000000000000002',
+  ATOM: 'cosmos1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqnrql8a',
+  DOT: '15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5',
+  NIGHT: 'addr1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh2kgdygjrsqtzq2n0yrf2493p83ks2x6f',
+  KAS: 'kaspa:qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqkx9awp4e',
+  IOTA: '0x0000000000000000000000000000000000000000000000000000000000000002',
 };
 
 const STABLE_ASSETS = new Set(['RLUSD', 'USDC_XRP', 'USDC_SOL', 'USDC_XLM', 'USDC_ALGO']);
@@ -165,6 +239,25 @@ const KRAKEN_USD_PAIRS = {
   XRP: { pair: 'XXRPZUSD', keys: ['XXRPZUSD', 'XRPUSD'] },
   XLM: { pair: 'XXLMZUSD', keys: ['XXLMZUSD', 'XLMUSD'] },
   EURC_SOL: { pair: 'EURCUSD', keys: ['EURCUSD'] },
+  ETH: { pair: 'XETHZUSD', keys: ['XETHZUSD', 'ETHUSD'] },
+  QNT: { pair: 'QNTUSD', keys: ['QNTUSD'] },
+  LINK: { pair: 'LINKUSD', keys: ['LINKUSD'] },
+  HBAR: { pair: 'HBARUSD', keys: ['HBARUSD'] },
+  XDC: { pair: 'XDCUSD', keys: ['XDCUSD'] },
+  SHX: { pair: 'SHXUSD', keys: ['SHXUSD'] },
+  ZBCN: { pair: 'ZBCNUSD', keys: ['ZBCNUSD'] },
+  DOGE: { pair: 'XDGUSD', keys: ['XDGUSD', 'XXDGZUSD', 'DOGEUSD'] },
+  AVAX: { pair: 'AVAXUSD', keys: ['AVAXUSD'] },
+  CC: { pair: 'CCUSD', keys: ['CCUSD'] },
+  SUI: { pair: 'SUIUSD', keys: ['SUIUSD'] },
+  ONDO: { pair: 'ONDOUSD', keys: ['ONDOUSD'] },
+  ATOM: { pair: 'ATOMUSD', keys: ['ATOMUSD'] },
+  DOT: { pair: 'DOTUSD', keys: ['DOTUSD'] },
+  FLR: { pair: 'FLRUSD', keys: ['FLRUSD'] },
+  NIGHT: { pair: 'NIGHTUSD', keys: ['NIGHTUSD'] },
+  VET: { pair: 'VETUSD', keys: ['VETUSD'] },
+  KAS: { pair: 'KASUSD', keys: ['KASUSD'] },
+  WLFI: { pair: 'WLFIUSD', keys: ['WLFIUSD'] },
 };
 
 const BITRUE_USDT_SYMBOLS = {
@@ -181,6 +274,31 @@ const BITRUE_USDT_SYMBOLS = {
   NEAR: 'NEARUSDT',
   ZEC: 'ZECUSDT',
   DASH: 'DASHUSDT',
+  IOTA: 'IOTAUSDT',
+  ETH: 'ETHUSDT',
+  QNT: 'QNTUSDT',
+  LINK: 'LINKUSDT',
+  HBAR: 'HBARUSDT',
+  XDC: 'XDCUSDT',
+  SHX: 'SHXUSDT',
+  ZBCN: 'ZBCNUSDT',
+  DOGE: 'DOGEUSDT',
+  AVAX: 'AVAXUSDT',
+  CC: 'CCUSDT',
+  SUI: 'SUIUSDT',
+  ONDO: 'ONDOUSDT',
+  ATOM: 'ATOMUSDT',
+  DOT: 'DOTUSDT',
+  FLR: 'FLRUSDT',
+  NIGHT: 'NIGHTUSDT',
+  VET: 'VETUSDT',
+  KAS: 'KASUSDT',
+  WLFI: 'WLFIUSDT',
+};
+
+const GATE_USDT_SYMBOLS = {
+  XPR: 'XPR_USDT',
+  IOTA: 'IOTA_USDT',
 };
 
 const MIME_TYPES = {
@@ -655,7 +773,7 @@ function verifyEd25519Announcement(
       publicKeyHex: pubHex,
       label: signedPayload.label ? String(signedPayload.label).trim().slice(0, 48) : null,
       supportedAssets: Array.isArray(signedPayload.supportedAssets)
-        ? [...new Set(signedPayload.supportedAssets.map((a) => String(a || '').trim().toUpperCase()).filter(Boolean))].slice(0, 32)
+        ? [...new Set(signedPayload.supportedAssets.map((a) => String(a || '').trim().toUpperCase()).filter(Boolean))].slice(0, 128)
         : [],
       venues: Array.isArray(signedPayload.venues)
         ? [...new Set(signedPayload.venues.map((v) => String(v || '').trim().slice(0, 32)).filter(Boolean))].slice(0, 16)
@@ -671,7 +789,7 @@ function verifyEd25519Announcement(
 function isValidChainAddressDaemon(chain, address) {
   const c = String(chain || '').trim().toUpperCase();
   const s = String(address || '').trim();
-  if (!c || !s || s.length < 2 || s.length > 140) return false;
+  if (!c || !s || s.length < 2 || s.length > 160) return false;
   if (c === 'XRP' || c === 'XAH') return /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(s);
   if (c === 'BTC') {
     return /^(bc1|tb1|bcrt1)[02-9ac-hj-np-z]{25,87}$/i.test(s) || /^[13mn2][1-9A-HJ-NP-Za-km-z]{25,34}$/.test(s);
@@ -691,6 +809,20 @@ function isValidChainAddressDaemon(chain, address) {
     return /^[0-9a-f]{64}$/.test(s) || /^(?=.{2,64}$)[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?)*$/.test(s);
   }
   if (c === 'XMR') return /^[48579B][1-9A-HJ-NP-Za-km-z]{94,105}$/.test(s);
+  if (c === 'ETH' || c === 'AVAX' || c === 'FLR' || c === 'VET') return /^0x[0-9a-fA-F]{40}$/.test(s);
+  if (c === 'XDC') return /^(?:xdc|0x)[0-9a-fA-F]{40}$/.test(s);
+  if (c === 'HBAR') return /^0\.0\.[1-9]\d{0,11}$/.test(s) || /^0x[0-9a-fA-F]{40}$/.test(s);
+  if (c === 'XPR') return /^[a-z1-5](?:[a-z1-5.]{0,10}[a-z1-5])?$/.test(s) && !s.includes('..');
+  if (c === 'DOGE') return /^[DA9][1-9A-HJ-NP-Za-km-z]{32,33}$/.test(s);
+  if (c === 'CC') return /^[a-zA-Z0-9._-]{1,64}::[0-9a-fA-F]{64,72}$/.test(s);
+  if (c === 'SUI') return /^0x[0-9a-fA-F]{64}$/.test(s);
+  if (c === 'ATOM') return /^cosmos1[ac-hj-np-z02-9]{38,58}$/.test(s);
+  if (c === 'DOT') return /^[15][1-9A-HJ-NP-Za-km-z]{45,47}$/.test(s);
+  if (c === 'NIGHT') {
+    return /^mn_[a-z0-9_-]{1,32}1[ac-hj-np-z02-9]{32,120}$/.test(s) || /^(addr1|addr_test1)[02-9ac-hj-np-z]{40,120}$/i.test(s);
+  }
+  if (c === 'KAS') return /^kaspa:[qp][ac-hj-np-z02-9]{58,64}$/.test(s);
+  if (c === 'IOTA') return /^0x[0-9a-fA-F]{64}$/.test(s) || /^iota1[ac-hj-np-z02-9]{58,64}$/.test(s);
   return false;
 }
 
@@ -843,9 +975,16 @@ function daemonAtomicToFloat(atomicBig, asset) {
 function daemonFloatToAtomic(val, asset) {
   if (!Number.isFinite(val) || val <= 0) return 0n;
   const dec = daemonDecOf(asset);
-  const scaled = Math.floor(val * 10 ** dec);
-  if (!Number.isFinite(scaled) || scaled <= 0) return 0n;
-  return BigInt(scaled);
+  if (dec <= 8 && val * (10 ** dec) <= Number.MAX_SAFE_INTEGER) {
+    const scaled = Math.floor(val * (10 ** dec));
+    return scaled > 0 ? BigInt(scaled) : 0n;
+  }
+  const fixed = val.toFixed(Math.min(dec + 2, 20));
+  const [intPart, fracPart = ''] = fixed.split('.');
+  if (!/^\d+$/.test(intPart)) return 0n;
+  const frac = fracPart.slice(0, dec).padEnd(dec, '0');
+  const raw = `${intPart}${frac}`.replace(/^0+/, '') || '0';
+  return BigInt(raw);
 }
 
 function encodeXrplHexCurrency(code) {
@@ -959,7 +1098,7 @@ async function fetchLiveUsdPricesDaemon({
   const volumes24h = {};
   const krakenPairList = Object.values(KRAKEN_USD_PAIRS).map((x) => x.pair).join(',');
 
-  const [krakenRes, bitrueEvrRes, bitrueXahRes, coingeckoRes, xahBookRes, rlusdBookRes] = await Promise.allSettled([
+  const [krakenRes, bitrueEvrRes, bitrueXahRes, bitrueIotaRes, gateXprRes, coingeckoRes, xahBookRes, rlusdBookRes] = await Promise.allSettled([
     httpClient(`https://api.kraken.com/0/public/Ticker?pair=${encodeURIComponent(krakenPairList)}`, {
       method: 'GET',
       headers: { Accept: 'application/json' },
@@ -975,7 +1114,17 @@ async function fetchLiveUsdPricesDaemon({
       headers: { Accept: 'application/json' },
       timeoutMs,
     }),
-    httpClient('https://api.coingecko.com/api/v3/simple/price?ids=evernode,xahau,euro-coin&vs_currencies=usd&include_24hr_vol=true&include_24hr_change=true', {
+    httpClient('https://openapi.bitrue.com/api/v1/ticker/24hr?symbol=IOTAUSDT', {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      timeoutMs,
+    }),
+    httpClient('https://api.gateio.ws/api/v4/spot/tickers?currency_pair=XPR_USDT', {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      timeoutMs,
+    }),
+    httpClient('https://api.coingecko.com/api/v3/simple/price?ids=evernode,xahau,euro-coin,iota,proton&vs_currencies=usd&include_24hr_vol=true&include_24hr_change=true', {
       method: 'GET',
       headers: { Accept: 'application/json' },
       timeoutMs,
@@ -1046,8 +1195,27 @@ async function fetchLiveUsdPricesDaemon({
   };
   parseBitrueTicker24h(bitrueEvrRes, 'EVR');
   parseBitrueTicker24h(bitrueXahRes, 'XAH');
+  parseBitrueTicker24h(bitrueIotaRes, 'IOTA');
 
-  // Independent CoinGecko live market backup for EVR, XAH, and EURC_SOL
+  if (gateXprRes.status === 'fulfilled' && gateXprRes.value.statusCode >= 200 && gateXprRes.value.statusCode < 300) {
+    try {
+      const raw = JSON.parse(gateXprRes.value.text || '[]');
+      const item = Array.isArray(raw) ? raw[0] : raw;
+      const px = Number(item?.last || 0);
+      if (Number.isFinite(px) && px > 0) {
+        prices.XPR = px;
+        sources.XPR = 'gateio';
+        const pct = Number(item?.change_percentage);
+        if (Number.isFinite(pct)) changes24h.XPR = pct;
+        const qVol = Number(item?.quote_volume);
+        if (Number.isFinite(qVol) && qVol > 0) volumes24h.XPR = qVol;
+      }
+    } catch {
+      // ignore malformed Gate.io ticker
+    }
+  }
+
+  // Independent CoinGecko live market backup for EVR, XAH, EURC_SOL, IOTA, and XPR
   if (coingeckoRes.status === 'fulfilled' && coingeckoRes.value.statusCode >= 200 && coingeckoRes.value.statusCode < 300) {
     try {
       const cg = JSON.parse(coingeckoRes.value.text || '{}');
@@ -1055,6 +1223,8 @@ async function fetchLiveUsdPricesDaemon({
         ['EVR', cg?.evernode],
         ['XAH', cg?.xahau],
         ['EURC_SOL', cg?.['euro-coin']],
+        ['IOTA', cg?.iota],
+        ['XPR', cg?.proton],
       ];
       for (const [sym, rec] of cgMap) {
         if (!rec || typeof rec !== 'object') continue;
@@ -1176,6 +1346,26 @@ async function fetchCexUsdLegDepth(asset, inputFloat, side, httpClient, timeoutM
         const walked = walkCexDepthLevels(levels, inputFloat, side);
         if (walked.outFloat > 0 && walked.filledRatio >= 0.999) {
           return { ok: true, outFloat: walked.outFloat, venue: 'bitrue_l2', feeBps: 20 };
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  if (GATE_USDT_SYMBOLS[up]) {
+    const pair = GATE_USDT_SYMBOLS[up];
+    try {
+      const res = await httpClient(`https://api.gateio.ws/api/v4/spot/order_book?currency_pair=${encodeURIComponent(pair)}&limit=20`, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        timeoutMs,
+      });
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        const book = JSON.parse(res.text || '{}');
+        const levels = side === 'sell_base' ? book?.bids : book?.asks;
+        const walked = walkCexDepthLevels(levels, inputFloat, side);
+        if (walked.outFloat > 0 && walked.filledRatio >= 0.999) {
+          return { ok: true, outFloat: walked.outFloat, venue: 'gate_l2', feeBps: 20 };
         }
       }
     } catch {
@@ -1515,23 +1705,25 @@ async function quoteDirectPassthroughFromDaemon({
     );
   }
 
-  // 4. Stellar Native SDEX (XLM <-> USDC_XLM) — atomic path payment
-  if ((inUp === 'XLM' && outUp === 'USDC_XLM') || (inUp === 'USDC_XLM' && outUp === 'XLM')) {
+  // 4. Stellar Native SDEX (XLM <-> USDC_XLM <-> SHX) — atomic path payment
+  if (DAEMON_STELLAR_ASSETS[inUp] && DAEMON_STELLAR_ASSETS[outUp] && inUp !== outUp) {
     jobs.push(
       (async () => {
         const base = String((Array.isArray(stellarHorizonUrls) ? stellarHorizonUrls[0] : stellarHorizonUrls) || STELLAR_HORIZON_URLS[0]).replace(/\/+$/, '');
+        const srcSpec = DAEMON_STELLAR_ASSETS[inUp];
+        const dstSpec = DAEMON_STELLAR_ASSETS[outUp];
         const qs = new URLSearchParams({
           source_amount: inFloat.toFixed(7),
+          source_asset_type: srcSpec.type,
         });
-        if (inUp === 'XLM') {
-          qs.set('source_asset_type', 'native');
-          qs.set('destination_assets', `USDC:${XLM_USDC_ISSUER}`);
-        } else {
-          qs.set('source_asset_type', 'credit_alphanum4');
-          qs.set('source_asset_code', 'USDC');
-          qs.set('source_asset_issuer', XLM_USDC_ISSUER);
-          qs.set('destination_assets', 'native');
+        if (srcSpec.type !== 'native') {
+          qs.set('source_asset_code', srcSpec.code);
+          qs.set('source_asset_issuer', srcSpec.issuer);
         }
+        qs.set(
+          'destination_assets',
+          dstSpec.type === 'native' ? 'native' : `${dstSpec.code}:${dstSpec.issuer}`
+        );
         const res = await httpClient(`${base}/paths/strict-send?${qs.toString()}`, {
           method: 'GET',
           headers: { Accept: 'application/json' },

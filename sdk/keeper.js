@@ -1253,6 +1253,11 @@ const DEFAULT_NEAR_INTENTS_ASSETS = {
   USDC_XLM: 'nep245:v2_1.omni.hot.tg:1100_111bzQBB65GxAPAVoxqmMcgYo5oS3txhqs1Uh1cgahKQUeTUq1TJu',
   ALGO: 'nep141:algo.omft.near',
   USDC_ALGO: 'nep141:algo-usdc.omft.near',
+  ETH: 'nep141:eth.omft.near',
+  LINK: 'nep141:eth-0x514910771af9ca656af840dff83e8264ecf986ca.omft.near',
+  DOGE: 'nep141:doge.omft.near',
+  AVAX: 'nep141:avax.omdep.near',
+  SUI: 'nep141:sui.omft.near',
 };
 
 const DEFAULT_CHAIN_PROBE_ADDRESSES = {
@@ -1267,6 +1272,21 @@ const DEFAULT_CHAIN_PROBE_ADDRESSES = {
   XAH: 'rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh',
   XLM: 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN',
   ALGO: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAY5HFKQ',
+  ETH: '0x000000000000000000000000000000000000dEaD',
+  AVAX: '0x000000000000000000000000000000000000dEaD',
+  FLR: '0x000000000000000000000000000000000000dEaD',
+  VET: '0x000000000000000000000000000000000000dEaD',
+  XDC: 'xdc000000000000000000000000000000000000dEaD',
+  HBAR: '0.0.1001',
+  XPR: 'superdex',
+  DOGE: 'D8vFz4p1L37jdg47HXKtSujChhP9f3doTK',
+  CC: 'superdex::12200000000000000000000000000000000000000000000000000000000000000001',
+  SUI: '0x0000000000000000000000000000000000000000000000000000000000000002',
+  ATOM: 'cosmos1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqnrql8a',
+  DOT: '15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5',
+  NIGHT: 'addr1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh2kgdygjrsqtzq2n0yrf2493p83ks2x6f',
+  KAS: 'kaspa:qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqkx9awp4e',
+  IOTA: '0x0000000000000000000000000000000000000000000000000000000000000002',
 };
 
 /**
@@ -1496,6 +1516,10 @@ const DEFAULT_THOR_ASSETS = {
   XRP: 'XRP.XRP',
   SOL: 'SOL.SOL',
   ZEC: 'ZEC.ZEC',
+  ETH: 'ETH.ETH',
+  DOGE: 'DOGE.DOGE',
+  AVAX: 'AVAX.AVAX',
+  ATOM: 'GAIA.ATOM',
 };
 
 /**
@@ -1681,6 +1705,7 @@ const DEFAULT_JUPITER_MINTS = {
   SOL: 'So11111111111111111111111111111111111111112',
   USDC_SOL: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
   EURC_SOL: 'HzwqbKZw8HxMN6bF2yFZNrht3c2iXXzpKcFu7uBEDKtr',
+  ZBCN: 'ZBCNpuD7YMXzTHB2fhGkGi78MNsHGLRXUhRewNRm9RU',
 };
 
 /**
@@ -1889,10 +1914,34 @@ const DEFAULT_KRAKEN_USD_PAIRS = {
   ALGO: 'ALGOUSD',
   NEAR: 'NEARUSD',
   EURC_SOL: 'EURUSD',
+  ETH: 'XETHZUSD',
+  QNT: 'QNTUSD',
+  LINK: 'LINKUSD',
+  HBAR: 'HBARUSD',
+  XDC: 'XDCUSD',
+  SHX: 'SHXUSD',
+  ZBCN: 'ZBCNUSD',
+  DOGE: 'XDGUSD',
+  AVAX: 'AVAXUSD',
+  CC: 'CCUSD',
+  SUI: 'SUIUSD',
+  ONDO: 'ONDOUSD',
+  ATOM: 'ATOMUSD',
+  DOT: 'DOTUSD',
+  FLR: 'FLRUSD',
+  NIGHT: 'NIGHTUSD',
+  VET: 'VETUSD',
+  KAS: 'KASUSD',
+  WLFI: 'WLFIUSD',
 };
 const DEFAULT_BITRUE_USD_PAIRS = {
   XAH: 'XAHUSDT',
   EVR: 'EVRUSDT',
+  IOTA: 'IOTAUSDT',
+};
+const DEFAULT_GATE_USD_PAIRS = {
+  XPR: 'XPR_USDT',
+  IOTA: 'IOTA_USDT',
 };
 const USD_PEGGED_ASSETS = new Set(['RLUSD', 'USDC_SOL', 'USDC_XLM', 'USDC_ALGO']);
 const USD_INTERNAL_DECIMALS = 6;
@@ -2069,8 +2118,10 @@ class PublicSpotOrderbookVenue {
     name = 'kraken_public_spot',
     baseUrl = 'https://api.kraken.com',
     bitrueBaseUrl = 'https://openapi.bitrue.com',
+    gateBaseUrl = 'https://api.gateio.ws',
     usdPairMap = {},
     secondaryUsdPairMap = {},
+    tertiaryUsdPairMap = {},
     config = {},
     takerFeeBps = 26,
     depthCount = 25,
@@ -2083,8 +2134,10 @@ class PublicSpotOrderbookVenue {
     this.name = name;
     this.baseUrl = String(baseUrl).replace(/\/+$/, '');
     this.bitrueBaseUrl = String(bitrueBaseUrl).replace(/\/+$/, '');
+    this.gateBaseUrl = String(gateBaseUrl).replace(/\/+$/, '');
     this.usdPairMap = { ...DEFAULT_KRAKEN_USD_PAIRS, ...usdPairMap };
     this.secondaryUsdPairMap = { ...DEFAULT_BITRUE_USD_PAIRS, ...secondaryUsdPairMap };
+    this.tertiaryUsdPairMap = { ...DEFAULT_GATE_USD_PAIRS, ...tertiaryUsdPairMap };
     this.config = config;
     this.takerFeeBps = BigInt(takerFeeBps);
     this.depthCount = Number(depthCount);
@@ -2099,7 +2152,8 @@ class PublicSpotOrderbookVenue {
     return (
       USD_PEGGED_ASSETS.has(asset) ||
       Boolean(this.usdPairMap[asset]) ||
-      Boolean(this.secondaryUsdPairMap[asset])
+      Boolean(this.secondaryUsdPairMap[asset]) ||
+      Boolean(this.tertiaryUsdPairMap[asset])
     );
   }
 
@@ -2137,14 +2191,30 @@ class PublicSpotOrderbookVenue {
       };
     }
 
-    const sym = this.secondaryUsdPairMap[asset];
-    if (!sym) throw new Error(`Unsupported spot USD pair for ${asset}`);
+    if (this.secondaryUsdPairMap[asset]) {
+      const sym = this.secondaryUsdPairMap[asset];
+      const resp = await this.httpTransport(
+        `${this.bitrueBaseUrl}/api/v1/depth?symbol=${encodeURIComponent(sym)}&limit=${this.depthCount}`,
+        { method: 'GET', timeoutMs: this.timeoutMs }
+      );
+      if (!Array.isArray(resp?.bids) || !Array.isArray(resp?.asks)) {
+        throw new Error(`Bitrue Depth empty result for ${sym}`);
+      }
+      return {
+        bids: parseSide(resp.bids).sort((a, b) => (a.pxScaled > b.pxScaled ? -1 : a.pxScaled < b.pxScaled ? 1 : 0)),
+        asks: parseSide(resp.asks).sort((a, b) => (a.pxScaled < b.pxScaled ? -1 : a.pxScaled > b.pxScaled ? 1 : 0)),
+        decimals: dec,
+      };
+    }
+
+    const gatePair = this.tertiaryUsdPairMap[asset];
+    if (!gatePair) throw new Error(`Unsupported spot USD pair for ${asset}`);
     const resp = await this.httpTransport(
-      `${this.bitrueBaseUrl}/api/v1/depth?symbol=${encodeURIComponent(sym)}&limit=${this.depthCount}`,
+      `${this.gateBaseUrl}/api/v4/spot/order_book?currency_pair=${encodeURIComponent(gatePair)}&limit=${this.depthCount}`,
       { method: 'GET', timeoutMs: this.timeoutMs }
     );
     if (!Array.isArray(resp?.bids) || !Array.isArray(resp?.asks)) {
-      throw new Error(`Bitrue Depth empty result for ${sym}`);
+      throw new Error(`Gate.io Depth empty result for ${gatePair}`);
     }
     return {
       bids: parseSide(resp.bids).sort((a, b) => (a.pxScaled > b.pxScaled ? -1 : a.pxScaled < b.pxScaled ? 1 : 0)),
@@ -3595,7 +3665,7 @@ class LiquidityAggregatorRouter {
   constructor({
     config = {},
     venues = [],
-    pivotAssets = ['XAH', 'RLUSD', 'XRP', 'SOL', 'BTC', 'USDC_SOL'],
+    pivotAssets = ['XAH', 'RLUSD', 'XRP', 'SOL', 'BTC', 'USDC_SOL', 'ETH'],
     protocolFeeBps = 20,
     solverSpreadBps = 30,
   } = {}) {

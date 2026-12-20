@@ -37,7 +37,8 @@ const { computeXahActivationBundle } = require('./aggregator-browser');
 const { httpRequest } = require('../src/bridge/rpc-adapters');
 
 const BPS_DENOM = 10000n;
-const SLOW_FINALITY_CHAINS = new Set(['XMR', 'BTC', 'LTC', 'ZEC', 'DASH', 'ADA']);
+const SLOW_FINALITY_CHAINS = new Set(['XMR', 'BTC', 'LTC', 'ZEC', 'DASH', 'ADA', 'ETH', 'DOGE', 'XDC', 'VET', 'KAS']);
+const DEFAULT_VAULT_INPUT_CHAINS = new Set(['BTC', 'LTC', 'XMR', 'ADA', 'SOL', 'ALGO', 'NEAR', 'XAH', 'XRP', 'XLM']);
 const TERMINAL_INTENT_STATUSES = new Set(['settled', 'cancelled', 'expired', 'refunded', 'failed']);
 const RESERVATION_STORE_CORRUPTED = 'RESERVATION_STORE_CORRUPTED';
 
@@ -71,6 +72,12 @@ const ASSET_DEFAULT_CHAIN = {
   EURC_SOL: 'SOL',
   USDC_XLM: 'XLM',
   USDC_ALGO: 'ALGO',
+  QNT: 'ETH',
+  LINK: 'ETH',
+  ONDO: 'ETH',
+  WLFI: 'ETH',
+  SHX: 'XLM',
+  ZBCN: 'SOL',
 };
 
 function signFederationAnnouncement(payload = {}, secretKeyHex) {
@@ -82,7 +89,7 @@ function signFederationAnnouncement(payload = {}, secretKeyHex) {
     clusterId: payload.clusterId || null,
     label: payload.label ? String(payload.label).trim().slice(0, 48) : null,
     supportedAssets: Array.isArray(payload.supportedAssets)
-      ? [...new Set(payload.supportedAssets.map((a) => String(a || '').trim().toUpperCase()).filter(Boolean))].slice(0, 32)
+      ? [...new Set(payload.supportedAssets.map((a) => String(a || '').trim().toUpperCase()).filter(Boolean))].slice(0, 128)
       : [],
     venues: Array.isArray(payload.venues)
       ? [...new Set(payload.venues.map((v) => String(v || '').trim().slice(0, 32)).filter(Boolean))].slice(0, 16)
@@ -2813,6 +2820,16 @@ class SolverQuoteResponder {
     const inputAsset = String(reqObj.inputAsset || '').trim().toUpperCase();
     const outputAsset = String(reqObj.outputAsset || '').trim().toUpperCase();
     if (!inputAsset || !outputAsset || inputAsset === outputAsset) return null;
+
+    const inChain = this._chainForAsset(inputAsset);
+    const hasInputVault =
+      DEFAULT_VAULT_INPUT_CHAINS.has(inChain) ||
+      Boolean(this.config?.vaultAccounts?.[inChain]) ||
+      Boolean(reqObj.vaultAddresses?.[inChain]) ||
+      reqObj.allowNonVaultInput === true;
+    if (reqObj.executionMode !== 'passthrough_upstream' && !hasInputVault) {
+      return null;
+    }
 
     let amountInBig;
     try {

@@ -24,7 +24,10 @@ const { isValidNearAccountId } = require('../chains/near');
 const { decodeClassicAddress, decodeStellarPublicKey } = require('../chains/tx-codecs');
 
 const ONE_HOUR_MS = 3600 * 1000;
-const SUPPORTED_CHAINS = ['BTC', 'LTC', 'XMR', 'ZEC', 'DASH', 'SOL', 'ALGO', 'NEAR', 'ADA', 'XRP', 'XAH', 'XLM'];
+const SUPPORTED_CHAINS = [
+  'BTC', 'LTC', 'XMR', 'ZEC', 'DASH', 'SOL', 'ALGO', 'NEAR', 'ADA', 'XRP', 'XAH', 'XLM',
+  'ETH', 'HBAR', 'XDC', 'XPR', 'DOGE', 'AVAX', 'CC', 'SUI', 'ATOM', 'DOT', 'FLR', 'NIGHT', 'VET', 'KAS', 'IOTA',
+];
 
 /**
  * Resolves an on-ledger asset code / mint / ASA ID / issuer to the canonical SuperDex
@@ -74,7 +77,7 @@ function buildRfqFillMemo(intentId) {
 function isValidChainAddress(chain, address) {
   const normChain = String(chain || '').toUpperCase();
   const addr = String(address || '').trim();
-  if (!addr || addr.length < 2 || addr.length > 130) return false;
+  if (!addr || addr.length < 2 || addr.length > 160) return false;
   try {
     if (normChain === 'BTC') {
       const dec = decodeSegwitBech32Address(addr);
@@ -115,13 +118,51 @@ function isValidChainAddress(chain, address) {
       decodeStellarPublicKey(addr);
       return true;
     }
+    if (normChain === 'ETH' || normChain === 'AVAX' || normChain === 'FLR' || normChain === 'VET') {
+      return /^0x[0-9a-fA-F]{40}$/.test(addr);
+    }
+    if (normChain === 'XDC') {
+      return /^(?:xdc|0x)[0-9a-fA-F]{40}$/.test(addr);
+    }
+    if (normChain === 'HBAR') {
+      return /^0\.0\.[1-9]\d{0,11}$/.test(addr) || /^0x[0-9a-fA-F]{40}$/.test(addr);
+    }
+    if (normChain === 'XPR') {
+      return /^[a-z1-5](?:[a-z1-5.]{0,10}[a-z1-5])?$/.test(addr) && !addr.includes('..');
+    }
+    if (normChain === 'DOGE') {
+      return /^[DA9][1-9A-HJ-NP-Za-km-z]{32,33}$/.test(addr);
+    }
+    if (normChain === 'CC') {
+      return /^[a-zA-Z0-9._-]{1,64}::[0-9a-fA-F]{64,72}$/.test(addr);
+    }
+    if (normChain === 'SUI') {
+      return /^0x[0-9a-fA-F]{64}$/.test(addr);
+    }
+    if (normChain === 'ATOM') {
+      return /^cosmos1[ac-hj-np-z02-9]{38,58}$/.test(addr);
+    }
+    if (normChain === 'DOT') {
+      return /^[15][1-9A-HJ-NP-Za-km-z]{45,47}$/.test(addr);
+    }
+    if (normChain === 'NIGHT') {
+      if (/^mn_[a-z0-9_-]{1,32}1[ac-hj-np-z02-9]{32,120}$/.test(addr)) return true;
+      rawAddressBytesFromCardanoBech32(addr);
+      return true;
+    }
+    if (normChain === 'KAS') {
+      return /^kaspa:[qp][ac-hj-np-z02-9]{58,64}$/.test(addr);
+    }
+    if (normChain === 'IOTA') {
+      return /^0x[0-9a-fA-F]{64}$/.test(addr) || /^iota1[ac-hj-np-z02-9]{58,64}$/.test(addr);
+    }
     return false;
   } catch {
     return false;
   }
 }
 
-const CASE_SENSITIVE_TXID_CHAINS = new Set(['SOL', 'ALGO', 'NEAR']);
+const CASE_SENSITIVE_TXID_CHAINS = new Set(['SOL', 'ALGO', 'NEAR', 'SUI']);
 
 function normalizeChainTxid(chain, txid) {
   const normChain = String(chain || '').toUpperCase();
@@ -148,15 +189,23 @@ function parseSuperDexMemo(memo) {
   }
 
   if (action === 'RFQ') {
-    if (parts.length < 6 || parts.length > 7) return null;
-    const [, , rawOutAsset, destChain, destAddr, minOutStr, ttlStr] = parts;
+    if (parts.length < 6) return null;
+    const rawOutAsset = parts[2];
+    const destChain = parts[3];
     const actMatch = /^([A-Z0-9_]{2,16})(\+ACT)?$/.exec(rawOutAsset);
     if (!actMatch) return null;
     const outAsset = actMatch[1];
     const activateXahAccount = Boolean(actMatch[2]);
     if (!SUPPORTED_CHAINS.includes(destChain)) return null;
     if (activateXahAccount && destChain !== 'XAH') return null;
-    if (!destAddr || destAddr.length < 2 || destAddr.length > 130) return null;
+    const addrSegments = destChain === 'CC' ? 3 : destChain === 'KAS' ? 2 : 1;
+    const minParts = 4 + addrSegments + 1;
+    const maxParts = 4 + addrSegments + 2;
+    if (parts.length < minParts || parts.length > maxParts) return null;
+    const destAddr = parts.slice(4, 4 + addrSegments).join(':');
+    const minOutStr = parts[4 + addrSegments];
+    const ttlStr = parts[4 + addrSegments + 1];
+    if (!destAddr || destAddr.length < 2 || destAddr.length > 160) return null;
     if (!/^\d+$/.test(minOutStr)) return null;
     const minOut = BigInt(minOutStr);
     if (minOut <= 0n) return null;
@@ -178,8 +227,9 @@ function parseSuperDexMemo(memo) {
   }
 
   if (action === 'SWAP') {
-    if (parts.length < 6 || parts.length > 7) return null;
-    const [, , rawOutOrPathWithFlag, destChain, destAddr, minOutStr, slicesStr] = parts;
+    if (parts.length < 6) return null;
+    const rawOutOrPathWithFlag = parts[2];
+    const destChain = parts[3];
     const activateXahAccount = rawOutOrPathWithFlag.endsWith('+ACT');
     const rawOutOrPath = activateXahAccount ? rawOutOrPathWithFlag.slice(0, -4) : rawOutOrPathWithFlag;
     let outAsset = null;
@@ -194,7 +244,14 @@ function parseSuperDexMemo(memo) {
     }
     if (!SUPPORTED_CHAINS.includes(destChain)) return null;
     if (activateXahAccount && destChain !== 'XAH') return null;
-    if (!destAddr || destAddr.length < 2 || destAddr.length > 130) return null;
+    const addrSegments = destChain === 'CC' ? 3 : destChain === 'KAS' ? 2 : 1;
+    const minParts = 4 + addrSegments + 1;
+    const maxParts = 4 + addrSegments + 2;
+    if (parts.length < minParts || parts.length > maxParts) return null;
+    const destAddr = parts.slice(4, 4 + addrSegments).join(':');
+    const minOutStr = parts[4 + addrSegments];
+    const slicesStr = parts[4 + addrSegments + 1];
+    if (!destAddr || destAddr.length < 2 || destAddr.length > 160) return null;
     if (!/^\d+$/.test(minOutStr)) return null;
     let slices = 1;
     if (slicesStr !== undefined) {

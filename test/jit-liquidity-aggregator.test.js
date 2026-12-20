@@ -5525,4 +5525,298 @@ describe('Universal 10-Chain / 16-Asset Zero-Prefund JIT Liquidity Aggregator', 
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('supports all 39 assets across 27 chains (contract, configs, icons, aliases, colon-safe KAS/CC memos, 18-dec pricing & 1,482 aggregator pairs)', () => {
+    const vm = require('vm');
+    const { DEFAULT_ASSETS, priceFromHumanDecimal, parsePair } = require('../src/core/amounts');
+    const {
+      SUPPORTED_CHAINS: VAULT_CHAINS,
+      isValidChainAddress: isValidVaultAddr,
+      parseSuperDexMemo,
+    } = require('../src/core/vaults');
+    const client = require('../sdk/superdex-client');
+    const browserAgg = require('../sdk/aggregator-browser');
+    const mainnetCfg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config', 'superdex.config.mainnet.json'), 'utf8'));
+    const exampleCfg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config', 'superdex.config.example.json'), 'utf8'));
+
+    const NEW_21 = [
+      'ETH', 'QNT', 'LINK', 'ONDO', 'WLFI', 'HBAR', 'XDC', 'SHX', 'ZBCN', 'XPR',
+      'DOGE', 'AVAX', 'CC', 'SUI', 'ATOM', 'DOT', 'FLR', 'NIGHT', 'VET', 'KAS', 'IOTA',
+    ];
+    const ALL_39 = Object.keys(DEFAULT_ASSETS);
+    assert.equal(ALL_39.length, 39);
+    assert.equal(VAULT_CHAINS.length, 27);
+    assert.equal(client.SUPPORTED_CHAINS.length, 27);
+
+    // Load web/icons.js in a lightweight window sandbox and verify all 39 icons are non-fallback SVGs
+    const iconSandbox = { window: {} };
+    vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'web', 'icons.js'), 'utf8'), iconSandbox);
+    const Icons = iconSandbox.window.SuperDexIcons;
+    const fallbackSvg = Icons.getAssetSvg('__UNKNOWN_SYM__', 28);
+
+    for (const sym of NEW_21) {
+      assert.ok(DEFAULT_ASSETS[sym], `DEFAULT_ASSETS missing ${sym}`);
+      assert.ok(mainnetCfg.assets[sym], `mainnet config missing ${sym}`);
+      assert.ok(exampleCfg.assets[sym], `example config missing ${sym}`);
+      assert.equal(mainnetCfg.assets[sym].decimals, DEFAULT_ASSETS[sym].decimals);
+      assert.equal(mainnetCfg.assets[sym].chain, DEFAULT_ASSETS[sym].chain);
+      assert.ok(client.SUPERDEX_COMPLIANT_CATALOG[sym], `SDK catalog missing ${sym}`);
+      assert.ok(mainnetCfg.confirmations[DEFAULT_ASSETS[sym].chain], `confirmations missing ${DEFAULT_ASSETS[sym].chain}`);
+      const svg = Icons.getAssetSvg(sym, 28);
+      assert.ok(svg.startsWith('<svg') && svg !== fallbackSvg, `Expected dedicated official SVG for ${sym}`);
+      assert.ok(Icons.CHAIN_NAMES[DEFAULT_ASSETS[sym].chain], `CHAIN_NAMES missing ${DEFAULT_ASSETS[sym].chain}`);
+    }
+
+    // Verify requested search aliases (zbec -> ZBCN, wfi -> WLFI, canton -> CC, midnight -> NIGHT, proton -> XPR)
+    assert.ok(client.SUPERDEX_COMPLIANT_CATALOG.ZBCN.aliases.includes('zbec'));
+    assert.ok(client.SUPERDEX_COMPLIANT_CATALOG.WLFI.aliases.includes('wfi'));
+    assert.ok(client.SUPERDEX_COMPLIANT_CATALOG.CC.aliases.includes('canton'));
+    assert.ok(client.SUPERDEX_COMPLIANT_CATALOG.NIGHT.aliases.includes('midnight'));
+    assert.ok(client.SUPERDEX_COMPLIANT_CATALOG.XPR.aliases.includes('proton'));
+    assert.ok(client.SUPERDEX_COMPLIANT_CATALOG.ONDO.aliases.includes('ondo finance'));
+
+    // Verify 15 new chain addresses validate consistently in contract & SDK and build clean L1 URIs
+    const validSamples = {
+      ETH: '0x71C7656EC7ab88b098defB751B7401B5f6d8976F',
+      HBAR: '0.0.1000001',
+      XDC: 'xdc71C7656EC7ab88b098defB751B7401B5f6d8976F',
+      XPR: 'traderacct',
+      DOGE: 'D8vFz4p1L37jdg47HXKtSujChhP9f3doTK',
+      AVAX: '0x71C7656EC7ab88b098defB751B7401B5f6d8976F',
+      CC: 'trader::12209876543210fedcba9876543210fedcba9876543210fedcba9876543210fedcba',
+      SUI: '0x71c7656ec7ab88b098defb751b7401b5f6d8976f71c7656ec7ab88b098defb75',
+      ATOM: 'cosmos1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqnrql8a',
+      DOT: '15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5',
+      FLR: '0x71C7656EC7ab88b098defB751B7401B5f6d8976F',
+      NIGHT: 'mn_addr1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0ac2de',
+      VET: '0x71C7656EC7ab88b098defB751B7401B5f6d8976F',
+      KAS: 'kaspa:qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqkx9awp4e',
+      IOTA: '0x71c7656ec7ab88b098defb751b7401b5f6d8976f71c7656ec7ab88b098defb76',
+    };
+    for (const [chain, addr] of Object.entries(validSamples)) {
+      assert.equal(isValidVaultAddr(chain, addr), true, `vaults.isValidChainAddress failed for ${chain}`);
+      assert.equal(client.isValidChainAddress(chain, addr), true, `sdk.isValidChainAddress failed for ${chain}`);
+      assert.equal(isValidVaultAddr(chain, 'INVALID_ADDR!!'), false, `vaults accepted invalid ${chain}`);
+      assert.equal(client.isValidChainAddress(chain, 'INVALID_ADDR!!'), false, `sdk accepted invalid ${chain}`);
+      const uriRes = client.buildL1DepositUri({
+        chain,
+        vaultAddress: addr,
+        amountDecimal: '12.5',
+        memo: 'SDEX1:CREDIT:trader1',
+      });
+      assert.equal(uriRes.chain, chain);
+      assert.ok(uriRes.uri.length > 10);
+      if (chain === 'KAS') {
+        assert.equal(uriRes.uri.startsWith('kaspa:kaspa:'), false, 'KAS URI must not double-prefix kaspa:');
+      }
+    }
+    // ERC-20 EIP-681 transfer URI includes contract address for QNT/LINK/ONDO/WLFI
+    const wlfiUri = client.buildL1DepositUri({
+      chain: 'ETH',
+      vaultAddress: validSamples.ETH,
+      amountDecimal: '100',
+      assetConfig: client.SUPERDEX_COMPLIANT_CATALOG.WLFI,
+    });
+    assert.ok(wlfiUri.uri.includes('0xdA5e1988097297dCdc1f90D4dFE7909e847CBeF6'));
+
+    // Colon-bearing KAS (1 colon) & CC (2 colons) memos round-trip cleanly through parseSuperDexMemo
+    const kasRfqMemo = client.buildRfqMemo({ outputAsset: 'KAS', destChain: 'KAS', destAddr: validSamples.KAS, minOutAtomic: '500000000', ttlRounds: 200 });
+    const kasParsed = parseSuperDexMemo(kasRfqMemo);
+    assert.equal(kasParsed?.action, 'RFQ');
+    assert.equal(kasParsed?.destChain, 'KAS');
+    assert.equal(kasParsed?.destAddr, validSamples.KAS);
+    assert.equal(kasParsed?.minOut, 500000000n);
+    assert.equal(kasParsed?.ttlRounds, 200);
+
+    const ccSwapMemo = client.buildSwapMemo({ outputAsset: 'CC', destChain: 'CC', destAddr: validSamples.CC, minOutAtomic: '10000000000', slices: 4 });
+    const ccParsed = parseSuperDexMemo(ccSwapMemo);
+    assert.equal(ccParsed?.action, 'SWAP');
+    assert.equal(ccParsed?.destChain, 'CC');
+    assert.equal(ccParsed?.destAddr, validSamples.CC);
+    assert.equal(ccParsed?.minOut, 10000000000n);
+    assert.equal(ccParsed?.slices, 4);
+
+    // Every configured pair in mainnet config produces strictly positive priceScaled (no 18-decimal truncation!)
+    const usdPrices = {
+      BTC: 45684.38, LTC: 42.13, XMR: 360.89, ZEC: 679.17, DASH: 29.21, SOL: 57.72, ALGO: 0.1048,
+      NEAR: 2.34, ADA: 0.1304, XRP: 0.7703, XAH: 0.0318, XLM: 0.1177, EVR: 0.1368, RLUSD: 1.0,
+      USDC_SOL: 1.0, EURC_SOL: 1.067, USDC_XLM: 1.0, USDC_ALGO: 1.0,
+      ETH: 1546.15, QNT: 123.50, LINK: 7.952, ONDO: 0.1945, WLFI: 0.00684, HBAR: 0.04741,
+      XDC: 0.02452, SHX: 0.002826, ZBCN: 0.00148, XPR: 0.001329, DOGE: 0.04939, AVAX: 6.02,
+      CC: 0.07625, SUI: 0.5921, ATOM: 0.9548, DOT: 0.5863, FLR: 0.00417, NIGHT: 0.04099,
+      VET: 0.004572, KAS: 0.02133, IOTA: 0.0244,
+    };
+    assert.equal(mainnetCfg.pairs.length, 71);
+    for (const pair of mainnetCfg.pairs) {
+      const { baseAsset, quoteAsset } = parsePair(pair);
+      const mid = usdPrices[baseAsset] / usdPrices[quoteAsset];
+      const prec = mid >= 10 ? 4 : (mid >= 0.01 ? 6 : (mid >= 0.0001 ? 9 : 11));
+      const pScaled = priceFromHumanDecimal(mid.toFixed(prec), DEFAULT_ASSETS[baseAsset].decimals, DEFAULT_ASSETS[quoteAsset].decimals);
+      assert.ok(pScaled > 0n, `priceScaled truncated to 0n on pair ${pair}`);
+    }
+
+    // All 39 * 38 = 1,482 directed cross-chain pairs route cleanly in browser aggregator
+    let routedCount = 0;
+    for (const inA of ALL_39) {
+      for (const outA of ALL_39) {
+        if (inA === outA) continue;
+        const dec = DEFAULT_ASSETS[inA].decimals;
+        const amtIn = 100n * (10n ** BigInt(dec));
+        const res = browserAgg.quoteDeterministicMatrix({
+          inputAsset: inA,
+          outputAsset: outA,
+          amountInAtomic: amtIn,
+          getUsdPrice: (s) => usdPrices[s],
+        });
+        assert.equal(res.ok, true, `Browser aggregator failed to route ${inA} -> ${outA}`);
+        assert.ok(res.best.netSolverOutAtomic > 0n, `Zero output on ${inA} -> ${outA}`);
+        routedCount += 1;
+      }
+    }
+    assert.equal(routedCount, 39 * 38);
+  });
+
+  it('prices all 39 assets via Kraken/Bitrue/Gate/CoinGecko and routes new $0-float pass-through rails (ZBCN Jupiter, SHX SDEX, ETH/LINK/DOGE/AVAX/SUI/ATOM 1Click & THORChain)', async () => {
+    const {
+      fetchLiveUsdPricesDaemon,
+      quoteDirectPassthroughFromDaemon,
+    } = require('../deploy/sashimono-web-daemon');
+    const { PublicSpotOrderbookVenue } = require('../sdk/keeper');
+    const { SolverQuoteResponder } = require('../sdk/solver-federation');
+    const client = require('../sdk/superdex-client');
+
+    // 1. Live price daemon test across all 39/39 assets (Kraken + Bitrue EVR/XAH/IOTA + Gate XPR)
+    const kraken31 = {
+      XXBTZUSD: { c: ['45684.38'], o: '45000', v: ['10', '100'], p: ['45500', '45500'] },
+      XLTCZUSD: { c: ['42.13'], o: '41', v: ['10', '100'], p: ['42', '42'] },
+      XXMRZUSD: { c: ['360.89'], o: '355', v: ['10', '100'], p: ['360', '360'] },
+      XZECZUSD: { c: ['679.17'], o: '660', v: ['10', '100'], p: ['670', '670'] },
+      DASHUSD:  { c: ['29.21'], o: '28', v: ['10', '100'], p: ['29', '29'] },
+      SOLUSD:   { c: ['57.72'], o: '56', v: ['10', '100'], p: ['57', '57'] },
+      ALGOUSD:  { c: ['0.1048'], o: '0.10', v: ['10', '100'], p: ['0.10', '0.10'] },
+      NEARUSD:  { c: ['2.34'], o: '2.2', v: ['10', '100'], p: ['2.3', '2.3'] },
+      ADAUSD:   { c: ['0.1304'], o: '0.12', v: ['10', '100'], p: ['0.13', '0.13'] },
+      XXRPZUSD: { c: ['0.7703'], o: '0.75', v: ['10', '100'], p: ['0.76', '0.76'] },
+      XXLMZUSD: { c: ['0.1177'], o: '0.11', v: ['10', '100'], p: ['0.115', '0.115'] },
+      EURCUSD:  { c: ['1.067'], o: '1.06', v: ['10', '100'], p: ['1.065', '1.065'] },
+      XETHZUSD: { c: ['1546.15'], o: '1500', v: ['10', '100'], p: ['1530', '1530'] },
+      QNTUSD:   { c: ['123.50'], o: '120', v: ['10', '100'], p: ['122', '122'] },
+      LINKUSD:  { c: ['7.952'], o: '7.8', v: ['10', '100'], p: ['7.9', '7.9'] },
+      HBARUSD:  { c: ['0.04741'], o: '0.046', v: ['10', '100'], p: ['0.047', '0.047'] },
+      XDCUSD:   { c: ['0.02452'], o: '0.024', v: ['10', '100'], p: ['0.024', '0.024'] },
+      SHXUSD:   { c: ['0.002826'], o: '0.0027', v: ['10', '100'], p: ['0.0028', '0.0028'] },
+      ZBCNUSD:  { c: ['0.00148'], o: '0.0014', v: ['10', '100'], p: ['0.00145', '0.00145'] },
+      XDGUSD:   { c: ['0.04939'], o: '0.048', v: ['10', '100'], p: ['0.049', '0.049'] },
+      AVAXUSD:  { c: ['6.02'], o: '5.9', v: ['10', '100'], p: ['6.0', '6.0'] },
+      CCUSD:    { c: ['0.07625'], o: '0.075', v: ['10', '100'], p: ['0.076', '0.076'] },
+      SUIUSD:   { c: ['0.5921'], o: '0.58', v: ['10', '100'], p: ['0.59', '0.59'] },
+      ONDOUSD:  { c: ['0.1945'], o: '0.19', v: ['10', '100'], p: ['0.192', '0.192'] },
+      ATOMUSD:  { c: ['0.9548'], o: '0.94', v: ['10', '100'], p: ['0.95', '0.95'] },
+      DOTUSD:   { c: ['0.5863'], o: '0.57', v: ['10', '100'], p: ['0.58', '0.58'] },
+      FLRUSD:   { c: ['0.00417'], o: '0.004', v: ['10', '100'], p: ['0.0041', '0.0041'] },
+      NIGHTUSD: { c: ['0.04099'], o: '0.04', v: ['10', '100'], p: ['0.0405', '0.0405'] },
+      VETUSD:   { c: ['0.004572'], o: '0.0044', v: ['10', '100'], p: ['0.0045', '0.0045'] },
+      KASUSD:   { c: ['0.02133'], o: '0.020', v: ['10', '100'], p: ['0.021', '0.021'] },
+      WLFIUSD:  { c: ['0.00684'], o: '0.0065', v: ['10', '100'], p: ['0.0067', '0.0067'] },
+    };
+    const mockPriceHttp = async (url) => {
+      if (url.includes('api.kraken.com/0/public/Ticker')) {
+        return { statusCode: 200, headers: {}, text: JSON.stringify({ error: [], result: kraken31 }) };
+      }
+      if (url.includes('symbol=EVRUSDT')) {
+        return { statusCode: 200, headers: {}, text: JSON.stringify([{ lastPrice: '0.1368', priceChangePercent: '2.1', quoteVolume: '8500' }]) };
+      }
+      if (url.includes('symbol=XAHUSDT')) {
+        return { statusCode: 200, headers: {}, text: JSON.stringify([{ lastPrice: '0.0318', priceChangePercent: '1.4', quoteVolume: '14000' }]) };
+      }
+      if (url.includes('symbol=IOTAUSDT')) {
+        return { statusCode: 200, headers: {}, text: JSON.stringify([{ lastPrice: '0.0244', priceChangePercent: '3.2', quoteVolume: '92000' }]) };
+      }
+      if (url.includes('api.gateio.ws/api/v4/spot/tickers?currency_pair=XPR_USDT')) {
+        return { statusCode: 200, headers: {}, text: JSON.stringify([{ currency_pair: 'XPR_USDT', last: '0.001329', change_percentage: '4.5', quote_volume: '65000' }]) };
+      }
+      return { statusCode: 503, headers: {}, text: '{}' };
+    };
+    const pxRes = await fetchLiveUsdPricesDaemon({ httpClient: mockPriceHttp });
+    assert.equal(pxRes.ok, true);
+    assert.equal(pxRes.prices.IOTA, 0.0244);
+    assert.equal(pxRes.sources.IOTA, 'bitrue');
+    assert.equal(pxRes.prices.XPR, 0.001329);
+    assert.equal(pxRes.sources.XPR, 'gateio');
+    assert.equal(pxRes.prices.WLFI, 0.00684);
+    assert.equal(pxRes.prices.ZBCN, 0.00148);
+    assert.equal(pxRes.prices.CC, 0.07625);
+    assert.equal(pxRes.prices.NIGHT, 0.04099);
+    assert.ok(Object.keys(pxRes.prices).length >= 39, `Expected >= 39 live prices, got ${Object.keys(pxRes.prices).length}`);
+
+    // 2. Direct $0-float pass-through quoting on new rails
+    const mockPassHttp = async (url, opts) => {
+      if (url.includes('/quote?inputMint=ZBCNpuD7YMXzTHB2fhGkGi78MNsHGLRXUhRewNRm9RU')) {
+        return { statusCode: 200, headers: {}, text: JSON.stringify({ outAmount: '25000000' }) };
+      }
+      if (url.includes('/paths/strict-send') && url.includes('source_asset_code=SHX')) {
+        return { statusCode: 200, headers: {}, text: JSON.stringify({ _embedded: { records: [{ destination_amount: '24.5000000' }] } }) };
+      }
+      if (url.includes('/v0/quote') && opts?.method === 'POST') {
+        const body = JSON.parse(opts.body);
+        assert.equal(body.originAsset, 'nep141:eth.omft.near');
+        assert.equal(body.destinationAsset, 'nep141:sui.omft.near');
+        return { statusCode: 200, headers: {}, text: JSON.stringify({ quote: { amountOut: '2580000000000', minAmountOut: '2550000000000' } }) };
+      }
+      if (url.includes('/thorchain/quote/swap') && url.includes('from_asset=AVAX.AVAX') && url.includes('to_asset=GAIA.ATOM')) {
+        return { statusCode: 200, headers: {}, text: JSON.stringify({ expected_amount_out: '620000000', dust_threshold: '10000', expiry: Math.floor(Date.now() / 1000) + 600 }) };
+      }
+      return { statusCode: 404, headers: {}, text: '{}' };
+    };
+
+    const zbcnQ = await quoteDirectPassthroughFromDaemon({ inputAsset: 'ZBCN', outputAsset: 'SOL', amountInAtomic: '1000000000', httpClient: mockPassHttp });
+    assert.equal(zbcnQ.ok, true);
+    assert.equal(zbcnQ.best.venue, 'solana_jupiter');
+    assert.equal(zbcnQ.best.executionMode, 'native_l1_dex');
+
+    const shxQ = await quoteDirectPassthroughFromDaemon({ inputAsset: 'SHX', outputAsset: 'XLM', amountInAtomic: '10000000000', httpClient: mockPassHttp });
+    assert.equal(shxQ.ok, true);
+    assert.equal(shxQ.best.venue, 'stellar_sdex');
+    assert.equal(shxQ.best.guaranteedOutAtomic, 245000000n);
+
+    const ethSuiQ = await quoteDirectPassthroughFromDaemon({ inputAsset: 'ETH', outputAsset: 'SUI', amountInAtomic: '1000000000000000000', httpClient: mockPassHttp });
+    assert.equal(ethSuiQ.ok, true);
+    assert.equal(ethSuiQ.best.venue, 'near_intents_1click');
+    assert.equal(ethSuiQ.best.guaranteedOutAtomic, 2550000000000n);
+
+    const avaxAtomQ = await quoteDirectPassthroughFromDaemon({ inputAsset: 'AVAX', outputAsset: 'ATOM', amountInAtomic: '1000000000000000000', httpClient: mockPassHttp });
+    assert.equal(avaxAtomQ.ok, true);
+    assert.equal(avaxAtomQ.best.venue, 'thorchain_maya');
+    assert.equal(avaxAtomQ.best.guaranteedOutAtomic, 6200000n); // 6.20 ATOM (6 decimals) scaled cleanly from 1e8 THOR units
+
+    // 3. PublicSpotOrderbookVenue walks Gate.io L2 depth for XPR -> USDC_SOL
+    const gateSpot = new PublicSpotOrderbookVenue({
+      httpTransport: async (url) => {
+        if (url.includes('order_book?currency_pair=XPR_USDT')) {
+          return { bids: [['0.00133', '500000']], asks: [['0.00134', '500000']] };
+        }
+        throw new Error(`unexpected url ${url}`);
+      },
+    });
+    const xprSpotQ = await gateSpot.quoteAssetPair({ inputAsset: 'XPR', outputAsset: 'USDC_SOL', amountInAtomic: 10000_0000n });
+    assert.equal(xprSpotQ.ok, true);
+    assert.ok(xprSpotQ.amountOutAtomic > 13_000_000n);
+
+    // 4. SolverQuoteResponder refuses rfq_vault quote for $0-vault input chain (DOGE) while allowing vaulted input (EVR)
+    const solverId = client.generateTraderIdentity();
+    const responder = new SolverQuoteResponder({
+      secretKeyHex: solverId.secretKeyHex,
+      requireSpendableInventory: false,
+      router: {
+        quoteBestRoute: async ({ inputAsset, outputAsset }) => ({
+          ok: true,
+          best: { venue: 'kraken_public_spot', route: [inputAsset, outputAsset], amountOutAtomic: '500000000', netSolverOutAtomic: '495000000' },
+        }),
+      },
+    });
+    const refusedDogeVault = await responder.quoteAndSignRequest({ inputAsset: 'DOGE', outputAsset: 'XMR', amountInAtomic: '10000000000' });
+    assert.equal(refusedDogeVault, null);
+    const allowedEvrOut = await responder.quoteAndSignRequest({ inputAsset: 'EVR', outputAsset: 'DOGE', amountInAtomic: '100000000' });
+    assert.ok(allowedEvrOut && allowedEvrOut.signatureHex);
+  });
 });
