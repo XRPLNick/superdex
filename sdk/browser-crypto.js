@@ -8,7 +8,7 @@
  * transactions natively in browser RAM with zero Node built-ins.
  */
 
-const { sha256, sha512 } = require('@noble/hashes/sha2.js');
+const { sha256, sha512, sha512_256 } = require('@noble/hashes/sha2.js');
 const { ripemd160 } = require('@noble/hashes/legacy.js');
 const { hmac } = require('@noble/hashes/hmac.js');
 const { Buffer: BrowserBuf } = require('./browser-buffer');
@@ -17,6 +17,7 @@ function resolveHashFn(algo) {
   const name = String(algo || '').toLowerCase().replace(/[^a-z0-9]/g, '');
   if (name === 'sha256') return sha256;
   if (name === 'sha512') return sha512;
+  if (name === 'sha512256') return sha512_256;
   if (name === 'ripemd160' || name === 'rmd160') return ripemd160;
   throw new Error(`Unsupported browser crypto hash algorithm: ${algo}`);
 }

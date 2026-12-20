@@ -1,7 +1,24 @@
 (() => {
   'use strict';
 
-  const { amounts, amm, orderbook, matcher, client, aggregator, txCodecs, monero, qr } = window.SuperDexSDK;
+  const {
+    amounts,
+    amm,
+    orderbook,
+    matcher,
+    client,
+    aggregator,
+    txCodecs,
+    solana,
+    algorand,
+    cardano,
+    evm,
+    cosmos,
+    suiIota,
+    zcashDash,
+    monero,
+    qr,
+  } = window.SuperDexSDK;
   const Icons = window.SuperDexIcons;
 
   // -------------------------------------------------------------------------
@@ -2037,6 +2054,7 @@
     liveQuoteState.loading = true;
     liveQuoteState.executable = false;
     liveQuoteState.solverQuote = null;
+    liveQuoteState.allSolverQuotes = [];
     liveQuoteState.solverVerification = null;
     liveQuoteState.liveMarketQuote = null;
     liveQuoteState.solverQuotesCount = 0;
@@ -2054,7 +2072,7 @@
           amountInAtomic: amtInStr,
           activateXahAccount: Boolean(wantActivateXah && toAsset === 'EVR'),
           slippageBps,
-          timeoutMs: 1400,
+          timeoutMs: 3800,
         }),
       });
       if (mySeq !== liveQuoteState.seq) return null;
@@ -2079,15 +2097,43 @@
             liveQuoteState.solverQuote = data.bestSolverQuote;
             liveQuoteState.solverVerification = ver;
             liveQuoteState.error = null;
+            const verifiedAll = [];
+            for (const qItem of Array.isArray(data.allSolverQuotes) ? data.allSolverQuotes : [data.bestSolverQuote]) {
+              const vItem = verifySolverQuoteInRam(qItem, {
+                fromAsset,
+                toAsset,
+                amtInStr,
+                wantActivateXah,
+                minRemainingTtlMs: 1000,
+              });
+              if (vItem.ok) {
+                verifiedAll.push({
+                  ok: true,
+                  venue: qItem.venue,
+                  subVenue: qItem.subVenue || null,
+                  executionMode: qItem.executionMode || 'rfq_vault',
+                  amountOutAtomic: BigInt(qItem.guaranteedOutAtomic),
+                  netSolverOutAtomic: BigInt(qItem.guaranteedOutAtomic),
+                  route: Array.isArray(qItem.route) ? qItem.route : [fromAsset, toAsset],
+                  hopsCount: Number(qItem.hopCount || Math.max(1, (Array.isArray(qItem.route) ? qItem.route.length : 2) - 1)),
+                  legs: Array.isArray(qItem.legs) ? qItem.legs : [],
+                  chainedMultiHop: Boolean(qItem.chainedMultiHop),
+                  solverQuote: qItem,
+                });
+              }
+            }
+            liveQuoteState.allSolverQuotes = verifiedAll;
           } else {
             liveQuoteState.executable = false;
             liveQuoteState.solverQuote = null;
+            liveQuoteState.allSolverQuotes = [];
             liveQuoteState.solverVerification = ver;
             liveQuoteState.error = `Solver quote rejected (${ver.error})`;
           }
         } else {
           liveQuoteState.executable = false;
           liveQuoteState.solverQuote = null;
+          liveQuoteState.allSolverQuotes = [];
           liveQuoteState.error = data?.reason || 'no_active_solver_quote';
         }
         renderSwapPanel();
@@ -2149,6 +2195,7 @@
     liveQuoteState.loading = true;
     liveQuoteState.executable = false;
     liveQuoteState.solverQuote = null;
+    liveQuoteState.allSolverQuotes = [];
     liveQuoteState.solverVerification = null;
     liveQuoteState.liveMarketQuote = null;
     liveQuoteState.error = null;
@@ -2180,18 +2227,30 @@
 
   function executionQuoteBadgeText(sq, remSec) {
     const mode = sq?.executionMode || 'rfq_vault';
+    const hops = Number(sq?.hopCount || Math.max(1, (Array.isArray(sq?.route) ? sq.route.length : 2) - 1));
     if (mode === 'native_l1_dex') return `Atomic L1 DEX Quote · ${remSec}s`;
-    if (mode === 'passthrough_upstream') return `0-Float Direct Quote · ${remSec}s`;
-    return `Executable Solver Quote · ${remSec}s`;
+    if (mode === 'multihop_auto_relay') return `Auto ${hops}-Hop Relay · ${remSec}s`;
+    if (mode === 'passthrough_upstream') {
+      return sq?.chainedMultiHop || hops > 1
+        ? `0-Float ${hops}-Hop Direct · ${remSec}s`
+        : `0-Float Direct Quote · ${remSec}s`;
+    }
+    return hops > 1 ? `Solver ${hops}-Hop Quote · ${remSec}s` : `Executable Solver Quote · ${remSec}s`;
   }
 
   function canSignCheckoutInBrowser(ck) {
     if (!ck) return false;
     const mode = ck.executionMode || ck.solverQuote?.executionMode || 'rfq_vault';
-    if (mode === 'passthrough_upstream' && !ck.passthroughAllocated) return false;
-    if (mode === 'native_l1_dex' && ck.fromMeta?.chain === 'SOL' && window.solana && typeof window.solana.connect === 'function') {
-      return true;
-    }
+    const venue = String(ck.solverQuote?.venue || '');
+    const chain = ck.fromMeta?.chain || '';
+    const hasContractExec = ((venue === 'lifi_crosschain' || venue.startsWith('lifi_crosschain+')) && Boolean(ck.solverQuote?.lifiTransactionRequest)) ||
+      ((venue === 'skip_go' || venue.startsWith('skip_go+')) && Boolean(ck.solverQuote?.skipRoute)) ||
+      (venue.startsWith('evm_dex_aggregator+') && Boolean(ck.solverQuote?.dexQuote && ck.solverQuote?.chainedDestAddr));
+    if (mode === 'passthrough_upstream' && !ck.passthroughAllocated && !hasContractExec) return false;
+    if (chain === 'SOL' && window.solana && typeof window.solana.connect === 'function') return true;
+    if (['ETH', 'AVAX', 'FLR', 'XDC', 'HBAR'].includes(chain) && window.ethereum && typeof window.ethereum.request === 'function') return true;
+    if (chain === 'ATOM' && window.keplr && typeof window.keplr.enable === 'function') return true;
+    if (chain === 'XLM' && window.freighterApi && typeof window.freighterApi.signTransaction === 'function') return true;
     return Boolean(loadedLocalSigner);
   }
 
@@ -2201,9 +2260,14 @@
     const expired = remSec <= 0;
     const warning = !expired && remSec <= 10;
     const mode = ck.executionMode || ck.solverQuote.executionMode || 'rfq_vault';
+    const hops = Number(ck.solverQuote.hopCount || Math.max(1, (Array.isArray(ck.solverQuote.route) ? ck.solverQuote.route.length : 2) - 1));
     const modeTitle = mode === 'native_l1_dex'
       ? 'ATOMIC L1 NATIVE DEX QUOTE'
-      : (mode === 'passthrough_upstream' ? '0-FLOAT DIRECT INTENT QUOTE' : 'EXECUTABLE SOLVER QUOTE');
+      : (mode === 'multihop_auto_relay'
+        ? `AUTO ${hops}-HOP RELAY QUOTE`
+        : (mode === 'passthrough_upstream'
+          ? (ck.solverQuote.chainedMultiHop || hops > 1 ? `0-FLOAT ${hops}-HOP CHAINED QUOTE` : '0-FLOAT DIRECT INTENT QUOTE')
+          : 'EXECUTABLE SOLVER QUOTE'));
 
     el.l1CheckoutQuoteLock.classList.toggle('is-expired', expired);
     if (el.l1QuoteTtlPill) {
@@ -2288,16 +2352,25 @@
         const netOut = BigInt(sq.guaranteedOutAtomic);
         const minOut = (netOut * BigInt(10000 - slippageBps)) / 10000n;
         const route = Array.isArray(sq.route) && sq.route.length >= 2 ? sq.route : [fromAsset, toAsset];
+        const hopsCount = Number(sq.hopCount || Math.max(1, route.length - 1));
         const venueLabel = execMode === 'native_l1_dex'
           ? `Direct Atomic L1 DEX (${sq.venue || 'native_dex'})`
-          : (execMode === 'passthrough_upstream'
-            ? `0-Float Direct Pass-Through (${sq.venue || 'upstream'})`
-            : `Verified Solver ${sq.solverId.slice(0, 11)}… (${sq.venue || 'direct_l1_solver'})`);
+          : (execMode === 'multihop_auto_relay'
+            ? `Auto ${hopsCount}-Hop Relay (${route.map(tickerOf).join(' → ')})`
+            : (execMode === 'passthrough_upstream'
+              ? (sq.chainedMultiHop || hopsCount > 1
+                ? `0-Float ${hopsCount}-Hop Direct (${sq.venue || 'chained'})`
+                : `0-Float Direct Pass-Through (${sq.venue || 'upstream'})`)
+              : `Verified Solver ${sq.solverId.slice(0, 11)}… (${sq.venue || 'direct_l1_solver'})`));
         const shortVenueLabel = execMode === 'native_l1_dex'
-          ? `Atomic ${sq.venue || 'L1 DEX'}`
-          : (execMode === 'passthrough_upstream'
-            ? `Direct ${sq.venue === 'near_intents_1click' ? '1Click' : (sq.venue === 'thorchain_maya' ? 'THORChain' : (sq.venue || 'Rail'))}`
-            : `Solver ${sq.solverId.slice(5, 11)}`);
+          ? `Atomic ${sq.subVenue || sq.venue || 'L1 DEX'}`
+          : (execMode === 'multihop_auto_relay'
+            ? `Auto ${hopsCount}-Hop`
+            : (execMode === 'passthrough_upstream'
+              ? (sq.chainedMultiHop || hopsCount > 1
+                ? `Direct ${hopsCount}-Hop`
+                : `Direct ${sq.venue === 'near_intents_1click' ? '1Click' : (sq.venue === 'thorchain_maya' ? 'THORChain' : (sq.venue === 'lifi_crosschain' ? `LI.FI (${sq.bridgeTool || 'Bridge'})` : (sq.venue === 'skip_go' ? 'Skip Go IBC' : (sq.venue || 'Rail'))))}`)
+              : `Solver ${sq.solverId.slice(5, 11)}`));
         return {
           ok: true,
           isJitRfq: true,
@@ -2318,9 +2391,10 @@
           clobOut: 0n,
           ammOut: 0n,
           route,
-          hopsCount: Math.max(1, route.length - 1),
-          legs: [],
-          candidates: [],
+          hopsCount,
+          legs: Array.isArray(sq.legs) ? sq.legs : [],
+          chainedMultiHop: Boolean(sq.chainedMultiHop),
+          candidates: Array.isArray(liveQuoteState.allSolverQuotes) ? liveQuoteState.allSolverQuotes : [],
           effectiveFeeBps: 25,
           xahActivationBundle: liveQuoteState.liveMarketQuote?.xahActivationBundle || null,
           slices: 1,
@@ -3369,7 +3443,11 @@
         el.btnExecuteSwap.disabled = false;
         el.btnCtaLabel.textContent = execMode === 'native_l1_dex'
           ? 'Approve Atomic L1 Swap'
-          : (execMode === 'passthrough_upstream' ? 'Approve 0-Float Direct Swap' : 'Approve Executable Swap');
+          : (execMode === 'multihop_auto_relay'
+            ? `Approve ${quote.hopsCount || 2}-Hop Auto Swap`
+            : (execMode === 'passthrough_upstream'
+              ? (quote.chainedMultiHop ? `Approve ${quote.hopsCount || 2}-Hop Direct Swap` : 'Approve 0-Float Direct Swap')
+              : 'Approve Executable Swap'));
       } else if (currentMode === 'live') {
         el.quoteDeltaPill.textContent = quote.quoteLoading
           ? 'Requesting Solver Quote...'
@@ -6457,30 +6535,120 @@
     return signerObj[low]?.address || signerObj[up]?.address || signerObj[low]?.account || signerObj[up]?.account || null;
   }
 
+  function deriveRelayWalletForChain(chain) {
+    const c = String(chain || '').trim().toUpperCase();
+    const low = c.toLowerCase();
+    if (loadedLocalSigner && (loadedLocalSigner[low] || loadedLocalSigner[c])) {
+      const w = loadedLocalSigner[low] || loadedLocalSigner[c];
+      if (w?.address || w?.account) return { ...w, address: w.address || w.account, fromLoadedSigner: true };
+    }
+    if (!traderIdentity?.secretKeyHex || typeof client.deriveDeterministicRelayKeyHex !== 'function') return null;
+    try {
+      const privHex = client.deriveDeterministicRelayKeyHex(traderIdentity.secretKeyHex, c);
+      const privBytes = client.hexToBytes(privHex);
+      if (['ETH', 'AVAX', 'FLR', 'XDC', 'HBAR', 'VET'].includes(c) && evm?.deriveEvmWalletFromPrivKey) {
+        const w = evm.deriveEvmWalletFromPrivKey(privBytes);
+        return { address: c === 'XDC' ? w.xdcAddress : w.address, privKeyHex: privHex, ephemeral: true };
+      }
+      if ((c === 'XRP' || c === 'XAH') && txCodecs?.encodeXrplEd25519Seed && txCodecs?.deriveXrplKeypairFromSecret) {
+        const seed = txCodecs.encodeXrplEd25519Seed(privBytes.slice(0, 16));
+        const kp = txCodecs.deriveXrplKeypairFromSecret(seed);
+        return { address: kp.account, seed, privKeyHex: privHex, ephemeral: true };
+      }
+      if (c === 'XLM' && txCodecs?.encodeStellarPublicKey) {
+        const pub = client.deriveTraderIdentity(privHex).publicKeyHex;
+        return { address: txCodecs.encodeStellarPublicKey(client.hexToBytes(pub)), privKeyHex: privHex, ephemeral: true };
+      }
+      if (c === 'SOL' && solana?.solanaAddressFromEd25519Pub) {
+        const pub = client.deriveTraderIdentity(privHex).publicKeyHex;
+        return { address: solana.solanaAddressFromEd25519Pub(client.hexToBytes(pub)), secretKeyHex: privHex, privKeyHex: privHex, ephemeral: true };
+      }
+      if ((c === 'ADA' || c === 'NIGHT') && cardano?.deriveCardanoWalletFromPrivKey) {
+        const w = cardano.deriveCardanoWalletFromPrivKey(privBytes, 'mainnet');
+        return { address: w.address, privKeyHex: privHex, ephemeral: true };
+      }
+      if (c === 'ALGO' && algorand?.deriveAlgorandWalletFromPrivKey) {
+        const w = algorand.deriveAlgorandWalletFromPrivKey(privBytes);
+        return { address: w.address, privKeyHex: privHex, ephemeral: true };
+      }
+      if (c === 'ATOM' && cosmos?.deriveCosmosWalletFromPrivKey) {
+        const w = cosmos.deriveCosmosWalletFromPrivKey(privBytes, 'cosmos');
+        return { address: w.address, privKeyHex: privHex, ephemeral: true };
+      }
+      if ((c === 'SUI' || c === 'IOTA') && suiIota?.deriveMoveWalletFromPrivKey) {
+        const w = suiIota.deriveMoveWalletFromPrivKey(privBytes, c);
+        return { address: w.address, privKeyHex: privHex, ephemeral: true };
+      }
+      if (c === 'DOGE' && zcashDash?.deriveDogecoinSingleKeyWallet) {
+        const w = zcashDash.deriveDogecoinSingleKeyWallet(privBytes);
+        return { address: w.address, privKeyHex: privHex, ephemeral: true };
+      }
+      if (c === 'ZEC' && zcashDash?.deriveZcashTransparentWallet) {
+        const w = zcashDash.deriveZcashTransparentWallet(privBytes);
+        return { address: w.address, privKeyHex: privHex, ephemeral: true };
+      }
+      if (c === 'DASH' && zcashDash?.deriveDashSingleKeyWallet) {
+        const w = zcashDash.deriveDashSingleKeyWallet(privBytes);
+        return { address: w.address, privKeyHex: privHex, ephemeral: true };
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
   function startLivePassthroughPolling(checkout, inboundTxid = null) {
     stopLiveRfqPolling();
-    const venue = checkout?.solverQuote?.venue || '';
-    const depositAddress = checkout?.depositAddr || '';
+    const sq = checkout?.solverQuote || {};
+    const legs = Array.isArray(sq.legs) && sq.legs.length > 0 ? sq.legs : null;
+    const isMultiLeg = Boolean(legs && legs.length >= 2);
+    const pollableHops = isMultiLeg
+      ? legs.filter((l) => ['near_intents_1click', 'thorchain_maya', 'lifi_crosschain', 'skip_go', 'chainflip'].includes(l.venue))
+      : [{
+          hopIndex: 0,
+          venue: sq.venue || '',
+          inputAsset: checkout.quote.fromAsset,
+          outputAsset: checkout.quote.toAsset,
+          depositAddress: checkout?.depositAddr || sq.depositAddress || '',
+          fromChainId: sq.fromChainId || null,
+          toChainId: sq.toChainId || null,
+          bridgeTool: sq.bridgeTool || null,
+        }];
+    let currentHopCursor = 0;
+    let currentTxid = inboundTxid;
+    const hopStatuses = {};
+
     const renderPtLine = (st) => {
+      const routeDisp = Array.isArray(sq.route) && sq.route.length >= 2
+        ? sq.route.map(tickerOf).join(' -> ')
+        : `${checkout.quote.fromAsset} -> ${checkout.quote.toAsset}`;
       const lines = [
-        `Rail       : 0-Float Direct Pass-Through (${venue})`,
-        `Pair       : ${checkout.quote.fromAsset} -> ${checkout.quote.toAsset}`,
-        `Deposit To : ${depositAddress}`,
+        `Rail       : ${isMultiLeg ? `0-Float ${legs.length}-Hop Chained` : '0-Float Direct Pass-Through'} (${sq.venue || ''})`,
+        `Route      : ${routeDisp}`,
+        `Deposit To : ${checkout?.depositAddr || sq.chainedDestAddr || sq.lifiTransactionRequest?.to || 'L1 Contract'}`,
         `Dest Addr  : ${checkout.destAddr}`,
       ];
-      if (inboundTxid) lines.push(`Deposit TX : ${inboundTxid}`);
+      if (inboundTxid) lines.push(`Origin TX  : ${inboundTxid}`);
+      if (isMultiLeg) {
+        for (const l of legs) {
+          const stLabel = hopStatuses[l.hopIndex] || (l.hopIndex === 0 && inboundTxid ? 'SUBMITTED' : 'PENDING');
+          lines.push(`  Hop ${l.hopIndex + 1}/${legs.length}  : ${l.inputAsset} -> ${l.outputAsset} (${l.venue}) [${stLabel}]`);
+        }
+      }
       if (st?.status) {
         lines.push(`Status     : ${st.status}`);
         if (Array.isArray(st.destinationTxHashes) && st.destinationTxHashes.length > 0) {
           lines.push(`Dest TX    : ${st.destinationTxHashes.join(', ')}`);
         }
+        const total = pollableHops.length;
+        const doneAll = st.status === 'SUCCESS' && currentHopCursor >= total - 1;
         el.l1CheckoutStatusPill.textContent =
-          st.status === 'SUCCESS' ? 'Settled on L1' :
-          st.status === 'PROCESSING' ? 'Processing Cross-Chain' :
+          doneAll ? 'Settled on L1' :
+          st.status === 'PROCESSING' || (st.status === 'SUCCESS' && !doneAll) ? (total > 1 ? `Hop ${Math.min(total, currentHopCursor + 1)}/${total} Settling` : 'Processing Cross-Chain') :
           st.status === 'REFUNDED' || st.status === 'FAILED' ? `Upstream ${st.status}` :
           'Awaiting Deposit';
       } else {
-        lines.push('Status     : Awaiting L1 deposit to upstream address...');
+        lines.push('Status     : Awaiting L1 deposit / cross-chain settlement...');
       }
       el.l1CheckoutReceipt.classList.remove('hidden');
       el.l1CheckoutReceipt.textContent = lines.join('\n');
@@ -6488,18 +6656,36 @@
     renderPtLine(null);
 
     const pollOnce = async () => {
+      const hop = pollableHops[currentHopCursor];
+      if (!hop) {
+        stopLiveRfqPolling();
+        return;
+      }
       try {
-        const qs = new URLSearchParams({ venue });
-        if (depositAddress) qs.set('depositAddress', depositAddress);
-        if (inboundTxid) qs.set('txid', inboundTxid);
+        const qs = new URLSearchParams({ venue: hop.venue });
+        if (hop.depositAddress) qs.set('depositAddress', hop.depositAddress);
+        if (currentTxid && (currentHopCursor === 0 || !hop.depositAddress)) qs.set('txid', currentTxid);
+        if (hop.fromChainId || sq.fromChainId) qs.set('fromChain', String(hop.fromChainId || sq.fromChainId));
+        if (hop.toChainId || sq.toChainId) qs.set('toChain', String(hop.toChainId || sq.toChainId));
+        if (hop.bridgeTool || sq.bridgeTool) qs.set('bridge', String(hop.bridgeTool || sq.bridgeTool));
+        if (hop.venue === 'skip_go' && (hop.fromChainId || sq.fromChainId)) qs.set('chainId', String(hop.fromChainId || sq.fromChainId));
         const r = await fetch(`/api/federation/passthrough-status?${qs.toString()}`, { cache: 'no-store' });
         if (!r.ok) return;
         const st = await r.json();
         if (!st?.ok) return;
+        hopStatuses[hop.hopIndex] = st.status;
+        if (st.status === 'SUCCESS' && currentHopCursor < pollableHops.length - 1) {
+          if (Array.isArray(st.destinationTxHashes) && st.destinationTxHashes[0]) {
+            currentTxid = st.destinationTxHashes[0];
+          }
+          currentHopCursor += 1;
+          renderPtLine({ ...st, status: 'PROCESSING' });
+          return;
+        }
         renderPtLine(st);
         if (st.status === 'SUCCESS') {
           stopLiveRfqPolling();
-          showToast(`0-Float Direct Swap (${checkout.quote.fromAsset} -> ${checkout.quote.toAsset}) SETTLED on L1!`);
+          showToast(`0-Float Swap (${checkout.quote.fromAsset} -> ${checkout.quote.toAsset}) SETTLED on L1!`);
         } else if (st.status === 'FAILED' || st.status === 'REFUNDED') {
           stopLiveRfqPolling();
         }
@@ -6514,20 +6700,34 @@
   async function allocateLivePassthroughCheckout(ck, refundAddr) {
     if (!ck) return false;
     const fromMeta = ck.fromMeta;
-    const venue = ck.solverQuote?.venue || '';
+    const venue = String(ck.solverQuote?.venue || '');
+    const firstLegVenue = Array.isArray(ck.solverQuote?.legs) && ck.solverQuote.legs[0]?.venue
+      ? ck.solverQuote.legs[0].venue
+      : venue;
     const cleanRefund = refundAddr ? String(refundAddr).trim() : null;
-    if (venue === 'near_intents_1click') {
+    if (firstLegVenue === 'near_intents_1click' || firstLegVenue === 'lifi_crosschain') {
       if (!cleanRefund || !client.isValidChainAddress(fromMeta.chain, cleanRefund)) {
         el.l1CheckoutStatusPill.textContent = 'Refund Addr Required';
         showFeedback(
           el.swapFeedback,
-          `Enter a valid ${fromMeta.chain} refund address (for automatic non-custodial L1 refund protection) before allocating a live deposit address.`,
+          `Enter a valid ${fromMeta.chain} refund/sender address (for non-custodial L1 refund protection) before allocating this swap.`,
           true
         );
         return false;
       }
     }
-    el.l1CheckoutStatusPill.textContent = 'Allocating Deposit...';
+    const routeList = Array.isArray(ck.solverQuote?.route) && ck.solverQuote.route.length >= 2
+      ? ck.solverQuote.route
+      : [ck.quote.fromAsset, ck.quote.toAsset];
+    const intermediateRefundAddrs = {};
+    for (const midAsset of routeList.slice(1, -1)) {
+      const midChain = client.SUPERDEX_COMPLIANT_CATALOG[midAsset]?.chain;
+      if (midChain && !intermediateRefundAddrs[midChain]) {
+        const rw = deriveRelayWalletForChain(midChain);
+        if (rw?.address) intermediateRefundAddrs[midChain] = rw.address;
+      }
+    }
+    el.l1CheckoutStatusPill.textContent = routeList.length > 2 ? `Allocating ${routeList.length - 1}-Hop Chain...` : 'Allocating Deposit...';
     el.l1CheckoutAddress.textContent = `Requesting live bound deposit address from ${venue}...`;
     if (el.btnL1AllocatePassthrough) el.btnL1AllocatePassthrough.disabled = true;
     try {
@@ -6542,8 +6742,10 @@
           dry: false,
           destAddr: ck.destAddr,
           refundAddr: cleanRefund,
+          preferredRoute: routeList.length > 2 ? routeList : undefined,
+          intermediateRefundAddrs,
           preferredExecutionMode: 'passthrough_upstream',
-          timeoutMs: 7000,
+          timeoutMs: 8500,
         }),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -6560,21 +6762,31 @@
         requireDepositAddress: true,
         minRemainingTtlMs: 3000,
       });
-      if (!ver.ok || !ver.depositAddress) {
+      const bq = data.bestSolverQuote;
+      const hasBoundExec = Boolean(
+        ver.depositAddress ||
+        bq.lifiTransactionRequest ||
+        bq.skipRoute ||
+        (bq.dexQuote && bq.chainedDestAddr)
+      );
+      if (!ver.ok || !hasBoundExec) {
         throw new Error(ver.error || 'missing_verified_deposit_address');
       }
-      ck.solverQuote = data.bestSolverQuote;
-      ck.depositAddr = ver.depositAddress;
+      ck.solverQuote = bq;
+      ck.depositAddr = ver.depositAddress || bq.chainedDestAddr || bq.lifiTransactionRequest?.to || '';
       ck.memo = ver.depositMemo || '';
       ck.refundAddr = cleanRefund;
       ck.passthroughAllocated = true;
 
       const guaranteedOut = BigInt(ck.solverQuote.guaranteedOutAtomic);
       const minOut = (guaranteedOut * BigInt(10000 - slippageBps)) / 10000n;
+      const routeDisp = Array.isArray(bq.route) && bq.route.length >= 2 ? bq.route.map(tickerOf).join(' -> ') : `${ck.quote.fromAsset} -> ${ck.quote.toAsset}`;
       if (el.l1QuoteLockSummary) {
-        el.l1QuoteLockSummary.textContent = `${ck.solverQuote.quoteId} · ${ck.solverQuote.venue} · Guaranteed >= ${fmtAsset(guaranteedOut, ck.quote.toAsset, 6)} ${tickerOf(ck.quote.toAsset)} (Min ${fmtAsset(minOut > 0n ? minOut : 1n, ck.quote.toAsset, 6)})`;
+        el.l1QuoteLockSummary.textContent = `${bq.quoteId} · ${routeDisp} · Guaranteed >= ${fmtAsset(guaranteedOut, ck.quote.toAsset, 6)} ${tickerOf(ck.quote.toAsset)} (Min ${fmtAsset(minOut > 0n ? minOut : 1n, ck.quote.toAsset, 6)})`;
       }
-      el.l1CheckoutDestLabel.textContent = `${fromMeta.chain} DIRECT UPSTREAM DEPOSIT (${ck.solverQuote.venue})`;
+      el.l1CheckoutDestLabel.textContent = bq.chainedMultiHop
+        ? `${fromMeta.chain} SINGLE-TX ${bq.hopCount || 2}-HOP CHAINED SWAP (${bq.venue})`
+        : `${fromMeta.chain} DIRECT UPSTREAM DEPOSIT (${bq.venue})`;
       el.l1CheckoutAddress.textContent = ck.depositAddr;
       if (ck.memo) {
         el.l1CheckoutMemoBox.classList.remove('hidden');
@@ -6594,12 +6806,12 @@
       el.l1CheckoutUriLink.href = uriInfo.uri;
       if (el.l1CheckoutQrBox) el.l1CheckoutQrBox.classList.remove('hidden');
       renderLiveCheckoutQr();
-      el.l1CheckoutStatusPill.textContent = 'Awaiting L1 Deposit';
+      el.l1CheckoutStatusPill.textContent = bq.chainedMultiHop ? 'Ready (1-Tx Multi-Hop)' : 'Awaiting L1 Deposit';
       syncCheckoutQuoteLockUi(ck);
       startLivePassthroughPolling(ck);
       showFeedback(
         el.swapFeedback,
-        `Bound ${ck.solverQuote.venue} deposit address ${shortenAddr(ck.depositAddr, 8, 6)} allocated ($0 vault/solver float). Send ${ck.amountDecimal} ${tickerOf(ck.quote.fromAsset)} to settle directly to ${shortenAddr(ck.destAddr, 8, 6)}.`
+        `Bound ${routeDisp} route allocated ($0 vault/solver float). Approve ${ck.amountDecimal} ${tickerOf(ck.quote.fromAsset)} to receive ${tickerOf(ck.quote.toAsset)} directly at ${shortenAddr(ck.destAddr, 8, 6)}.`
       );
       return true;
     } catch (err) {
@@ -6709,9 +6921,12 @@
       return;
     }
 
-    // Branch B: 0-Float Direct Cross-Chain Pass-Through (NEAR Intents 1Click / THORChain)
+    // Branch B: 0-Float Direct Cross-Chain Pass-Through (1-Hop OR Single-Tx Chained Multi-Hop)
     if (executionMode === 'passthrough_upstream') {
       const autoRefund = signerAddressForChain(loadedLocalSigner, fromMeta.chain) || '';
+      const firstLegVenue = Array.isArray(quote.solverQuote.legs) && quote.solverQuote.legs[0]?.venue
+        ? quote.solverQuote.legs[0].venue
+        : quote.solverQuote.venue;
       activeLiveCheckout = {
         quote,
         solverQuote: quote.solverQuote,
@@ -6731,25 +6946,65 @@
       };
       el.l1CheckoutMemoBox.classList.add('hidden');
       if (el.l1CheckoutQrBox) el.l1CheckoutQrBox.classList.add('hidden');
-      if (quote.solverQuote.venue === 'near_intents_1click') {
+      if (firstLegVenue === 'near_intents_1click' || firstLegVenue === 'lifi_crosschain') {
         if (el.l1CheckoutRefundBox) el.l1CheckoutRefundBox.classList.remove('hidden');
-        if (el.l1RefundLabel) el.l1RefundLabel.textContent = `YOUR ${fromMeta.chain} REFUND ADDRESS (NON-CUSTODIAL L1 REFUND PROTECTION)`;
+        if (el.l1RefundLabel) el.l1RefundLabel.textContent = `YOUR ${fromMeta.chain} SENDER / REFUND ADDRESS (NON-CUSTODIAL PROTECTION)`;
         if (el.l1RefundAddrInput) {
-          el.l1RefundAddrInput.placeholder = `Enter your ${fromMeta.chain} refund address...`;
+          el.l1RefundAddrInput.placeholder = `Enter your ${fromMeta.chain} address...`;
           if (autoRefund) el.l1RefundAddrInput.value = autoRefund;
         }
         const curRefund = (el.l1RefundAddrInput?.value || autoRefund || '').trim();
         if (curRefund && client.isValidChainAddress(fromMeta.chain, curRefund)) {
           await allocateLivePassthroughCheckout(activeLiveCheckout, curRefund);
         } else {
-          el.l1CheckoutDestLabel.textContent = `${fromMeta.chain} DIRECT UPSTREAM DEPOSIT (AWAITING REFUND ADDRESS)`;
-          el.l1CheckoutAddress.textContent = `Enter your ${fromMeta.chain} refund address above and click Allocate Deposit.`;
+          el.l1CheckoutDestLabel.textContent = `${fromMeta.chain} DIRECT UPSTREAM DEPOSIT (AWAITING SENDER / REFUND ADDRESS)`;
+          el.l1CheckoutAddress.textContent = `Enter your ${fromMeta.chain} address above and click Allocate Deposit.`;
           el.l1CheckoutStatusPill.textContent = 'Refund Addr Required';
           syncCheckoutQuoteLockUi(activeLiveCheckout);
         }
       } else {
         await allocateLivePassthroughCheckout(activeLiveCheckout, autoRefund || null);
       }
+      return;
+    }
+
+    // Branch B2: Automated Non-Custodial Multi-Step Relay (Active Multi-Hop & Composite Passthrough + Solver)
+    if (executionMode === 'multihop_auto_relay') {
+      const legs = Array.isArray(quote.solverQuote.legs) ? quote.solverQuote.legs : [];
+      const routeDisp = Array.isArray(quote.solverQuote.route) ? quote.solverQuote.route.map(tickerOf).join(' -> ') : `${quote.fromAsset} -> ${quote.toAsset}`;
+      const relayWallets = {};
+      for (const l of legs.slice(0, -1)) {
+        const midChain = client.SUPERDEX_COMPLIANT_CATALOG[l.outputAsset]?.chain;
+        if (midChain && !relayWallets[midChain]) {
+          relayWallets[midChain] = deriveRelayWalletForChain(midChain);
+        }
+      }
+      activeLiveCheckout = {
+        quote,
+        solverQuote: quote.solverQuote,
+        executionMode,
+        minOutAtomic: minOutStr,
+        fromMeta,
+        toMeta,
+        destAddr,
+        relayWallets,
+        depositAddr: '',
+        allocatedMinor: null,
+        memo: '',
+        uri: '',
+        wantActivateXah,
+        amountDecimal,
+      };
+      el.l1CheckoutDestLabel.textContent = `AUTO ${legs.length}-HOP NON-CUSTODIAL RELAY (${routeDisp})`;
+      el.l1CheckoutAddress.textContent = `Origin ${fromMeta.chain} -> Auto-Relay in Browser RAM -> Recipient ${destAddr}`;
+      el.l1CheckoutMemoBox.classList.add('hidden');
+      if (el.l1CheckoutQrBox) el.l1CheckoutQrBox.classList.add('hidden');
+      el.l1CheckoutStatusPill.textContent = `Ready (${legs.length}-Hop Auto)`;
+      syncCheckoutQuoteLockUi(activeLiveCheckout);
+      showFeedback(
+        el.swapFeedback,
+        `Automated ${legs.length}-hop route verified (${routeDisp}). Click Sign & Broadcast to execute all hops automatically to ${shortenAddr(destAddr, 8, 6)}.`
+      );
       return;
     }
 
@@ -6947,8 +7202,10 @@
           let seq = Number(acc.sequence);
           const feeDrops = String(acc.recommendedFeeDrops || (isXah ? '1500' : '25'));
 
-          // Auto-create trustline when buying EVR or RLUSD on-ledger if missing
-          const needsTrust = (ck.quote.toAsset === 'EVR' && !acc.hasEvrTrustline) || (ck.quote.toAsset === 'RLUSD' && !acc.hasRlusdTrustline);
+          // Auto-create trustline when buying EVR, RLUSD, or USDC_XRP on-ledger if missing
+          const needsTrust = (ck.quote.toAsset === 'EVR' && !acc.hasEvrTrustline) ||
+            (ck.quote.toAsset === 'RLUSD' && !acc.hasRlusdTrustline) ||
+            (ck.quote.toAsset === 'USDC_XRP' && !acc.hasUsdcTrustline);
           if (needsTrust && ck.toMeta.issuer) {
             el.l1CheckoutStatusPill.textContent = `Setting ${tickerOf(ck.quote.toAsset)} Trustline...`;
             const trustTx = txCodecs.buildXrplTrustSet({
@@ -7066,7 +7323,736 @@
           return;
         }
 
-        throw new Error(`Browser direct atomic DEX signer enabled for XAH, XRP & SOL; use your ${ck.fromMeta.chain} wallet for ${ck.quote.fromAsset}`);
+        if (ck.fromMeta.chain === 'XLM') {
+          const xlmW = loadedLocalSigner?.xlm || loadedLocalSigner?.XLM;
+          if (!xlmW?.address || !(xlmW.privKey32 || xlmW.privKeyHex || xlmW.secretKeyHex)) {
+            throw new Error('Load a local signer JSON with xlm.address & xlm.privKeyHex to sign Stellar SDEX swaps');
+          }
+          const accRes = await fetch(`/api/l1/stellar-account?address=${encodeURIComponent(xlmW.address)}`, { cache: 'no-store' });
+          const acc = await accRes.json();
+          if (!acc.ok || !acc.exists) throw new Error(`Stellar account ${xlmW.address} not funded`);
+          const resolveStellarAsset = (sym, meta) => (meta?.issuer ? { code: meta.onChainCode || sym, issuer: meta.issuer } : 'XLM');
+          const minOutBig = BigInt(ck.minOutAtomic || ck.solverQuote.guaranteedOutAtomic);
+          const priv32 = client.hexToBytes(xlmW.privKeyHex || xlmW.secretKeyHex || xlmW.privKey32);
+          const txBody = txCodecs.buildStellarPathPaymentStrictSendTx({
+            source: xlmW.address,
+            destination: ck.destAddr || xlmW.address,
+            sendAsset: resolveStellarAsset(ck.quote.fromAsset, ck.fromMeta),
+            sendAmountStroops: ck.quote.amtIn,
+            destAsset: resolveStellarAsset(ck.quote.toAsset, ck.toMeta),
+            destMinStroops: minOutBig > 0n ? minOutBig : 1n,
+            path: Array.isArray(ck.solverQuote.stellarPath) ? ck.solverQuote.stellarPath : [],
+            feeStroops: 200,
+            sequence: BigInt(acc.nextSequence || (BigInt(acc.sequence || '0') + 1n)),
+          });
+          const sig = txCodecs.signStellarTx(txBody, priv32);
+          const env = txCodecs.attachStellarSignatures(txBody, [sig]);
+          el.l1CheckoutStatusPill.textContent = 'Broadcasting Stellar SDEX...';
+          const bcRes = await fetch('/api/l1/stellar-broadcast', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ envelopeBase64: env.toString('base64') }),
+          });
+          const bc = await bcRes.json();
+          if (!bc.ok) throw new Error(bc.error || 'Stellar SDEX broadcast failed');
+          el.l1CheckoutStatusPill.textContent = `Settled Atomic (Stellar #${bc.ledger || 'ok'})`;
+          el.l1CheckoutReceipt.textContent = `Rail    : Atomic Stellar Native SDEX\nPair    : ${ck.quote.fromAsset} -> ${ck.quote.toAsset}\nTX Hash : ${bc.txHash}\nAccount : ${xlmW.address}`;
+          showToast(`Stellar SDEX swap validated: ${bc.txHash.slice(0, 14)}...`);
+          return;
+        }
+
+        if (['ETH', 'AVAX', 'FLR', 'XDC', 'HBAR'].includes(ck.fromMeta.chain)) {
+          const chainId = Number(ck.solverQuote.chainId || evm.EVM_CHAIN_IDS[ck.fromMeta.chain] || 1);
+          const isErc20 = Boolean(ck.fromMeta.tokenContract);
+          const evmLocal = loadedLocalSigner?.eth || loadedLocalSigner?.ETH || loadedLocalSigner?.[ck.fromMeta.chain.toLowerCase()] || loadedLocalSigner?.[ck.fromMeta.chain];
+          const useMetaMask = Boolean(window.ethereum && typeof window.ethereum.request === 'function' && !evmLocal?.privKeyHex && !evmLocal?.secretKeyHex);
+          let senderAddr = evmLocal?.address || null;
+          if (useMetaMask) {
+            el.l1CheckoutStatusPill.textContent = 'Connecting EVM Wallet...';
+            const accts = await window.ethereum.request({ method: 'eth_requestAccounts' });
+            senderAddr = accts?.[0];
+          }
+          if (!senderAddr) throw new Error(`Connect MetaMask/Rabby or load local signer JSON for ${ck.fromMeta.chain}`);
+          const builtRes = await fetch('/api/l1/evm-build-dex-tx', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              provider: ck.solverQuote.dexQuote?.provider || (ck.solverQuote.lifiTransactionRequest ? 'lifi' : ''),
+              chainId,
+              senderAddress: senderAddr,
+              recipientAddress: ck.destAddr || senderAddr,
+              slippageBps,
+              amountInAtomic: ck.quote.amtIn.toString(),
+              nativeValueWei: isErc20 ? '0' : ck.quote.amtIn.toString(),
+              dexQuote: ck.solverQuote.dexQuote || null,
+              lifiTransactionRequest: ck.solverQuote.lifiTransactionRequest || null,
+              approvalAddress: ck.solverQuote.approvalAddress || null,
+            }),
+          });
+          const built = await builtRes.json();
+          if (!built.ok) throw new Error(built.error || 'Failed to build EVM DEX calldata');
+          const accQs = new URLSearchParams({
+            chainId: String(chainId),
+            address: senderAddr,
+            ...(isErc20 ? { token: ck.fromMeta.tokenContract } : {}),
+            ...(isErc20 && built.approvalAddress ? { spender: built.approvalAddress } : {}),
+          });
+          const acc = await (await fetch(`/api/l1/evm-account?${accQs.toString()}`, { cache: 'no-store' })).json();
+          if (!acc.ok) throw new Error(acc.error || 'Failed to read EVM account state');
+
+          if (useMetaMask) {
+            if (isErc20 && built.approvalAddress && BigInt(acc.allowanceAtomic || '0') < ck.quote.amtIn) {
+              el.l1CheckoutStatusPill.textContent = `Approving ${tickerOf(ck.quote.fromAsset)}...`;
+              await window.ethereum.request({
+                method: 'eth_sendTransaction',
+                params: [{ from: senderAddr, to: ck.fromMeta.tokenContract, data: evm.encodeErc20Approve(built.approvalAddress, ck.quote.amtIn) }],
+              });
+            }
+            el.l1CheckoutStatusPill.textContent = 'Approve Swap in Wallet...';
+            const txHash = await window.ethereum.request({
+              method: 'eth_sendTransaction',
+              params: [{
+                from: senderAddr,
+                to: built.to,
+                data: built.data,
+                value: `0x${BigInt(built.value || '0').toString(16)}`,
+              }],
+            });
+            el.l1CheckoutStatusPill.textContent = 'Submitted (EVM DEX)';
+            el.l1CheckoutReceipt.textContent = `Rail    : Atomic EVM DEX (${built.provider})\nPair    : ${ck.quote.fromAsset} -> ${ck.quote.toAsset}\nTX Hash : ${txHash}\nAccount : ${senderAddr}`;
+            showToast(`EVM DEX swap submitted: ${String(txHash).slice(0, 14)}...`);
+            return;
+          }
+
+          const privHex = evmLocal.privKeyHex || evmLocal.secretKeyHex || evmLocal.privKey32;
+          let nonce = BigInt(acc.nonce || '0');
+          const useLegacy = chainId === 50 || chainId === 295;
+          if (isErc20 && built.approvalAddress && BigInt(acc.allowanceAtomic || '0') < ck.quote.amtIn) {
+            el.l1CheckoutStatusPill.textContent = `Approving ${tickerOf(ck.quote.fromAsset)}...`;
+            const apprSigned = evm.signEvmTransaction({
+              chainId,
+              nonce,
+              to: ck.fromMeta.tokenContract,
+              value: 0n,
+              data: evm.encodeErc20Approve(built.approvalAddress, ck.quote.amtIn),
+              gasLimit: 75000n,
+              ...(useLegacy ? { type: 0, gasPrice: BigInt(acc.gasPriceWei) } : { type: 2, maxFeePerGas: BigInt(acc.maxFeePerGasWei), maxPriorityFeePerGas: BigInt(acc.maxPriorityFeePerGasWei) }),
+              privKey32: privHex,
+            });
+            const aBc = await (await fetch('/api/l1/evm-broadcast', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ chainId, rawTxHex: apprSigned.rawHex }),
+            })).json();
+            if (!aBc.ok) throw new Error(aBc.error || 'ERC-20 approve failed');
+            nonce += 1n;
+          }
+          const swapSigned = evm.signEvmTransaction({
+            chainId,
+            nonce,
+            to: built.to,
+            value: BigInt(built.value || '0'),
+            data: built.data,
+            gasLimit: BigInt(built.gasLimit || '350000'),
+            ...(useLegacy ? { type: 0, gasPrice: BigInt(acc.gasPriceWei) } : { type: 2, maxFeePerGas: BigInt(acc.maxFeePerGasWei), maxPriorityFeePerGas: BigInt(acc.maxPriorityFeePerGasWei) }),
+            privKey32: privHex,
+          });
+          el.l1CheckoutStatusPill.textContent = 'Broadcasting EVM DEX...';
+          const bc = await (await fetch('/api/l1/evm-broadcast', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ chainId, rawTxHex: swapSigned.rawHex }),
+          })).json();
+          if (!bc.ok) throw new Error(bc.error || 'EVM DEX broadcast failed');
+          el.l1CheckoutStatusPill.textContent = 'Submitted (EVM DEX)';
+          el.l1CheckoutReceipt.textContent = `Rail    : Atomic EVM DEX (${built.provider})\nPair    : ${ck.quote.fromAsset} -> ${ck.quote.toAsset}\nTX Hash : ${bc.txHash}\nAccount : ${senderAddr}`;
+          showToast(`EVM DEX swap broadcast: ${bc.txHash.slice(0, 14)}...`);
+          return;
+        }
+
+        if (ck.fromMeta.chain === 'ALGO') {
+          const algoW = loadedLocalSigner?.algo || loadedLocalSigner?.ALGO;
+          if (!algoW?.address || !(algoW.privKeyHex || algoW.secretKeyHex || algoW.privKey32)) {
+            throw new Error('Load local signer JSON with algo.address & algo.privKeyHex for Algorand Vestige swaps');
+          }
+          if (!ck.solverQuote.vestigeQuote) throw new Error('Missing Vestige quote payload; refresh quote');
+          const built = await (await fetch('/api/l1/algorand-swap-tx', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ vestigeQuote: ck.solverQuote.vestigeQuote, senderAddress: algoW.address, slippageBps }),
+          })).json();
+          if (!built.ok || !Array.isArray(built.txns)) throw new Error(built.error || 'Failed to build Vestige swap group');
+          const signed = algorand.signAlgorandAtomicTxGroup({
+            txns: built.txns,
+            privKey32: algoW.privKeyHex || algoW.secretKeyHex || algoW.privKey32,
+            signerAddress: algoW.address,
+          });
+          el.l1CheckoutStatusPill.textContent = 'Broadcasting Algorand...';
+          const bc = await (await fetch('/api/l1/algorand-broadcast', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ signedGroupBase64: signed.signedGroupBase64 }),
+          })).json();
+          if (!bc.ok) throw new Error(bc.error || 'Algorand Vestige broadcast failed');
+          el.l1CheckoutStatusPill.textContent = 'Settled Atomic (Algorand)';
+          el.l1CheckoutReceipt.textContent = `Rail    : Atomic Algorand Vestige v4\nPair    : ${ck.quote.fromAsset} -> ${ck.quote.toAsset}\nTX ID   : ${bc.txHash}\nAccount : ${algoW.address}`;
+          showToast(`Algorand Vestige swap broadcast: ${bc.txHash.slice(0, 14)}...`);
+          return;
+        }
+
+        if (ck.fromMeta.chain === 'ADA' || ck.fromMeta.chain === 'NIGHT') {
+          const adaW = loadedLocalSigner?.ada || loadedLocalSigner?.ADA || loadedLocalSigner?.night || loadedLocalSigner?.NIGHT;
+          if (!adaW?.address || !(adaW.privKeyHex || adaW.secretKeyHex || adaW.privKey32)) {
+            throw new Error('Load local signer JSON with ada.address & ada.privKeyHex for Cardano Minswap swaps');
+          }
+          if (!ck.solverQuote.minswapEstimate) throw new Error('Missing Minswap estimate payload; refresh quote');
+          const built = await (await fetch('/api/l1/cardano-swap-tx', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ estimate: ck.solverQuote.minswapEstimate, senderAddress: adaW.address, slippageBps }),
+          })).json();
+          if (!built.ok || !built.cbor) throw new Error(built.error || 'Failed to build Minswap CBOR tx');
+          const signed = cardano.signUnsignedCardanoTxCbor({
+            unsignedTxHexOrBuf: built.cbor,
+            privKey32: adaW.privKeyHex || adaW.secretKeyHex || adaW.privKey32,
+          });
+          el.l1CheckoutStatusPill.textContent = 'Broadcasting Cardano...';
+          const bc = await (await fetch('/api/l1/cardano-broadcast', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ signedTxHex: signed.rawHex, txHash: signed.txid }),
+          })).json();
+          if (!bc.ok) throw new Error(bc.error || 'Cardano Minswap broadcast failed');
+          el.l1CheckoutStatusPill.textContent = 'Submitted (Cardano Minswap)';
+          el.l1CheckoutReceipt.textContent = `Rail    : Atomic Cardano Minswap DEX\nPair    : ${ck.quote.fromAsset} -> ${ck.quote.toAsset}\nTX Hash : ${bc.txHash || signed.txid}\nAccount : ${adaW.address}`;
+          showToast(`Cardano Minswap swap broadcast: ${(bc.txHash || signed.txid).slice(0, 14)}...`);
+          return;
+        }
+
+        throw new Error(`Browser direct atomic DEX signer enabled for XAH, XRP, SOL, XLM, EVM, ALGO & ADA; use your ${ck.fromMeta.chain} wallet for ${ck.quote.fromAsset}`);
+      }
+
+      // A2. Single-Tx Chained Multi-Hop Origin Execution (XRPL Cross-Currency Payment, Stellar PathPayment+Memo, EVM DEX->Deposit, LI.FI, Skip Go)
+      if (execMode === 'passthrough_upstream' && ck.solverQuote?.chainedXrplCrossCurrency) {
+        const w = loadedLocalSigner?.xrp || loadedLocalSigner?.XRP;
+        if (!w?.address || !w?.seed) {
+          throw new Error('Load local signer JSON with xrp.address & xrp.seed to sign chained XRPL Cross-Currency swap');
+        }
+        const acc = await (await fetch(`/api/l1/xrpl-account?address=${encodeURIComponent(w.address)}`, { cache: 'no-store' })).json();
+        if (!acc.ok || !acc.exists) throw new Error(`XRPL account ${w.address} not funded`);
+        const cc = ck.solverQuote.chainedXrplCrossCurrency;
+        const sendMaxObj = ck.fromMeta.issuer
+          ? {
+              currency: encodeXrplCurrencyCodeBrowser(ck.fromMeta.onChainCode || ck.quote.fromAsset),
+              issuer: ck.fromMeta.issuer,
+              value: amounts.formatAtomicToDecimal(ck.quote.amtIn, decOf(ck.quote.fromAsset)),
+            }
+          : ck.quote.amtIn.toString();
+        const isNumericTag = /^\d+$/.test(String(ck.memo || '').trim());
+        const payTx = txCodecs.buildXrplPayment({
+          account: w.address,
+          destination: ck.depositAddr,
+          amount: String(cc.deliverAtomic),
+          sendMax: sendMaxObj,
+          feeDrops: String(acc.recommendedFeeDrops || '25'),
+          sequence: Number(acc.sequence),
+          ...(isNumericTag ? { destinationTag: Number(ck.memo) } : (ck.memo ? { memoText: ck.memo } : {})),
+        });
+        const signed = txCodecs.signXrplSingleSigAny(payTx, w.seed);
+        el.l1CheckoutStatusPill.textContent = 'Broadcasting 1-Tx XRPL Multi-Hop...';
+        const bc = await (await fetch('/api/l1/xrpl-broadcast', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ txBlobHex: signed.txBlobHex, txHash: signed.txHash }),
+        })).json();
+        if (!bc.ok) throw new Error(bc.error || bc.engineResult || 'XRPL cross-currency payment failed');
+        const hop2Venue = ck.solverQuote.legs?.[1]?.venue || 'near_intents_1click';
+        if (hop2Venue === 'near_intents_1click') {
+          await fetch('/api/federation/passthrough-notify', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ venue: 'near_intents_1click', txHash: bc.txHash, depositAddress: ck.depositAddr }),
+          }).catch(() => {});
+        }
+        showToast(`Chained XRPL DEX + Cross-Chain tx validated: ${bc.txHash.slice(0, 14)}...`);
+        startLivePassthroughPolling(ck, bc.txHash);
+        return;
+      }
+
+      if (execMode === 'passthrough_upstream' && ck.solverQuote?.chainedStellarPathPayment) {
+        const xlmW = loadedLocalSigner?.xlm || loadedLocalSigner?.XLM;
+        if (!xlmW?.address || !(xlmW.privKey32 || xlmW.privKeyHex || xlmW.secretKeyHex)) {
+          throw new Error('Load local signer JSON with xlm.address & xlm.privKeyHex to sign chained Stellar SDEX swap');
+        }
+        const acc = await (await fetch(`/api/l1/stellar-account?address=${encodeURIComponent(xlmW.address)}`, { cache: 'no-store' })).json();
+        if (!acc.ok || !acc.exists) throw new Error(`Stellar account ${xlmW.address} not funded`);
+        const resolveStellarAsset = (sym, meta) => (meta?.issuer ? { code: meta.onChainCode || sym, issuer: meta.issuer } : 'XLM');
+        const hop0OutSym = ck.solverQuote.legs?.[0]?.outputAsset || 'XLM';
+        const hop0OutMeta = client.SUPERDEX_COMPLIANT_CATALOG[hop0OutSym];
+        const hop0MinOut = (BigInt(ck.solverQuote.legs?.[0]?.guaranteedOutAtomic || '1') * BigInt(10000 - slippageBps)) / 10000n;
+        const priv32 = client.hexToBytes(xlmW.privKeyHex || xlmW.secretKeyHex || xlmW.privKey32);
+        const txBody = txCodecs.buildStellarPathPaymentStrictSendTx({
+          source: xlmW.address,
+          destination: ck.depositAddr,
+          sendAsset: resolveStellarAsset(ck.quote.fromAsset, ck.fromMeta),
+          sendAmountStroops: ck.quote.amtIn,
+          destAsset: resolveStellarAsset(hop0OutSym, hop0OutMeta),
+          destMinStroops: hop0MinOut > 0n ? hop0MinOut : 1n,
+          path: Array.isArray(ck.solverQuote.stellarPath) ? ck.solverQuote.stellarPath : [],
+          feeStroops: 200,
+          sequence: BigInt(acc.nextSequence || (BigInt(acc.sequence || '0') + 1n)),
+          memoText: ck.memo || '',
+        });
+        const sig = txCodecs.signStellarTx(txBody, priv32);
+        const env = txCodecs.attachStellarSignatures(txBody, [sig]);
+        el.l1CheckoutStatusPill.textContent = 'Broadcasting 1-Tx Stellar Multi-Hop...';
+        const bc = await (await fetch('/api/l1/stellar-broadcast', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ envelopeBase64: env.toString('base64') }),
+        })).json();
+        if (!bc.ok) throw new Error(bc.error || 'Chained Stellar SDEX broadcast failed');
+        showToast(`Chained Stellar SDEX + Cross-Chain tx validated: ${bc.txHash.slice(0, 14)}...`);
+        startLivePassthroughPolling(ck, bc.txHash);
+        return;
+      }
+
+      if (execMode === 'passthrough_upstream' && String(ck.solverQuote?.venue || '').startsWith('evm_dex_aggregator+') && ck.solverQuote?.chainedDestAddr) {
+        const chainId = Number(ck.solverQuote.chainId || evm.EVM_CHAIN_IDS[ck.fromMeta.chain] || 1);
+        const isErc20 = Boolean(ck.fromMeta.tokenContract);
+        const evmLocal = loadedLocalSigner?.eth || loadedLocalSigner?.ETH || loadedLocalSigner?.[ck.fromMeta.chain.toLowerCase()];
+        const useMetaMask = Boolean(window.ethereum && typeof window.ethereum.request === 'function' && !evmLocal?.privKeyHex && !evmLocal?.secretKeyHex);
+        const senderAddr = useMetaMask ? (await window.ethereum.request({ method: 'eth_requestAccounts' }))?.[0] : evmLocal?.address;
+        if (!senderAddr) throw new Error(`Connect EVM wallet or load local signer JSON for ${ck.fromMeta.chain}`);
+        const built = await (await fetch('/api/l1/evm-build-dex-tx', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            provider: ck.solverQuote.dexQuote?.provider || (ck.solverQuote.lifiTransactionRequest ? 'lifi' : ''),
+            chainId,
+            senderAddress: senderAddr,
+            recipientAddress: ck.solverQuote.chainedDestAddr,
+            slippageBps,
+            amountInAtomic: ck.quote.amtIn.toString(),
+            nativeValueWei: isErc20 ? '0' : ck.quote.amtIn.toString(),
+            dexQuote: ck.solverQuote.dexQuote || null,
+            lifiTransactionRequest: ck.solverQuote.lifiTransactionRequest || null,
+            approvalAddress: ck.solverQuote.approvalAddress || null,
+          }),
+        })).json();
+        if (!built.ok) throw new Error(built.error || 'Failed to build chained EVM DEX tx');
+        const accQs = new URLSearchParams({
+          chainId: String(chainId),
+          address: senderAddr,
+          ...(isErc20 ? { token: ck.fromMeta.tokenContract } : {}),
+          ...(isErc20 && built.approvalAddress ? { spender: built.approvalAddress } : {}),
+        });
+        const acc = await (await fetch(`/api/l1/evm-account?${accQs.toString()}`, { cache: 'no-store' })).json();
+        if (!acc.ok) throw new Error(acc.error || 'Failed to read EVM account');
+        let txHash;
+        if (useMetaMask) {
+          if (isErc20 && built.approvalAddress && BigInt(acc.allowanceAtomic || '0') < ck.quote.amtIn) {
+            await window.ethereum.request({
+              method: 'eth_sendTransaction',
+              params: [{ from: senderAddr, to: ck.fromMeta.tokenContract, data: evm.encodeErc20Approve(built.approvalAddress, ck.quote.amtIn) }],
+            });
+          }
+          txHash = await window.ethereum.request({
+            method: 'eth_sendTransaction',
+            params: [{ from: senderAddr, to: built.to, data: built.data, value: `0x${BigInt(built.value || '0').toString(16)}` }],
+          });
+        } else {
+          const privHex = evmLocal.privKeyHex || evmLocal.secretKeyHex || evmLocal.privKey32;
+          let nonce = BigInt(acc.nonce || '0');
+          if (isErc20 && built.approvalAddress && BigInt(acc.allowanceAtomic || '0') < ck.quote.amtIn) {
+            const appr = evm.signEvmTransaction({
+              chainId, nonce, to: ck.fromMeta.tokenContract, value: 0n,
+              data: evm.encodeErc20Approve(built.approvalAddress, ck.quote.amtIn), gasLimit: 75000n,
+              maxFeePerGas: BigInt(acc.maxFeePerGasWei), maxPriorityFeePerGas: BigInt(acc.maxPriorityFeePerGasWei), privKey32: privHex,
+            });
+            await fetch('/api/l1/evm-broadcast', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chainId, rawTxHex: appr.rawHex }) });
+            nonce += 1n;
+          }
+          const signed = evm.signEvmTransaction({
+            chainId, nonce, to: built.to, value: BigInt(built.value || '0'), data: built.data,
+            gasLimit: BigInt(built.gasLimit || '400000'), maxFeePerGas: BigInt(acc.maxFeePerGasWei), maxPriorityFeePerGas: BigInt(acc.maxPriorityFeePerGasWei), privKey32: privHex,
+          });
+          const bc = await (await fetch('/api/l1/evm-broadcast', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chainId, rawTxHex: signed.rawHex }) })).json();
+          if (!bc.ok) throw new Error(bc.error || 'Chained EVM DEX broadcast failed');
+          txHash = bc.txHash;
+        }
+        await fetch('/api/federation/passthrough-notify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ venue: 'near_intents_1click', txHash, depositAddress: ck.solverQuote.chainedDestAddr }),
+        }).catch(() => {});
+        el.l1CheckoutStatusPill.textContent = 'Bridging 1-Tx EVM Multi-Hop...';
+        showToast(`Chained EVM DEX + Cross-Chain tx submitted: ${String(txHash).slice(0, 14)}...`);
+        startLivePassthroughPolling(ck, txHash);
+        return;
+      }
+
+      // A3. Cross-Chain Contract/IBC Execution (LI.FI EVM/SOL & Skip Go Cosmos IBC — 1-Hop OR Chained Multi-Hop)
+      if (execMode === 'passthrough_upstream' && String(ck.solverQuote?.venue || '').startsWith('lifi_crosschain') && ck.solverQuote?.lifiTransactionRequest) {
+        const tr = ck.solverQuote.lifiTransactionRequest;
+        if (['ETH', 'AVAX', 'FLR'].includes(ck.fromMeta.chain)) {
+          const chainId = Number(tr.chainId || ck.solverQuote.fromChainId || evm.EVM_CHAIN_IDS[ck.fromMeta.chain] || 1);
+          const isErc20 = Boolean(ck.fromMeta.tokenContract);
+          const evmLocal = loadedLocalSigner?.eth || loadedLocalSigner?.ETH || loadedLocalSigner?.[ck.fromMeta.chain.toLowerCase()];
+          const useMetaMask = Boolean(window.ethereum && typeof window.ethereum.request === 'function' && !evmLocal?.privKeyHex && !evmLocal?.secretKeyHex);
+          const senderAddr = useMetaMask ? (await window.ethereum.request({ method: 'eth_requestAccounts' }))?.[0] : evmLocal?.address;
+          if (!senderAddr) throw new Error(`Connect EVM wallet or load local signer JSON for ${ck.fromMeta.chain}`);
+          const accQs = new URLSearchParams({
+            chainId: String(chainId),
+            address: senderAddr,
+            ...(isErc20 ? { token: ck.fromMeta.tokenContract } : {}),
+            ...(isErc20 && ck.solverQuote.approvalAddress ? { spender: ck.solverQuote.approvalAddress } : {}),
+          });
+          const acc = await (await fetch(`/api/l1/evm-account?${accQs.toString()}`, { cache: 'no-store' })).json();
+          if (!acc.ok) throw new Error(acc.error || 'Failed to read EVM account state');
+          let txHash;
+          if (useMetaMask) {
+            if (isErc20 && ck.solverQuote.approvalAddress && BigInt(acc.allowanceAtomic || '0') < ck.quote.amtIn) {
+              await window.ethereum.request({
+                method: 'eth_sendTransaction',
+                params: [{ from: senderAddr, to: ck.fromMeta.tokenContract, data: evm.encodeErc20Approve(ck.solverQuote.approvalAddress, ck.quote.amtIn) }],
+              });
+            }
+            txHash = await window.ethereum.request({
+              method: 'eth_sendTransaction',
+              params: [{ from: senderAddr, to: tr.to, data: tr.data, value: `0x${BigInt(tr.value || '0').toString(16)}` }],
+            });
+          } else {
+            const privHex = evmLocal.privKeyHex || evmLocal.secretKeyHex || evmLocal.privKey32;
+            let nonce = BigInt(acc.nonce || '0');
+            if (isErc20 && ck.solverQuote.approvalAddress && BigInt(acc.allowanceAtomic || '0') < ck.quote.amtIn) {
+              const appr = evm.signEvmTransaction({
+                chainId, nonce, to: ck.fromMeta.tokenContract, value: 0n,
+                data: evm.encodeErc20Approve(ck.solverQuote.approvalAddress, ck.quote.amtIn), gasLimit: 75000n,
+                maxFeePerGas: BigInt(acc.maxFeePerGasWei), maxPriorityFeePerGas: BigInt(acc.maxPriorityFeePerGasWei), privKey32: privHex,
+              });
+              await fetch('/api/l1/evm-broadcast', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chainId, rawTxHex: appr.rawHex }) });
+              nonce += 1n;
+            }
+            const signed = evm.signEvmTransaction({
+              chainId, nonce, to: tr.to, value: BigInt(tr.value || '0'), data: tr.data,
+              gasLimit: BigInt(tr.gasLimit || '450000'), maxFeePerGas: BigInt(acc.maxFeePerGasWei), maxPriorityFeePerGas: BigInt(acc.maxPriorityFeePerGasWei), privKey32: privHex,
+            });
+            const bc = await (await fetch('/api/l1/evm-broadcast', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chainId, rawTxHex: signed.rawHex }) })).json();
+            if (!bc.ok) throw new Error(bc.error || 'LI.FI EVM broadcast failed');
+            txHash = bc.txHash;
+          }
+          el.l1CheckoutStatusPill.textContent = 'Bridging via LI.FI...';
+          showToast(`LI.FI cross-chain tx submitted: ${String(txHash).slice(0, 14)}...`);
+          startLivePassthroughPolling(ck, txHash);
+          return;
+        }
+        if (ck.fromMeta.chain === 'SOL' && tr.data) {
+          const solW = loadedLocalSigner?.sol || loadedLocalSigner?.SOL;
+          if (!solW?.address || !(solW.privKeyHex || solW.secretKeyHex || solW.privKey32)) {
+            throw new Error('Load local signer JSON with sol.address & sol.secretKeyHex for LI.FI Solana swaps');
+          }
+          const signed = txCodecs.signSolanaWireTransaction({
+            wireBase64: tr.data,
+            signerPriv32: client.hexToBytes(solW.secretKeyHex || solW.privKeyHex || solW.privKey32),
+            requireFeePayer: true,
+          });
+          const bc = await (await fetch('/api/l1/solana-broadcast', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ signedTxBase64: signed.signedBase64 }),
+          })).json();
+          if (!bc.ok) throw new Error(bc.error || 'LI.FI Solana broadcast failed');
+          el.l1CheckoutStatusPill.textContent = 'Bridging via LI.FI...';
+          showToast(`LI.FI Solana cross-chain tx broadcast: ${bc.txHash.slice(0, 14)}...`);
+          startLivePassthroughPolling(ck, bc.txHash);
+          return;
+        }
+      }
+
+      if (execMode === 'passthrough_upstream' && String(ck.solverQuote?.venue || '').startsWith('skip_go') && ck.solverQuote?.skipRoute && ck.fromMeta.chain === 'ATOM') {
+        const atomW = loadedLocalSigner?.atom || loadedLocalSigner?.ATOM;
+        if (!atomW?.address || !(atomW.privKeyHex || atomW.secretKeyHex || atomW.privKey32)) {
+          throw new Error('Load local signer JSON with atom.address & atom.privKeyHex for Skip Go Cosmos IBC swaps');
+        }
+        const route = ck.solverQuote.skipRoute;
+        const hrpMap = { 'cosmoshub-4': 'cosmos', 'osmosis-1': 'osmo', 'noble-1': 'noble', 'axelar-dojo-1': 'axelar', 'neutron-1': 'neutron', 'stride-1': 'stride' };
+        const externalTargetAddr = ck.solverQuote.chainedDestAddr || ck.destAddr;
+        const addressList = (route.required_chain_addresses || []).map((cid) => {
+          const s = String(cid);
+          if (/^\d+$/.test(s) || s === 'solana') return externalTargetAddr;
+          return cosmos.convertCosmosAddressPrefix(atomW.address, hrpMap[s] || 'cosmos');
+        });
+        const built = await (await fetch('/api/l1/cosmos-swap-tx', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ routeResp: route, addressList, cosmosAddress: atomW.address, slippageBps }),
+        })).json();
+        if (!built.ok || !built.msgs?.[0]?.multi_chain_msg) throw new Error(built.error || 'Failed to build Skip Go IBC msg');
+        const msg = cosmos.parseSkipGoCosmosMsg(built.msgs[0].multi_chain_msg);
+        const signed = cosmos.buildAndSignCosmosTx({
+          messages: [msg],
+          chainId: built.chainId || 'cosmoshub-4',
+          accountNumber: BigInt(built.accountNumber || '0'),
+          sequence: BigInt(built.sequence || '0'),
+          gasLimit: 350000,
+          feeAmount: [{ denom: 'uatom', amount: '9000' }],
+          privKey32: atomW.privKeyHex || atomW.secretKeyHex || atomW.privKey32,
+        });
+        const bc = await (await fetch('/api/l1/cosmos-broadcast', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ txBytesBase64: signed.txBytesBase64 }),
+        })).json();
+        if (!bc.ok) throw new Error(bc.error || 'Cosmos IBC broadcast failed');
+        el.l1CheckoutStatusPill.textContent = 'IBC Bridging (Skip Go)...';
+        showToast(`Cosmos Skip Go IBC tx broadcast: ${bc.txHash.slice(0, 14)}...`);
+        startLivePassthroughPolling(ck, bc.txHash);
+        return;
+      }
+
+      // A4. Automated Multi-Step Relay Execution (Active Multi-Hop & Composite Passthrough + Federated Solver)
+      if (execMode === 'multihop_auto_relay') {
+        const legs = Array.isArray(ck.solverQuote?.legs) ? ck.solverQuote.legs : [];
+        if (legs.length < 2) throw new Error('Invalid multi-hop relay legs; refresh quote');
+        const hop0 = legs[0];
+        const hop0OutMeta = client.SUPERDEX_COMPLIANT_CATALOG[hop0.outputAsset];
+        const relayW = ck.relayWallets?.[hop0OutMeta?.chain] || deriveRelayWalletForChain(hop0OutMeta?.chain);
+        if (!relayW?.address) {
+          throw new Error(`Unable to derive non-custodial relay wallet for intermediate chain ${hop0OutMeta?.chain}`);
+        }
+        el.l1CheckoutStatusPill.textContent = `Executing Hop 1/${legs.length}...`;
+        const logLines = [
+          `Mode       : Automated ${legs.length}-Hop Non-Custodial Relay`,
+          `Route      : ${(ck.solverQuote.route || []).join(' -> ')}`,
+          `Relay Addr : ${hop0OutMeta.chain} ${relayW.address}${relayW.ephemeral ? ' (deterministic in-RAM key)' : ''}`,
+          `Final Dest : ${ck.destAddr}`,
+        ];
+        const flushLog = () => {
+          el.l1CheckoutReceipt.classList.remove('hidden');
+          el.l1CheckoutReceipt.textContent = logLines.join('\n');
+        };
+        flushLog();
+
+        const executeRelayDownstream = async (legIdx, arrivedAmtAtomic) => {
+          const curLeg = legs[legIdx];
+          if (!curLeg) return;
+          const isFinal = legIdx === legs.length - 1;
+          const curInMeta = client.SUPERDEX_COMPLIANT_CATALOG[curLeg.inputAsset];
+          const curOutMeta = client.SUPERDEX_COMPLIANT_CATALOG[curLeg.outputAsset];
+          const curWallet = ck.relayWallets?.[curInMeta?.chain] || deriveRelayWalletForChain(curInMeta?.chain);
+          const nextDest = isFinal
+            ? ck.destAddr
+            : (ck.relayWallets?.[curOutMeta?.chain] || deriveRelayWalletForChain(curOutMeta?.chain))?.address;
+          const legAmt = BigInt(arrivedAmtAtomic || curLeg.amountInAtomic || '0');
+          el.l1CheckoutStatusPill.textContent = `Executing Hop ${legIdx + 1}/${legs.length}...`;
+          logLines.push(`Hop ${legIdx + 1}/${legs.length}    : Signing ${curLeg.inputAsset} -> ${curLeg.outputAsset} (${curLeg.venue})...`);
+          flushLog();
+
+          if (curLeg.venue === 'rfq_vault') {
+            const vaultAddr = engineState.vaultAddresses[curInMeta.chain];
+            if (!vaultAddr) throw new Error(`No ${curInMeta.chain} threshold vault configured for final solver hop`);
+            const subSq = curLeg.solverQuote;
+            const minOutFinal = (BigInt(subSq?.guaranteedOutAtomic || curLeg.guaranteedOutAtomic || '1') * BigInt(10000 - slippageBps)) / 10000n;
+            const rfqMemo = client.buildSwapMemo({
+              outputAsset: curLeg.outputAsset,
+              destChain: curOutMeta.chain,
+              destAddr: ck.destAddr,
+              minOutAtomic: (minOutFinal > 0n ? minOutFinal : 1n).toString(),
+              activateXahAccount: Boolean(ck.wantActivateXah && curLeg.outputAsset === 'EVR'),
+            });
+            if (curInMeta.chain === 'XRP' || curInMeta.chain === 'XAH') {
+              const isXah = curInMeta.chain === 'XAH';
+              const acc = await (await fetch(`${isXah ? '/api/l1/xahau-account' : '/api/l1/xrpl-account'}?address=${encodeURIComponent(curWallet.address)}`, { cache: 'no-store' })).json();
+              if (!acc.ok || !acc.exists) throw new Error(`Intermediate ${curInMeta.chain} relay account not funded`);
+              const payTx = txCodecs.buildXrplPayment({
+                account: curWallet.address,
+                destination: vaultAddr,
+                amount: legAmt.toString(),
+                feeDrops: String(acc.recommendedFeeDrops || (isXah ? '1500' : '25')),
+                sequence: Number(acc.sequence),
+                memoText: rfqMemo,
+                ...(isXah ? { networkId: 21337 } : {}),
+              });
+              const signed = txCodecs.signXrplSingleSigAny(payTx, curWallet.seed);
+              const bc = await (await fetch(isXah ? '/api/l1/xahau-broadcast' : '/api/l1/xrpl-broadcast', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ txBlobHex: signed.txBlobHex, txHash: signed.txHash }),
+              })).json();
+              if (!bc.ok) throw new Error(bc.error || 'Relay RFQ vault deposit failed');
+              logLines.push(`Hop ${legIdx + 1} TX   : ${bc.txHash} -> Vault ${shortenAddr(vaultAddr, 8, 6)}`);
+              flushLog();
+              startLiveRfqPolling(ck, bc.txHash);
+              return;
+            }
+            if (curInMeta.chain === 'XLM') {
+              const acc = await (await fetch(`/api/l1/stellar-account?address=${encodeURIComponent(curWallet.address)}`, { cache: 'no-store' })).json();
+              if (!acc.ok || !acc.exists) throw new Error('Intermediate Stellar relay account not funded');
+              const txBody = txCodecs.buildStellarPaymentTx({
+                source: curWallet.address,
+                destination: vaultAddr,
+                amountStroops: legAmt,
+                feeStroops: 200,
+                sequence: BigInt(acc.nextSequence || (BigInt(acc.sequence || '0') + 1n)),
+                memoText: rfqMemo.slice(0, 28),
+              });
+              const sig = txCodecs.signStellarTx(txBody, client.hexToBytes(curWallet.privKeyHex));
+              const env = txCodecs.attachStellarSignatures(txBody, [sig]);
+              const bc = await (await fetch('/api/l1/stellar-broadcast', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ envelopeBase64: env.toString('base64') }),
+              })).json();
+              if (!bc.ok) throw new Error(bc.error || 'Relay Stellar vault deposit failed');
+              logLines.push(`Hop ${legIdx + 1} TX   : ${bc.txHash} -> Vault ${shortenAddr(vaultAddr, 8, 6)}`);
+              flushLog();
+              startLiveRfqPolling(ck, bc.txHash);
+              return;
+            }
+            logLines.push(`Hop ${legIdx + 1} Info : Vault deposit ready (${curInMeta.chain} ${legAmt} -> ${vaultAddr} | memo=${rfqMemo})`);
+            flushLog();
+            return;
+          }
+
+          // Fresh live quote for downstream DEX/bridge leg
+          const qRes = await (await fetch('/api/federation/quote', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              inputAsset: curLeg.inputAsset,
+              outputAsset: curLeg.outputAsset,
+              amountInAtomic: legAmt.toString(),
+              slippageBps,
+              dry: false,
+              destAddr: nextDest,
+              refundAddr: curWallet.address,
+              preferredExecutionMode: 'passthrough_upstream',
+              timeoutMs: 7000,
+            }),
+          })).json();
+          const sq = qRes?.bestSolverQuote;
+          if (!qRes?.ok || !sq) throw new Error(qRes?.reason || `Downstream hop ${legIdx + 1} quote failed`);
+
+          if (curLeg.venue === 'evm_dex_aggregator' && sq.dexQuote) {
+            const chainId = Number(sq.chainId || 1);
+            const built = await (await fetch('/api/l1/evm-build-dex-tx', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                provider: sq.dexQuote.provider,
+                chainId,
+                senderAddress: curWallet.address,
+                recipientAddress: nextDest,
+                slippageBps,
+                amountInAtomic: legAmt.toString(),
+                nativeValueWei: curInMeta.tokenContract ? '0' : legAmt.toString(),
+                dexQuote: sq.dexQuote,
+              }),
+            })).json();
+            if (!built.ok) throw new Error(built.error || 'Downstream EVM DEX build failed');
+            const acc = await (await fetch(`/api/l1/evm-account?chainId=${chainId}&address=${encodeURIComponent(curWallet.address)}`, { cache: 'no-store' })).json();
+            if (!acc.ok) throw new Error('Downstream EVM account read failed');
+            const signed = evm.signEvmTransaction({
+              chainId, nonce: BigInt(acc.nonce || '0'), to: built.to, value: BigInt(built.value || '0'),
+              data: built.data, gasLimit: BigInt(built.gasLimit || '350000'),
+              maxFeePerGas: BigInt(acc.maxFeePerGasWei), maxPriorityFeePerGas: BigInt(acc.maxPriorityFeePerGasWei),
+              privKey32: curWallet.privKeyHex,
+            });
+            const bc = await (await fetch('/api/l1/evm-broadcast', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ chainId, rawTxHex: signed.rawHex }),
+            })).json();
+            if (!bc.ok) throw new Error(bc.error || 'Downstream EVM DEX broadcast failed');
+            logLines.push(`Hop ${legIdx + 1} TX   : ${bc.txHash} (Settled -> ${shortenAddr(nextDest, 8, 6)})`);
+            el.l1CheckoutStatusPill.textContent = isFinal ? 'Settled Multi-Hop' : `Hop ${legIdx + 1} Submitted`;
+            flushLog();
+            if (isFinal) showToast(`Auto ${legs.length}-hop swap SETTLED to ${shortenAddr(ck.destAddr, 8, 6)}!`);
+            return;
+          }
+
+          if (curLeg.venue === 'solana_jupiter' && sq.jupiterQuote) {
+            const txJson = await (await fetch('/api/l1/jupiter-swap-tx', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ quoteResponse: sq.jupiterQuote, userPublicKey: curWallet.address }),
+            })).json();
+            if (!txJson.ok || !txJson.swapTransaction) throw new Error(txJson.error || 'Downstream Jupiter tx failed');
+            const signedSol = txCodecs.signSolanaWireTransaction({
+              wireBase64: txJson.swapTransaction,
+              signerPriv32: client.hexToBytes(curWallet.secretKeyHex || curWallet.privKeyHex),
+              requireFeePayer: true,
+            });
+            const bc = await (await fetch('/api/l1/solana-broadcast', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ signedTxBase64: signedSol.signedBase64 || signedSol.wireBase64 }),
+            })).json();
+            if (!bc.ok) throw new Error(bc.error || 'Downstream Solana broadcast failed');
+            logLines.push(`Hop ${legIdx + 1} TX   : ${bc.txHash}`);
+            el.l1CheckoutStatusPill.textContent = isFinal ? 'Settled Multi-Hop' : `Hop ${legIdx + 1} Submitted`;
+            flushLog();
+            return;
+          }
+
+          logLines.push(`Hop ${legIdx + 1} Info : Ready (${curLeg.venue}, out=${sq.guaranteedOutAtomic})`);
+          flushLog();
+        };
+
+        // Allocate Leg 0 targeting intermediate non-custodial relay address
+        const refund0 = signerAddressForChain(loadedLocalSigner, ck.fromMeta.chain) || deriveRelayWalletForChain(ck.fromMeta.chain)?.address || null;
+        const leg0Res = await (await fetch('/api/federation/quote', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            inputAsset: hop0.inputAsset,
+            outputAsset: hop0.outputAsset,
+            amountInAtomic: ck.quote.amtIn.toString(),
+            slippageBps,
+            dry: false,
+            destAddr: relayW.address,
+            refundAddr: refund0,
+            preferredExecutionMode: 'passthrough_upstream',
+            timeoutMs: 7500,
+          }),
+        })).json();
+        if (!leg0Res?.ok || !leg0Res.bestSolverQuote) {
+          throw new Error(leg0Res?.reason || `Hop 1 (${hop0.inputAsset} -> ${hop0.outputAsset}) allocation failed`);
+        }
+        const leg0Quote = leg0Res.bestSolverQuote;
+        logLines.push(`Hop 1/${legs.length}    : Allocated ${leg0Quote.venue} -> ${shortenAddr(relayW.address, 8, 6)}`);
+        if (leg0Quote.depositAddress) {
+          ck.depositAddr = leg0Quote.depositAddress;
+          ck.memo = leg0Quote.depositMemo || '';
+          logLines.push(`Hop 1 Dep  : ${leg0Quote.depositAddress}${leg0Quote.depositMemo ? ` (memo: ${leg0Quote.depositMemo})` : ''}`);
+          const uriInfo = client.buildL1DepositUri({
+            chain: ck.fromMeta.chain,
+            vaultAddress: ck.depositAddr,
+            amountDecimal: ck.amountDecimal || '0',
+            memo: ck.memo || '',
+            assetConfig: ck.fromMeta,
+          });
+          ck.uri = uriInfo.uri;
+          el.l1CheckoutUriLink.href = uriInfo.uri;
+          if (el.l1CheckoutQrBox) el.l1CheckoutQrBox.classList.remove('hidden');
+          renderLiveCheckoutQr();
+        }
+        flushLog();
+        el.l1CheckoutStatusPill.textContent = `Hop 1/${legs.length} Armed (Auto-Relay)`;
+        stopLiveRfqPolling();
+        if (leg0Quote.depositAddress && ['near_intents_1click', 'thorchain_maya', 'lifi_crosschain', 'skip_go'].includes(leg0Quote.venue)) {
+          liveRfqPollTimer = setInterval(async () => {
+            try {
+              const qs = new URLSearchParams({ venue: leg0Quote.venue, depositAddress: leg0Quote.depositAddress });
+              const st = await (await fetch(`/api/federation/passthrough-status?${qs.toString()}`, { cache: 'no-store' })).json();
+              if (st?.ok && st.status === 'SUCCESS') {
+                stopLiveRfqPolling();
+                logLines.push(`Hop 1/${legs.length}    : SETTLED -> triggering Hop 2/${legs.length} automatically...`);
+                flushLog();
+                await executeRelayDownstream(1, legs[1]?.amountInAtomic);
+              }
+            } catch {
+              // keep polling
+            }
+          }, 6000);
+        }
+        showToast(`Auto ${legs.length}-hop relay armed: send Hop 1 deposit and SuperDex executes Hop 2 automatically.`);
+        return;
       }
 
       // B. Direct XRPL / Xahau origin-chain transfer (works for BOTH rfq_vault AND passthrough_upstream!)

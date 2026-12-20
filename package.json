@@ -16,6 +16,7 @@
     "sim:evr-xmr": "node sim/simulate-evr-xmr-live.js",
     "mainnet:prove-evr-xmr-bidirectional": "node deploy/mainnet/prove-bidirectional-evr-xmr-mainnet.js",
     "test": "node --test --test-timeout=60000 test/*.test.js",
+    "verify:execution": "node scripts/verify-all-39-execution.js",
     "demo": "node sim/demo.js",
     "build": "node scripts/build-contract.js",
     "build:web": "node scripts/build-web.js",

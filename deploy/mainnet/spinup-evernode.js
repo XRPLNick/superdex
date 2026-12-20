@@ -54,6 +54,17 @@ const {
 } = require('../../src/chains/tx-codecs');
 const { deriveSingleKeyTaprootWallet } = require('../../src/chains/bitcoin-taproot');
 const { generateMoneroStandardWallet } = require('../../src/chains/monero');
+const { deriveEvmWalletFromPrivKey } = require('../../src/chains/evm');
+const { deriveCosmosWalletFromPrivKey } = require('../../src/chains/cosmos');
+const { deriveMoveWalletFromPrivKey } = require('../../src/chains/sui-iota');
+const { deriveAlgorandWalletFromPrivKey } = require('../../src/chains/algorand');
+const { deriveCardanoWalletFromPrivKey } = require('../../src/chains/cardano');
+const { solanaAddressFromEd25519Pub } = require('../../src/chains/solana');
+const {
+  deriveDogecoinSingleKeyWallet,
+  deriveZcashTransparentWallet,
+  deriveDashSingleKeyWallet,
+} = require('../../src/chains/zcash-dash');
 const {
   buildSafeEnclaveImageRef,
   normalizeAndValidateCustomDomain,
@@ -69,6 +80,13 @@ const { retireMasterKey, retireStellarMasterKey } = require('../local/retire-mas
 const { generateTraderIdentity, signSuperDexAction } = require('../../sdk/superdex-client');
 const {
   XrplNativeDexVenue,
+  StellarNativeSdexVenue,
+  EvmDexAggregatorVenue,
+  LifiCrossChainVenue,
+  SkipGoCosmosVenue,
+  AlgorandVestigeDexVenue,
+  CardanoMinswapDexVenue,
+  ChainflipVenue,
   NearIntents1ClickVenue,
   ThorchainMayaVenue,
   SolanaJupiterVenue,
@@ -1087,6 +1105,63 @@ async function ensureAllChainWallets() {
     }
   }
 
+  // Ensure deterministic 0o600 trader/solver wallets exist across all executable L1 chains
+  const ensureChainW = (key, factory) => {
+    if (!wallets.trader[key]) {
+      wallets.trader[key] = factory();
+      dirty = true;
+    }
+  };
+  ensureChainW('SOL', () => {
+    const p = crypto.randomBytes(32);
+    const pub = Buffer.from(ed25519.getPublicKey(p));
+    return { address: solanaAddressFromEd25519Pub(pub), privKeyHex: p.toString('hex'), pubKeyHex: pub.toString('hex') };
+  });
+  ensureChainW('ALGO', () => {
+    const w = deriveAlgorandWalletFromPrivKey(crypto.randomBytes(32));
+    return { address: w.address, privKeyHex: w.privKey32.toString('hex'), pubKeyHex: w.pubKeyHex };
+  });
+  ensureChainW('ADA', () => {
+    const w = deriveCardanoWalletFromPrivKey(crypto.randomBytes(32), 'mainnet');
+    return { address: w.address, privKeyHex: w.privKey32.toString('hex'), pubKeyHex: w.pubKeyHex };
+  });
+  ensureChainW('NIGHT', () => ({ ...wallets.trader.ADA }));
+  ensureChainW('ETH', () => {
+    const w = deriveEvmWalletFromPrivKey(crypto.randomBytes(32));
+    return { address: w.address, xdcAddress: w.xdcAddress, privKeyHex: w.privKeyHex, pubKeyHex: w.pubKeyCompressedHex };
+  });
+  for (const evmSym of ['AVAX', 'FLR', 'XDC', 'HBAR', 'VET']) {
+    ensureChainW(evmSym, () => ({
+      address: evmSym === 'XDC' ? wallets.trader.ETH.xdcAddress : wallets.trader.ETH.address,
+      privKeyHex: wallets.trader.ETH.privKeyHex,
+      pubKeyHex: wallets.trader.ETH.pubKeyHex,
+    }));
+  }
+  ensureChainW('ATOM', () => {
+    const w = deriveCosmosWalletFromPrivKey(crypto.randomBytes(32), 'cosmos');
+    return { address: w.address, privKeyHex: w.privKeyHex, pubKeyHex: w.pubKeyHex };
+  });
+  ensureChainW('SUI', () => {
+    const w = deriveMoveWalletFromPrivKey(crypto.randomBytes(32), 'SUI');
+    return { address: w.address, privKeyHex: w.privKeyHex, pubKeyHex: w.pubKeyHex };
+  });
+  ensureChainW('IOTA', () => {
+    const w = deriveMoveWalletFromPrivKey(crypto.randomBytes(32), 'IOTA');
+    return { address: w.address, privKeyHex: w.privKeyHex, pubKeyHex: w.pubKeyHex };
+  });
+  ensureChainW('DOGE', () => {
+    const w = deriveDogecoinSingleKeyWallet(crypto.randomBytes(32), { network: 'mainnet' });
+    return { address: w.address, privKeyHex: w.privKey32.toString('hex'), scriptPubKeyHex: w.scriptPubKeyHex };
+  });
+  ensureChainW('ZEC', () => {
+    const w = deriveZcashTransparentWallet(crypto.randomBytes(32), { network: 'mainnet' });
+    return { address: w.address, privKeyHex: w.privKey32.toString('hex'), scriptPubKeyHex: w.scriptPubKeyHex };
+  });
+  ensureChainW('DASH', () => {
+    const w = deriveDashSingleKeyWallet(crypto.randomBytes(32), { network: 'mainnet' });
+    return { address: w.address, privKeyHex: w.privKey32.toString('hex'), scriptPubKeyHex: w.scriptPubKeyHex };
+  });
+
   if (dirty) {
     writeJsonAtomic(WALLETS_FILE, wallets, 0o600);
     writeJsonAtomic(
@@ -1374,15 +1449,22 @@ function buildAllVenuesRouter(config, { protocolFeeBps = 25, solverSpreadBps = 3
   const venues = [
     new XrplNativeDexVenue({ chain: 'XAH', rpcUrl: XAHAU_RPC_URL, config }),
     new XrplNativeDexVenue({ chain: 'XRP', rpcUrl: config?.rpc?.xrp?.rpcUrl || 'https://xrplcluster.com', config }),
+    new StellarNativeSdexVenue({ horizonUrl: STELLAR_HORIZON_URL, config }),
+    new SolanaJupiterVenue({ config }),
+    new EvmDexAggregatorVenue({ config }),
+    new AlgorandVestigeDexVenue({ config }),
+    new CardanoMinswapDexVenue({ config }),
     new NearIntents1ClickVenue({ config }),
     new ThorchainMayaVenue({ config }),
-    new SolanaJupiterVenue({ config }),
+    new ChainflipVenue({ config }),
+    new LifiCrossChainVenue({ config }),
+    new SkipGoCosmosVenue({ config }),
     new PublicSpotOrderbookVenue({ config, krakenClient, bitrueClient }),
   ];
   return new LiquidityAggregatorRouter({
     config,
     venues,
-    pivotAssets: ['XAH', 'RLUSD', 'XRP', 'BTC', 'USDC_SOL'],
+    pivotAssets: ['XAH', 'RLUSD', 'XRP', 'SOL', 'BTC', 'USDC_SOL', 'ETH', 'XLM', 'ADA', 'AVAX', 'ATOM'],
     protocolFeeBps,
     solverSpreadBps,
   });

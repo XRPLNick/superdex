@@ -20,7 +20,18 @@ const SUPPORTED_CHAINS = [
   'BTC', 'LTC', 'XMR', 'ZEC', 'DASH', 'SOL', 'ALGO', 'NEAR', 'ADA', 'XRP', 'XAH', 'XLM',
   'ETH', 'HBAR', 'XDC', 'XPR', 'DOGE', 'AVAX', 'CC', 'SUI', 'ATOM', 'DOT', 'FLR', 'NIGHT', 'VET', 'KAS', 'IOTA',
 ];
-const VALID_EXECUTION_MODES = new Set(['rfq_vault', 'native_l1_dex', 'passthrough_upstream']);
+const VALID_EXECUTION_MODES = new Set(['rfq_vault', 'native_l1_dex', 'passthrough_upstream', 'multihop_auto_relay']);
+
+/**
+ * Derives a deterministic 32-byte hex private key for non-custodial in-RAM multi-hop
+ * intermediate relay/refund wallets across any supported chain (zero Node built-ins).
+ */
+function deriveDeterministicRelayKeyHex(masterSecretHex, chain) {
+  const secret = String(masterSecretHex || '').trim().toLowerCase();
+  const c = String(chain || '').trim().toUpperCase();
+  if (!secret || !c) throw new Error('masterSecretHex and chain are required');
+  return bytesToHex(keccak_256(utf8ToBytes(`superdex-multihop-relay-v1:${c}:${secret}`)));
+}
 
 /**
  * Browser-safe (zero Node built-ins) L1 address syntax validator across all 27 chains.
@@ -752,7 +763,7 @@ function signExecutableSolverQuote(params, secretKeyHex) {
     amountInAtomic: amountInBig.toString(),
     guaranteedOutAtomic: guaranteedOutBig.toString(),
     activateXahAccount: Boolean(params.activateXahAccount),
-    venue: String(params.venue || 'direct_l1_solver').trim().slice(0, 64),
+    venue: String(params.venue || 'direct_l1_solver').trim().slice(0, 160),
     route: route.length >= 2 ? route : [inputAsset, outputAsset],
     issuedAtMs: Math.floor(issuedAtMs),
     expiresAtMs: Math.floor(expiresAtMs),
@@ -778,6 +789,46 @@ function signExecutableSolverQuote(params, secretKeyHex) {
   }
   if (params.jupiterQuote && typeof params.jupiterQuote === 'object' && !Array.isArray(params.jupiterQuote)) {
     payload.jupiterQuote = params.jupiterQuote;
+  }
+  if (params.subVenue) payload.subVenue = String(params.subVenue).trim().slice(0, 64);
+  if (params.chainId !== undefined && params.chainId !== null) payload.chainId = Number(params.chainId);
+  if (params.bridgeTool) payload.bridgeTool = String(params.bridgeTool).trim().slice(0, 64);
+  if (params.fromChainId) payload.fromChainId = String(params.fromChainId).trim().slice(0, 48);
+  if (params.toChainId) payload.toChainId = String(params.toChainId).trim().slice(0, 48);
+  if (params.approvalAddress) payload.approvalAddress = String(params.approvalAddress).trim().slice(0, 128);
+  if (Array.isArray(params.stellarPath)) payload.stellarPath = params.stellarPath;
+  if (params.dexQuote && typeof params.dexQuote === 'object' && !Array.isArray(params.dexQuote)) {
+    payload.dexQuote = params.dexQuote;
+  }
+  if (params.vestigeQuote && typeof params.vestigeQuote === 'object' && !Array.isArray(params.vestigeQuote)) {
+    payload.vestigeQuote = params.vestigeQuote;
+  }
+  if (params.minswapEstimate && typeof params.minswapEstimate === 'object' && !Array.isArray(params.minswapEstimate)) {
+    payload.minswapEstimate = params.minswapEstimate;
+  }
+  if (params.lifiTransactionRequest && typeof params.lifiTransactionRequest === 'object' && !Array.isArray(params.lifiTransactionRequest)) {
+    payload.lifiTransactionRequest = params.lifiTransactionRequest;
+  }
+  if (params.skipRoute && typeof params.skipRoute === 'object' && !Array.isArray(params.skipRoute)) {
+    payload.skipRoute = params.skipRoute;
+  }
+  if (params.hopCount !== undefined && params.hopCount !== null) {
+    payload.hopCount = Math.max(1, Math.min(8, Number(params.hopCount)));
+  }
+  if (Array.isArray(params.legs) && params.legs.length > 0) {
+    payload.legs = params.legs;
+  }
+  if (params.chainedMultiHop) {
+    payload.chainedMultiHop = true;
+  }
+  if (params.chainedDestAddr !== undefined && params.chainedDestAddr !== null && String(params.chainedDestAddr).trim() !== '') {
+    payload.chainedDestAddr = String(params.chainedDestAddr).trim().slice(0, 160);
+  }
+  if (params.chainedXrplCrossCurrency && typeof params.chainedXrplCrossCurrency === 'object' && !Array.isArray(params.chainedXrplCrossCurrency)) {
+    payload.chainedXrplCrossCurrency = params.chainedXrplCrossCurrency;
+  }
+  if (params.chainedStellarPathPayment) {
+    payload.chainedStellarPathPayment = true;
   }
 
   return signSuperDexAction(payload, secretKeyHex);
@@ -885,7 +936,27 @@ function verifyExecutableSolverQuote(
     if (requireDepositAddress && executionMode === 'passthrough_upstream') {
       const inAssetKey = String(signedQuote.inputAsset || '').toUpperCase();
       const inChain = SUPERDEX_COMPLIANT_CATALOG[inAssetKey]?.chain || inAssetKey.replace(/^USDC_|^EURC_/, '');
-      if (!signedQuote.depositAddress || !isValidChainAddress(inChain, signedQuote.depositAddress)) {
+      const venueStr = String(signedQuote.venue || '');
+      const hasValidDepositAddr = Boolean(signedQuote.depositAddress && isValidChainAddress(inChain, signedQuote.depositAddress));
+      const hasLifiExecTx = Boolean(
+        (venueStr === 'lifi_crosschain' || venueStr.startsWith('lifi_crosschain+')) &&
+        signedQuote.lifiTransactionRequest &&
+        typeof signedQuote.lifiTransactionRequest === 'object' &&
+        (signedQuote.lifiTransactionRequest.data || signedQuote.lifiTransactionRequest.to)
+      );
+      const hasSkipExecRoute = Boolean(
+        (venueStr === 'skip_go' || venueStr.startsWith('skip_go+')) &&
+        signedQuote.skipRoute &&
+        typeof signedQuote.skipRoute === 'object' &&
+        Array.isArray(signedQuote.skipRoute.operations)
+      );
+      const hasEvmChainedDex = Boolean(
+        venueStr.startsWith('evm_dex_aggregator+') &&
+        signedQuote.dexQuote &&
+        typeof signedQuote.dexQuote === 'object' &&
+        signedQuote.chainedDestAddr
+      );
+      if (!hasValidDepositAddr && !hasLifiExecTx && !hasSkipExecRoute && !hasEvmChainedDex) {
         return { ok: false, error: 'invalid_passthrough_deposit_address' };
       }
     }
@@ -901,8 +972,12 @@ function verifyExecutableSolverQuote(
       publicKeyHex: pubHex,
       executionMode,
       guaranteedOutAtomic: guaranteedOutBig.toString(),
-      venue: String(signedQuote.venue || 'direct_l1_solver'),
+      venue: String(signedQuote.venue || 'direct_l1_solver').slice(0, 160),
       route: Array.isArray(signedQuote.route) ? signedQuote.route : [signedQuote.inputAsset, signedQuote.outputAsset],
+      hopCount: Number(signedQuote.hopCount || Math.max(1, (Array.isArray(signedQuote.route) ? signedQuote.route.length : 2) - 1)),
+      legs: Array.isArray(signedQuote.legs) ? signedQuote.legs : [],
+      chainedMultiHop: Boolean(signedQuote.chainedMultiHop),
+      chainedDestAddr: signedQuote.chainedDestAddr || null,
       depositAddress: signedQuote.depositAddress || null,
       depositMemo: signedQuote.depositMemo ?? null,
       boundDestAddr: signedQuote.boundDestAddr || null,
@@ -1829,6 +1904,7 @@ module.exports = {
   utf8ToBytes,
   generateTraderIdentity,
   deriveTraderIdentity,
+  deriveDeterministicRelayKeyHex,
   signSuperDexAction,
   verifySuperDexAction,
   generateQuoteId,

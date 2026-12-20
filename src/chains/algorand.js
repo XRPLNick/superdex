@@ -285,6 +285,75 @@ function assembleSignedAlgorandFrostTx({ txnMsgpack, signature64, signerPub32 = 
   };
 }
 
+function deriveAlgorandWalletFromPrivKey(privKey32) {
+  const priv = Buffer.isBuffer(privKey32)
+    ? privKey32
+    : privKey32 instanceof Uint8Array
+      ? Buffer.from(privKey32)
+      : Buffer.from(String(privKey32 || '').trim().replace(/^0x/i, ''), 'hex');
+  if (priv.length !== 32) {
+    throw new Error(`Algorand Ed25519 private key must be 32 bytes (got ${priv.length})`);
+  }
+  const pub32 = Buffer.from(ed25519.getPublicKey(Uint8Array.from(priv)));
+  return {
+    privKey32: priv,
+    pubKey32: pub32,
+    pubKeyHex: pub32.toString('hex'),
+    address: encodeAlgorandAddress(pub32),
+  };
+}
+
+/**
+ * Signs an Algorand ARC-1 / Vestige v4 atomic transaction group (`[{ txn: base64, signers?: [...] }]`)
+ * and concatenates the canonical MsgPack `SignedTxn` payloads for direct POST to `/v2/transactions`.
+ */
+function signAlgorandAtomicTxGroup({ txns, privKey32, signerAddress = null }) {
+  if (!Array.isArray(txns) || txns.length === 0) {
+    throw new Error('signAlgorandAtomicTxGroup requires a non-empty txns array');
+  }
+  const wallet = deriveAlgorandWalletFromPrivKey(privKey32);
+  if (signerAddress && signerAddress !== wallet.address) {
+    throw new Error(`Algorand signerAddress mismatch (${signerAddress} !== ${wallet.address})`);
+  }
+
+  const signedBlobs = [];
+  const txids = [];
+  for (const item of txns) {
+    const rawB64 = typeof item === 'string' ? item : (item?.txn || item?.signedTxn || '');
+    const rawBuf = Buffer.isBuffer(item) ? item : Buffer.from(String(rawB64).trim(), 'base64');
+    if (rawBuf.length === 0) {
+      throw new Error('Empty transaction entry in Algorand atomic group');
+    }
+    const skipUserSig = Boolean(
+      item && typeof item === 'object' && Array.isArray(item.signers) && item.signers.length === 0
+    );
+    if (skipUserSig) {
+      signedBlobs.push(rawBuf);
+      continue;
+    }
+    const signingBytes = Buffer.concat([Buffer.from('TX', 'ascii'), rawBuf]);
+    const sig64 = Buffer.from(ed25519.sign(Uint8Array.from(signingBytes), Uint8Array.from(wallet.privKey32)));
+    const assembled = assembleSignedAlgorandFrostTx({
+      txnMsgpack: rawBuf,
+      signature64: sig64,
+      signerPub32: wallet.pubKey32,
+    });
+    signedBlobs.push(assembled.signedBytes);
+    txids.push(assembled.txid);
+  }
+
+  const signedGroupBytes = Buffer.concat(signedBlobs);
+  return {
+    address: wallet.address,
+    signedGroupBytes,
+    signedGroupBase64: signedGroupBytes.toString('base64'),
+    signedGroupHex: signedGroupBytes.toString('hex'),
+    signedTxnsBase64: signedBlobs.map((b) => b.toString('base64')),
+    txids,
+    primaryTxid: txids[0] || null,
+  };
+}
+
 module.exports = {
   sha512_256,
   base32EncodeNoPad,
@@ -296,4 +365,6 @@ module.exports = {
   buildAlgorandPayTx,
   buildAlgorandAssetTransferTx,
   assembleSignedAlgorandFrostTx,
+  deriveAlgorandWalletFromPrivKey,
+  signAlgorandAtomicTxGroup,
 };

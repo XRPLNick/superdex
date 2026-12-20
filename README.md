@@ -49,7 +49,7 @@ The exchange runs inside a single deterministic HotPocket round loop (`observe �
 | Capability | Design |
 |---|---|
 | **All-in-One on Evernode** | Deploys `7-of-10` BFT validators, Web Trading Terminal (`/`), and Private Operator Dashboard (`/operator` with live 14-day shutoff countdown, EVR fuel runway & webhook alerts) over Let's Encrypt HTTPS. |
-| **Zero-Prefund Liquidity & Federation** | Out-of-the-box `$0`-float pass-through execution (Xahau/XRPL DEX, Jupiter, SDEX, NEAR 1Click, THORChain) plus competitive RFQ solvers (`FederatedSolverMesh`) with Xahau on-chain auto-discovery. |
+| **Automatic Multi-Hop & `$0`-Prefund Routing** | Finds and executes optimal `1..4`-hop routes across 12 native DEXs & cross-chain protocols (Xahau/XRPL DEX, Stellar SDEX, Jupiter, KyberSwap/Velora/OpenOcean, Vestige v4, Minswap, NEAR 1Click, THORChain, LI.FI, Skip Go IBC, Chainflip) plus `FederatedSolverMesh` — supporting Direct 1-Hop, Single-Tx Destination-Chained Multi-Hop (`SendMax`, Stellar `PathPayment`, EVM receiver chaining), 4-Hop Solver RFQ, and Automated Non-Custodial Multi-Step Relay + Composite Passthrough+Solver bridging. |
 | **Hybrid CLOB, Slip AMM & Streaming** | Interleaves a zero-gas limit order book with a slip-based AMM, atomic multi-hop routing, streaming sub-swaps, and RFC-27/39 Everlink `ILP/STREAM` clearing. |
 | **Threshold FROST, CLSAG & Zero Custody** | RFC 9591 `schnorr_FROST` (`BTC`/`LTC` Taproot), `ed25519_FROST` (`SOL`, `ADA`, `ALGO`, `NEAR`), 2-round `FROST-CLSAG` + `Bulletproofs+` (`XMR`), and `MultiSig` (`XAH`, `XRP`, `XLM`) with retired vault master keys. |
 | **Safe Enclave & `7-of-10` BFT** | Envelope-encrypts key shares (`AES-256-GCM` + `tmpfs` `/run/secrets/superdex_kek`) inside isolated volumes across 10 BGP-ASN-diverse `evrPanel` hosts (`f = 3` fault tolerance). |
@@ -64,9 +64,9 @@ The exchange runs inside a single deterministic HotPocket round loop (`observe �
 |---|---|---|
 | **Taproot & UTXO** | `BTC` · `LTC` · `ZEC` · `DASH` · `DOGE` · `KAS` | `t-of-n` `schnorr_FROST` BIP-341 Taproot (`bc1p…` / `ltc1p…` + `OP_CSV`) and `$0`-vault direct L1 / THORChain / NEAR 1Click |
 | **Privacy & Institutional** | `XMR` · `NIGHT` · `CC` | 2-round `t-of-n` `FROST-CLSAG` + `Bulletproofs+` (`XMR`), Midnight (`NIGHT`) ZK partner, and Canton (`CC`) CIP-0056 `PartyId` |
-| **Ed25519 FROST & Move** | `SOL` (`USDC`, `EURC`, `ZBCN`) · `ADA` · `ALGO` (`USDC`) · `NEAR` · `SUI` · `IOTA` | Zero-dep binary wire codecs (SPL/ATA, Conway CBOR, MsgPack, Borsh) co-signed via `ed25519_FROST`, Jupiter & NEAR 1Click |
-| **Native MultiSig & Remit** | `XAH` (`EVR`) · `XRP` (`RLUSD`) · `XLM` (`USDC`, `SHX`) | Irreversible master-key retirement (`asfDisableMaster` / `masterWeight=0`), Stellar SDEX, `PayChannel`, and Xahau `XLS-55d Remit` |
-| **EVM, Cosmos & ISO 20022** | `ETH` (`QNT`, `LINK`, `ONDO`, `WLFI`) · `AVAX` · `FLR` · `VET` · `XDC` · `HBAR` · `XPR` · `ATOM` · `DOT` | `$0`-vault direct pass-through (NEAR 1Click, THORChain) and federated solver delivery with native EIP-681 / Cosmos / SS58 URIs |
+| **Ed25519 FROST & Move** | `SOL` (`USDC`, `EURC`, `ZBCN`) · `ADA` · `ALGO` (`USDC`) · `NEAR` · `SUI` · `IOTA` | Zero-dep binary wire codecs (SPL/ATA, Conway CBOR, MsgPack, Borsh, Move Ed25519), Jupiter, Vestige v4, Minswap, LI.FI & NEAR 1Click |
+| **Native MultiSig & Remit** | `XAH` (`EVR`) · `XRP` (`RLUSD`) · `XLM` (`USDC`, `SHX`) | Irreversible master-key retirement (`asfDisableMaster` / `masterWeight=0`), Xahau/XRPL DEX, Stellar SDEX `PathPayment`, `PayChannel`, and `XLS-55d Remit` |
+| **EVM, Cosmos & ISO 20022** | `ETH` (`QNT`, `LINK`, `ONDO`, `WLFI`) · `AVAX` · `FLR` · `VET` · `XDC` · `HBAR` · `XPR` · `ATOM` · `DOT` | Pure-JS EIP-1559/EIP-155/Thor/Cosmos Protobuf signers, KyberSwap/Velora/OpenOcean, LI.FI, Skip Go IBC, THORChain, NEAR 1Click & federated solvers |
 
 ## Quickstart
 
@@ -91,7 +91,8 @@ npm run up -- --mode evernode --teardown      # Terminate leases & reclaim XAH r
 npm run up                                    # Instant local sandbox terminal (< 2s)
 npm run operator                              # Local Private Operator Dashboard (/operator)
 npm run update                                # Fast-forward pull & rebuild contract + browser bundle
-npm test                                      # Run full 100-test / 14-suite cryptographic & red-team verification
+npm test                                      # Run full cryptographic, aggregator, enclave & red-team test suite
+npm run verify:execution                      # Live end-to-end execution check across all 39 assets & 27 blockchains
 docker run --rm -p 8420:8420 ghcr.io/xrplnick/superdex:latest
 ```
 

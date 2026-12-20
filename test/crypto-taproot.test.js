@@ -193,6 +193,8 @@ describe('Dual-Curve RFC 9591 FROST & BIP-341 Bitcoin Taproot Vaults', () => {
     assert.notDeepEqual(q0, q1, 'Signer subset must rotate with lclSeqNo');
 
     // Bech32m invalid checksum must throw
-    assert.throws(() => decodeBech32m(encodeBech32m('bc', 1, recoveryPubX).slice(0, -1) + 'a'));
+    const encodedTaproot = encodeBech32m('bc', 1, recoveryPubX);
+    const flippedChar = encodedTaproot.endsWith('a') ? 'q' : 'a';
+    assert.throws(() => decodeBech32m(encodedTaproot.slice(0, -1) + flippedChar));
   });
 });

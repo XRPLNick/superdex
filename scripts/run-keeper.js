@@ -22,6 +22,13 @@ const path = require('path');
 const { SuperDexQuorumClient, deriveTraderIdentity } = require('../sdk/superdex-client');
 const {
   XrplNativeDexVenue,
+  StellarNativeSdexVenue,
+  EvmDexAggregatorVenue,
+  LifiCrossChainVenue,
+  SkipGoCosmosVenue,
+  AlgorandVestigeDexVenue,
+  CardanoMinswapDexVenue,
+  ChainflipVenue,
   NearIntents1ClickVenue,
   ThorchainMayaVenue,
   SolanaJupiterVenue,
@@ -185,12 +192,23 @@ function buildDefaultAggregatorRouter(config, { env = process.env } = {}) {
   const venues = [
     new XrplNativeDexVenue({ chain: 'XRP', rpcUrl: config?.rpcUrls?.XRP || 'https://xrplcluster.com', config }),
     new XrplNativeDexVenue({ chain: 'XAH', rpcUrl: config?.rpcUrls?.XAH || 'https://xahau.network', config }),
+    new StellarNativeSdexVenue({ horizonUrl: config?.rpcUrls?.XLM || 'https://horizon.stellar.org', config }),
+    new SolanaJupiterVenue({ config }),
+    new EvmDexAggregatorVenue({ config }),
+    new AlgorandVestigeDexVenue({ algodUrl: config?.rpcUrls?.ALGO || 'https://mainnet-api.algonode.cloud', config }),
+    new CardanoMinswapDexVenue({ koiosUrl: config?.rpcUrls?.ADA || 'https://api.koios.rest/api/v1', config }),
     new NearIntents1ClickVenue({ config }),
     new ThorchainMayaVenue({ config }),
-    new SolanaJupiterVenue({ config }),
+    new ChainflipVenue({ config }),
+    new LifiCrossChainVenue({ config }),
+    new SkipGoCosmosVenue({ config }),
     new PublicSpotOrderbookVenue({ config, krakenClient, bitrueClient }),
   ];
-  return new LiquidityAggregatorRouter({ config, venues });
+  return new LiquidityAggregatorRouter({
+    config,
+    venues,
+    pivotAssets: ['XAH', 'RLUSD', 'XRP', 'SOL', 'BTC', 'USDC_SOL', 'ETH', 'XLM', 'ADA', 'AVAX', 'ATOM'],
+  });
 }
 
 async function main() {

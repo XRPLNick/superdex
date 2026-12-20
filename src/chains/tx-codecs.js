@@ -165,6 +165,8 @@ const FIELD_DEFS = {
   TakerPays: [6, 4, 'amount', true],
   TakerGets: [6, 5, 'amount', true],
   Fee: [6, 8, 'amount', true],
+  SendMax: [6, 9, 'amount', true],
+  DeliverMin: [6, 10, 'amount', true],
   PublicKey: [7, 1, 'blob', true],
   SigningPubKey: [7, 3, 'blob', true],
   TxnSignature: [7, 4, 'blob', false],
@@ -323,6 +325,9 @@ function buildXrplPayment({
   account,
   destination,
   amount,
+  sendMax,
+  deliverMin,
+  flags,
   feeDrops = '12',
   sequence,
   lastLedgerSequence,
@@ -340,6 +345,13 @@ function buildXrplPayment({
     Sequence: sequence,
     SigningPubKey: signingPubKeyHex,
   };
+  if (flags !== undefined && flags !== null) tx.Flags = Number(flags) >>> 0;
+  if (sendMax !== undefined && sendMax !== null) {
+    tx.SendMax = typeof sendMax === 'bigint' ? sendMax.toString() : sendMax;
+  }
+  if (deliverMin !== undefined && deliverMin !== null) {
+    tx.DeliverMin = typeof deliverMin === 'bigint' ? deliverMin.toString() : deliverMin;
+  }
   if (lastLedgerSequence !== undefined) tx.LastLedgerSequence = lastLedgerSequence;
   if (networkId !== undefined) tx.NetworkID = networkId;
   if (destinationTag !== undefined) tx.DestinationTag = destinationTag;
@@ -1206,6 +1218,36 @@ function buildStellarPaymentTx({
   return buildStellarTransactionXdr({ source, feeStroops, sequence, memoText, operations: [op] });
 }
 
+function buildStellarPathPaymentStrictSendTx({
+  source,
+  destination,
+  sendAsset = null,
+  sendAmountStroops,
+  destAsset = null,
+  destMinStroops = 1n,
+  path = [],
+  feeStroops = 100,
+  sequence,
+  memoText = '',
+}) {
+  const hops = Array.isArray(path) ? path : [];
+  if (hops.length > 5) {
+    throw new Error(`Stellar PathPaymentStrictSend supports at most 5 intermediate path assets (got ${hops.length})`);
+  }
+  const op = Buffer.concat([
+    xdrU32(0), // no op source override
+    xdrU32(13), // OPERATION_TYPE_PATH_PAYMENT_STRICT_SEND = 13
+    xdrAsset(sendAsset),
+    xdrI64(sendAmountStroops),
+    xdrMuxedEd25519(destination),
+    xdrAsset(destAsset),
+    xdrI64(destMinStroops),
+    xdrU32(hops.length),
+    ...hops.map((a) => xdrAsset(a)),
+  ]);
+  return buildStellarTransactionXdr({ source, feeStroops, sequence, memoText, operations: [op] });
+}
+
 function buildStellarChangeTrustTx({
   source,
   asset,
@@ -1407,6 +1449,7 @@ module.exports = {
   decodeStellarPublicKey,
   buildStellarCreateAccountTx,
   buildStellarPaymentTx,
+  buildStellarPathPaymentStrictSendTx,
   buildStellarChangeTrustTx,
   buildStellarSetOptionsTx,
   buildStellarLockVaultTx,

@@ -30,6 +30,7 @@ const {
   baseForQuoteFloor,
   parsePair,
   getAssetDecimals,
+  DEFAULT_ASSETS,
 } = require('../src/core/amounts');
 const { executeHybridSwap, executeMultiHopSwap } = require('../src/core/matcher');
 const { getAmmMarginalPriceScaled } = require('../src/core/amm');
@@ -43,6 +44,7 @@ const {
   buildXahauRemit,
   signXrplSingleSigAny,
   buildStellarPaymentTx,
+  buildStellarPathPaymentStrictSendTx,
   computeStellarTxHash,
   signStellarTx,
   attachStellarSignatures,
@@ -62,6 +64,8 @@ const {
   buildCardanoCip20AuxDataCbor,
   buildCardanoTxBodyCbor,
   assembleSignedCardanoTx,
+  deriveCardanoWalletFromPrivKey,
+  signUnsignedCardanoTxCbor,
 } = require('../src/chains/cardano');
 const {
   SPL_TOKEN_PROGRAM_ID,
@@ -76,6 +80,8 @@ const {
   buildAlgorandPayTx,
   buildAlgorandAssetTransferTx,
   assembleSignedAlgorandFrostTx,
+  deriveAlgorandWalletFromPrivKey,
+  signAlgorandAtomicTxGroup,
 } = require('../src/chains/algorand');
 const {
   nearImplicitAccountFromEd25519Pub,
@@ -104,7 +110,39 @@ const {
   deriveDashSingleKeyWallet,
   dashScriptPubKeyFromAddress,
   signSingleKeyDashTx,
+  deriveDogecoinSingleKeyWallet,
+  dogecoinScriptPubKeyFromAddress,
+  signSingleKeyDogecoinTx,
 } = require('../src/chains/zcash-dash');
+const {
+  EVM_CHAIN_IDS,
+  normalizeEvmAddressHex,
+  toChecksumEvmAddress,
+  formatXdcAddress,
+  deriveEvmWalletFromPrivKey,
+  signEvmTransaction,
+  signVechainThorTransaction,
+  decodeUint256Hex,
+  encodeErc20BalanceOf,
+  encodeErc20Allowance,
+  encodeErc20Approve,
+  encodeErc20Transfer,
+  encodeUniswapV3QuoteExactInputSingle,
+  encodeUniswapV3ExactInputSingle,
+  encodeUniswapV2GetAmountsOut,
+  decodeUniswapV2AmountsOut,
+} = require('../src/chains/evm');
+const {
+  convertCosmosAddressPrefix,
+  deriveCosmosWalletFromPrivKey,
+  encodeCosmosMsgSend,
+  parseSkipGoCosmosMsg,
+  buildAndSignCosmosTx,
+} = require('../src/chains/cosmos');
+const {
+  deriveMoveWalletFromPrivKey,
+  signMoveTransactionBytes,
+} = require('../src/chains/sui-iota');
 const {
   httpRequest,
   BitcoinEsploraBinaryAdapter,
@@ -549,9 +587,41 @@ class XrplNativeDexVenue {
     const amtIn = toBigInt(amountInAtomic, 'amountInAtomic');
     if (amtIn <= 0n) return { ok: false, venue: `xrpl_dex:${this.chain}`, reason: 'zero_amount' };
     const pair = `${inputAsset}/${outputAsset}`;
-    const book = await this.fetchBook({ pair });
-    const sim = simulateL1SellBase(book.bids, amtIn);
-    if (!sim.fullyFilled || sim.quoteOut <= 0n) {
+    let bestOut = 0n;
+    let route = [inputAsset, outputAsset];
+
+    try {
+      const book = await this.fetchBook({ pair });
+      const sim = simulateL1SellBase(book.bids, amtIn);
+      if (sim.fullyFilled && sim.quoteOut > 0n) {
+        bestOut = sim.quoteOut;
+      }
+    } catch {
+      // direct book unavailable; try native auto-bridge below
+    }
+
+    // XRPL/Xahau native auto-bridging for IOU/IOU pairs (e.g. RLUSD <-> USDC_XRP via XRP)
+    const nativeSym = this.chain === 'XAH' ? 'XAH' : 'XRP';
+    if (inputAsset !== nativeSym && outputAsset !== nativeSym) {
+      try {
+        const [book1, book2] = await Promise.all([
+          this.fetchBook({ pair: `${inputAsset}/${nativeSym}` }),
+          this.fetchBook({ pair: `${nativeSym}/${outputAsset}` }),
+        ]);
+        const leg1 = simulateL1SellBase(book1.bids, amtIn);
+        if (leg1.fullyFilled && leg1.quoteOut > 0n) {
+          const leg2 = simulateL1SellBase(book2.bids, leg1.quoteOut);
+          if (leg2.fullyFilled && leg2.quoteOut > bestOut) {
+            bestOut = leg2.quoteOut;
+            route = [inputAsset, nativeSym, outputAsset];
+          }
+        }
+      } catch {
+        // ignore auto-bridge fallback errors
+      }
+    }
+
+    if (bestOut <= 0n) {
       return { ok: false, venue: `xrpl_dex:${this.chain}`, reason: 'insufficient_l1_book_depth' };
     }
     return {
@@ -560,14 +630,14 @@ class XrplNativeDexVenue {
       inputAsset,
       outputAsset,
       amountInAtomic: amtIn,
-      amountOutAtomic: sim.quoteOut,
-      route: [inputAsset, outputAsset],
+      amountOutAtomic: bestOut,
+      route,
       legs: [{
         venue: `xrpl_dex:${this.chain}`,
         inputAsset,
         outputAsset,
         amountInAtomic: amtIn.toString(),
-        amountOutAtomic: sim.quoteOut.toString(),
+        amountOutAtomic: bestOut.toString(),
       }],
     };
   }
@@ -1251,8 +1321,6 @@ const DEFAULT_NEAR_INTENTS_ASSETS = {
   XRP: 'nep141:xrp.omft.near',
   XLM: 'nep245:v2_1.omni.hot.tg:1100_111bzQBB5v7AhLyPMDwS8uJgQV24KaAPXtwyVWu2KXbbfQU6NXRCz',
   USDC_XLM: 'nep245:v2_1.omni.hot.tg:1100_111bzQBB65GxAPAVoxqmMcgYo5oS3txhqs1Uh1cgahKQUeTUq1TJu',
-  ALGO: 'nep141:algo.omft.near',
-  USDC_ALGO: 'nep141:algo-usdc.omft.near',
   ETH: 'nep141:eth.omft.near',
   LINK: 'nep141:eth-0x514910771af9ca656af840dff83e8264ecf986ca.omft.near',
   DOGE: 'nep141:doge.omft.near',
@@ -1262,31 +1330,31 @@ const DEFAULT_NEAR_INTENTS_ASSETS = {
 
 const DEFAULT_CHAIN_PROBE_ADDRESSES = {
   BTC: 'bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh',
-  LTC: 'ltc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjh0a2z9',
-  ZEC: 't1Rv4exT7bqhZqi2j7xz8bUHDMxwosrjADU',
-  DASH: 'XekiLaxnqpFb2m4NQAEcsKutZcZgcyfo6W',
-  SOL: 'So11111111111111111111111111111111111111112',
-  NEAR: 'superdex-solver.near',
-  ADA: 'addr1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh2kgdygjrsqtzq2n0yrf2493p83ks2x6f',
-  XRP: 'rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh',
+  LTC: 'LedumqBoJGyB7RRZjiwq95SHwvcmUamtDP',
+  ZEC: 't1dHZWxJ7BwWiTFnJW1mezsUSzNSa747Go5',
+  DASH: 'Xv6oLsXsBKwi1ZKzRUGkib4Ka3qBQPcvSV',
+  SOL: 'Gsc6hiSDX4CJjfM9KFotMabQrvq3cTqgriwb9URDMpY8',
+  NEAR: 'ebd607b6e56d88302ec6720698a56a4997d05d204284b86e39f7edd24296f649',
+  ADA: 'addr1vxsw85yqhkrcqavcgy96s2sc455rm84hln29vnc5k03tgjgjcxues',
+  XRP: 'rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe',
   XAH: 'rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh',
-  XLM: 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN',
-  ALGO: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAY5HFKQ',
-  ETH: '0x000000000000000000000000000000000000dEaD',
-  AVAX: '0x000000000000000000000000000000000000dEaD',
-  FLR: '0x000000000000000000000000000000000000dEaD',
-  VET: '0x000000000000000000000000000000000000dEaD',
-  XDC: 'xdc000000000000000000000000000000000000dEaD',
+  XLM: 'GA2226DVH7XAGTRL7LELZ35V5QEAJDVQZLZOEKEIMXBGHB3CB5FCYYPH',
+  ALGO: '5PLAPNXFNWEDALWGOIDJRJLKJGL5AXJAIKCLQ3RZ67W5EQUW6ZETXZ3ZV4',
+  ETH: '0x86B81E756b4463bB7f885ebdd2336df112b25C99',
+  AVAX: '0x86B81E756b4463bB7f885ebdd2336df112b25C99',
+  FLR: '0x86B81E756b4463bB7f885ebdd2336df112b25C99',
+  VET: '0x86B81E756b4463bB7f885ebdd2336df112b25C99',
+  XDC: 'xdc86b81e756b4463bb7f885ebdd2336df112b25c99',
   HBAR: '0.0.1001',
   XPR: 'superdex',
-  DOGE: 'D8vFz4p1L37jdg47HXKtSujChhP9f3doTK',
+  DOGE: 'DQZ43spcX2dQPcv1JAx6QpY8cqyngJSfbo',
   CC: 'superdex::12200000000000000000000000000000000000000000000000000000000000000001',
-  SUI: '0x0000000000000000000000000000000000000000000000000000000000000002',
-  ATOM: 'cosmos1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqnrql8a',
+  SUI: '0x0b4d780b1b96d70e5bd3d30a3e19068cefa35219ec3d2204f0743b5ed0a42518',
+  ATOM: 'cosmos16neyhpqqv2x7r3h8j4d2x7p6j7ykzam8x777s4',
   DOT: '15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5',
-  NIGHT: 'addr1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh2kgdygjrsqtzq2n0yrf2493p83ks2x6f',
+  NIGHT: 'addr1vxsw85yqhkrcqavcgy96s2sc455rm84hln29vnc5k03tgjgjcxues',
   KAS: 'kaspa:qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqkx9awp4e',
-  IOTA: '0x0000000000000000000000000000000000000000000000000000000000000002',
+  IOTA: '0x0b4d780b1b96d70e5bd3d30a3e19068cefa35219ec3d2204f0743b5ed0a42518',
 };
 
 /**
@@ -1346,12 +1414,14 @@ class NearIntents1ClickVenue {
       ? scaleDecimalsBigInt(amtIn, getAssetDecimals(this.config, 'NEAR'), 24)
       : amtIn;
 
+    const inChain = String(this.config?.assets?.[inputAsset]?.chain || inputAsset.replace(/^USDC_|^EURC_/, '')).toUpperCase();
     const payload = {
       dry: isDry,
       swapType: 'EXACT_INPUT',
       slippageTolerance: Number(slippageBps),
       originAsset: this.assetMap[inputAsset],
       depositType: 'ORIGIN_CHAIN',
+      ...(inChain === 'XLM' ? { depositMode: 'MEMO' } : {}),
       destinationAsset: this.assetMap[outputAsset],
       amount: wireIn.toString(),
       refundTo: refundTo || (isDry ? this._probeAddressForAsset(inputAsset, this.defaultRefundAddr) : ''),
@@ -1898,6 +1968,2105 @@ class SolanaJupiterVenue {
       confirmed,
       broadcastRes,
     };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Extended Native DEX & Decentralized Cross-Chain Protocol Venues (39 Assets / 27 Chains)
+// ---------------------------------------------------------------------------
+
+const DEFAULT_STELLAR_ASSETS = {
+  XLM: { type: 'native', code: 'XLM', issuer: null, decimals: 7 },
+  USDC_XLM: { type: 'credit_alphanum4', code: 'USDC', issuer: 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN', decimals: 7 },
+  SHX: { type: 'credit_alphanum4', code: 'SHX', issuer: 'GDSTRSHXHGJ7ZIVRBXEYE5Q74XUVCUSEKEBR7UCHEUUEK72N7I7KJ6JH', decimals: 7 },
+};
+
+/**
+ * Stellar Native SDEX + AMM PathPaymentStrictSend Venue (`XLM <-> USDC_XLM <-> SHX`).
+ */
+class StellarNativeSdexVenue {
+  constructor({
+    horizonUrl = 'https://horizon.stellar.org',
+    networkPassphrase = 'Public Global Stellar Network ; September 2015',
+    assetMap = {},
+    config = {},
+    timeoutMs = 8000,
+    httpTransport = null,
+  } = {}) {
+    this.name = 'stellar_sdex';
+    this.horizonUrl = String(horizonUrl).replace(/\/+$/, '');
+    this.networkPassphrase = networkPassphrase;
+    this.assetMap = { ...DEFAULT_STELLAR_ASSETS, ...assetMap };
+    this.config = config;
+    this.timeoutMs = timeoutMs;
+    this.httpTransport = httpTransport || defaultHttpJson;
+  }
+
+  _resolveAsset(symbol) {
+    if (this.assetMap[symbol]) return this.assetMap[symbol];
+    const cfg = this.config?.assets?.[symbol];
+    if (cfg && String(cfg.chain || '').toUpperCase() === 'XLM') {
+      if (!cfg.issuer) return { type: 'native', code: 'XLM', issuer: null, decimals: Number(cfg.decimals ?? 7) };
+      const code = cfg.onChainCode || symbol;
+      return {
+        type: code.length <= 4 ? 'credit_alphanum4' : 'credit_alphanum12',
+        code,
+        issuer: cfg.issuer,
+        decimals: Number(cfg.decimals ?? 7),
+      };
+    }
+    return null;
+  }
+
+  supportsPair(inputAsset, outputAsset) {
+    return inputAsset !== outputAsset && Boolean(this._resolveAsset(inputAsset)) && Boolean(this._resolveAsset(outputAsset));
+  }
+
+  async quoteAssetPair({ inputAsset, outputAsset, amountInAtomic }) {
+    if (!this.supportsPair(inputAsset, outputAsset)) {
+      return { ok: false, venue: this.name, reason: 'unsupported_pair' };
+    }
+    const amtIn = toBigInt(amountInAtomic, 'amountInAtomic');
+    if (amtIn <= 0n) return { ok: false, venue: this.name, reason: 'zero_amount' };
+
+    const src = this._resolveAsset(inputAsset);
+    const dst = this._resolveAsset(outputAsset);
+    const qs = new URLSearchParams({
+      source_asset_type: src.type,
+      source_amount: formatAtomicToDecimal(amtIn, 7),
+      destination_assets: dst.type === 'native' ? 'native' : `${dst.code}:${dst.issuer}`,
+    });
+    if (src.type !== 'native') {
+      qs.set('source_asset_code', src.code);
+      qs.set('source_asset_issuer', src.issuer);
+    }
+
+    const resp = await this.httpTransport(`${this.horizonUrl}/paths/strict-send?${qs.toString()}`, {
+      method: 'GET',
+      timeoutMs: this.timeoutMs,
+    });
+    const records = Array.isArray(resp?._embedded?.records) ? resp._embedded.records : [];
+    if (records.length === 0) {
+      return { ok: false, venue: this.name, reason: 'no_stellar_sdex_path' };
+    }
+
+    let bestRec = null;
+    let bestOut = 0n;
+    for (const rec of records) {
+      if (!rec?.destination_amount) continue;
+      try {
+        const out = parseDecimalToAtomic(String(rec.destination_amount), 7, { truncate: true });
+        if (out > bestOut) {
+          bestOut = out;
+          bestRec = rec;
+        }
+      } catch {
+        // skip malformed record
+      }
+    }
+    if (!bestRec || bestOut <= 0n) {
+      return { ok: false, venue: this.name, reason: 'zero_output' };
+    }
+
+    const stellarPath = (Array.isArray(bestRec.path) ? bestRec.path : []).map((hop) =>
+      hop.asset_type === 'native'
+        ? { type: 'native' }
+        : { code: hop.asset_code, issuer: hop.asset_issuer }
+    );
+
+    return {
+      ok: true,
+      venue: this.name,
+      inputAsset,
+      outputAsset,
+      amountInAtomic: amtIn,
+      amountOutAtomic: bestOut,
+      stellarPath,
+      route: [inputAsset, ...stellarPath.map((h) => h.code || 'XLM'), outputAsset],
+      legs: [{
+        venue: this.name,
+        inputAsset,
+        outputAsset,
+        amountInAtomic: amtIn.toString(),
+        amountOutAtomic: bestOut.toString(),
+        stellarPath,
+      }],
+      rawQuote: bestRec,
+    };
+  }
+
+  async executeSwap({
+    inputAsset,
+    outputAsset,
+    amountInAtomic,
+    minOutAtomic = 1n,
+    wallet,
+    recipientAddress = null,
+    stellarPath = null,
+    txParams = {},
+    broadcaster = null,
+    memoText = '',
+  }) {
+    if (!this.supportsPair(inputAsset, outputAsset)) {
+      throw new Error(`${this.name}: unsupported pair ${inputAsset}->${outputAsset}`);
+    }
+    if (!wallet || !(wallet.privKey32 || wallet.secretKeyHex || wallet.privKeyHex)) {
+      throw new Error(`${this.name}: Stellar wallet with privKey32/privKeyHex required`);
+    }
+    const amtIn = toBigInt(amountInAtomic, 'amountInAtomic');
+    const minOut = toBigInt(minOutAtomic, 'minOutAtomic');
+
+    let pathToUse = stellarPath;
+    let expectedOut = minOut;
+    if (!Array.isArray(pathToUse)) {
+      const q = await this.quoteAssetPair({ inputAsset, outputAsset, amountInAtomic: amtIn });
+      if (!q.ok) throw new Error(`${this.name}: quote failed (${q.reason})`);
+      if (BigInt(q.amountOutAtomic) < minOut) {
+        throw new Error(`${this.name}: quoted output ${q.amountOutAtomic} < minOut ${minOut}`);
+      }
+      pathToUse = q.stellarPath || [];
+      expectedOut = BigInt(q.amountOutAtomic);
+    }
+
+    const priv32 = Buffer.isBuffer(wallet.privKey32)
+      ? wallet.privKey32
+      : Buffer.from(wallet.privKey32 || wallet.secretKeyHex || wallet.privKeyHex, 'hex');
+    const pub32 = Buffer.from(ed25519.getPublicKey(Uint8Array.from(priv32)));
+    const sourceAccount = wallet.address || encodeStellarPublicKey(pub32);
+    const destination = recipientAddress || sourceAccount;
+
+    let sequence = txParams.sequence !== undefined ? BigInt(txParams.sequence) : null;
+    if (sequence === null) {
+      const acc = await this.httpTransport(`${this.horizonUrl}/accounts/${encodeURIComponent(sourceAccount)}`, {
+        method: 'GET',
+        timeoutMs: this.timeoutMs,
+      });
+      sequence = BigInt(acc.sequence || '0') + 1n;
+    }
+
+    const src = this._resolveAsset(inputAsset);
+    const dst = this._resolveAsset(outputAsset);
+    const txBody = buildStellarPathPaymentStrictSendTx({
+      source: sourceAccount,
+      destination,
+      sendAsset: src.type === 'native' ? 'XLM' : { code: src.code, issuer: src.issuer },
+      sendAmountStroops: amtIn,
+      destAsset: dst.type === 'native' ? 'XLM' : { code: dst.code, issuer: dst.issuer },
+      destMinStroops: minOut > 0n ? minOut : 1n,
+      path: pathToUse,
+      feeStroops: Number(txParams.feeStroops ?? 200),
+      sequence,
+      memoText,
+    });
+    const txHash = computeStellarTxHash(txBody, this.networkPassphrase);
+    const sig = signStellarTx(txBody, priv32, this.networkPassphrase);
+    const envelope = attachStellarSignatures(txBody, [sig]);
+    const txid = normalizeChainTxid('XLM', txHash.toString('hex'));
+
+    let broadcastRes = null;
+    if (typeof broadcaster === 'function') {
+      broadcastRes = await broadcaster({ envelopeBuf: envelope, rawBase64: envelope.toString('base64'), txid });
+    } else if (broadcaster && typeof broadcaster.submitEnvelope === 'function') {
+      broadcastRes = await broadcaster.submitEnvelope(envelope, txid);
+    } else {
+      const formBody = `tx=${encodeURIComponent(envelope.toString('base64'))}`;
+      broadcastRes = await this.httpTransport(`${this.horizonUrl}/transactions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: formBody,
+        timeoutMs: this.timeoutMs,
+      });
+    }
+
+    return {
+      ok: true,
+      venue: this.name,
+      txid,
+      rawBase64: envelope.toString('base64'),
+      stellarPath: pathToUse,
+      inputAsset,
+      outputAsset,
+      amountInAtomic: amtIn,
+      expectedOutAtomic: expectedOut,
+      broadcastRes,
+    };
+  }
+}
+
+const DEFAULT_EVM_TOKENS = {
+  ETH: { chain: 'ETH', chainId: 1, address: '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE', lifiAddr: '0x0000000000000000000000000000000000000000', wrapped: '0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2', decimals: 18, isNative: true },
+  QNT: { chain: 'ETH', chainId: 1, address: '0x4a220e6096b25eadb88358cb44068a3248254675', lifiAddr: '0x4a220e6096b25eadb88358cb44068a3248254675', decimals: 18, isNative: false },
+  LINK: { chain: 'ETH', chainId: 1, address: '0x514910771af9ca656af840dff83e8264ecf986ca', lifiAddr: '0x514910771af9ca656af840dff83e8264ecf986ca', decimals: 18, isNative: false },
+  ONDO: { chain: 'ETH', chainId: 1, address: '0xfAbA6f8e4a5E8Ab82F62fe7C39859FA577269BE3', lifiAddr: '0xfAbA6f8e4a5E8Ab82F62fe7C39859FA577269BE3', decimals: 18, isNative: false },
+  WLFI: { chain: 'ETH', chainId: 1, address: '0xdA5e1988097297dCdc1f90D4dFE7909e847CBeF6', lifiAddr: '0xdA5e1988097297dCdc1f90D4dFE7909e847CBeF6', decimals: 18, isNative: false },
+  AVAX: { chain: 'AVAX', chainId: 43114, address: '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE', lifiAddr: '0x0000000000000000000000000000000000000000', wrapped: '0xB31f66AA3C1e785363F0875A1B74E27b85FD66c7', decimals: 18, isNative: true },
+  FLR: { chain: 'FLR', chainId: 14, address: '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE', lifiAddr: '0x0000000000000000000000000000000000000000', wrapped: '0x1D80c49BbBCd1C0911346656B529DF9E5c2F783d', decimals: 18, isNative: true },
+  XDC: { chain: 'XDC', chainId: 50, address: '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE', lifiAddr: '0x0000000000000000000000000000000000000000', wrapped: '0x951857744785E80e2De051c32EE7b25f9c458C42', decimals: 18, isNative: true },
+  HBAR: { chain: 'HBAR', chainId: 295, address: '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE', lifiAddr: '0x0000000000000000000000000000000000000000', wrapped: '0x0000000000000000000000000000000000163B5a', decimals: 8, isNative: true },
+};
+
+const KYBER_CHAIN_SLUG = { 1: 'ethereum', 43114: 'avalanche' };
+const DEFAULT_EVM_RPCS = {
+  1: 'https://ethereum-rpc.publicnode.com',
+  43114: 'https://api.avax.network/ext/bc/C/rpc',
+  14: 'https://flare-api.flare.network/ext/C/rpc',
+  50: 'https://erpc.xinfin.network',
+  295: 'https://mainnet.hashio.io/api',
+};
+const UNISWAP_V3_QUOTER_V2_ETH = '0x61fFE014bA17989E743c5F6cB21bF9697530B21e';
+const UNISWAP_V3_ROUTER02_ETH = '0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45';
+
+/**
+ * Multi-Aggregator Same-Chain EVM DEX Venue (KyberSwap v1 + Velora/ParaSwap v6.2 +
+ * LI.FI Same-Chain + OpenOcean v4 + On-Chain Uniswap V3 RPC Fallback).
+ * Covers ETH, QNT, LINK, ONDO, WLFI on Ethereum and any configured tokens on AVAX/FLR/XDC/HBAR.
+ */
+class EvmDexAggregatorVenue {
+  constructor({
+    kyberBaseUrl = 'https://aggregator-api.kyberswap.com',
+    veloraBaseUrl = 'https://api.paraswap.io',
+    lifiBaseUrl = 'https://li.quest',
+    openOceanBaseUrl = 'https://open-api.openocean.finance',
+    rpcUrlsByChainId = {},
+    tokenMap = {},
+    config = {},
+    timeoutMs = 8000,
+    httpTransport = null,
+  } = {}) {
+    this.name = 'evm_dex_aggregator';
+    this.kyberBaseUrl = String(kyberBaseUrl).replace(/\/+$/, '');
+    this.veloraBaseUrl = String(veloraBaseUrl).replace(/\/+$/, '');
+    this.lifiBaseUrl = String(lifiBaseUrl).replace(/\/+$/, '');
+    this.openOceanBaseUrl = String(openOceanBaseUrl).replace(/\/+$/, '');
+    this.rpcUrlsByChainId = { ...DEFAULT_EVM_RPCS, ...rpcUrlsByChainId };
+    this.tokenMap = { ...DEFAULT_EVM_TOKENS, ...tokenMap };
+    this.config = config;
+    this.timeoutMs = timeoutMs;
+    this.httpTransport = httpTransport || defaultHttpJson;
+  }
+
+  _resolveToken(symbol) {
+    if (this.tokenMap[symbol]) return this.tokenMap[symbol];
+    const cfg = this.config?.assets?.[symbol];
+    const chain = String(cfg?.chain || '').toUpperCase();
+    const chainId = EVM_CHAIN_IDS[chain];
+    if (cfg && chainId && cfg.tokenContract) {
+      const addr = normalizeEvmAddressHex(cfg.tokenContract);
+      return { chain, chainId, address: addr, lifiAddr: addr, decimals: Number(cfg.decimals ?? 18), isNative: false };
+    }
+    return null;
+  }
+
+  supportsPair(inputAsset, outputAsset) {
+    if (inputAsset === outputAsset) return false;
+    const a = this._resolveToken(inputAsset);
+    const b = this._resolveToken(outputAsset);
+    return Boolean(a && b && a.chainId === b.chainId);
+  }
+
+  async _ethRpc(chainId, method, params) {
+    const url = this.rpcUrlsByChainId[chainId];
+    if (!url) throw new Error(`No EVM RPC URL configured for chainId ${chainId}`);
+    const resp = await this.httpTransport(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: { jsonrpc: '2.0', id: 1, method, params },
+      timeoutMs: this.timeoutMs,
+    });
+    if (resp?.error) throw new Error(`EVM RPC ${method} error: ${resp.error.message || JSON.stringify(resp.error)}`);
+    return resp?.result;
+  }
+
+  async _quoteKyber(tokIn, tokOut, amtIn) {
+    const slug = KYBER_CHAIN_SLUG[tokIn.chainId];
+    if (!slug) return null;
+    const qs = new URLSearchParams({
+      tokenIn: tokIn.address,
+      tokenOut: tokOut.address,
+      amountIn: amtIn.toString(),
+    });
+    const resp = await this.httpTransport(`${this.kyberBaseUrl}/${slug}/api/v1/routes?${qs.toString()}`, {
+      method: 'GET',
+      headers: { 'x-client-id': 'superdex' },
+      timeoutMs: this.timeoutMs,
+    });
+    const outStr = resp?.data?.routeSummary?.amountOut;
+    if (!outStr || !/^\d+$/.test(String(outStr))) return null;
+    const out = BigInt(outStr);
+    if (out <= 0n) return null;
+    return {
+      subVenue: 'kyberswap',
+      amountOutAtomic: out,
+      approvalAddress: resp?.data?.routerAddress || null,
+      rawSubQuote: resp.data,
+    };
+  }
+
+  async _quoteVelora(tokIn, tokOut, amtIn) {
+    if (tokIn.chainId !== 1 && tokIn.chainId !== 43114) return null;
+    const qs = new URLSearchParams({
+      srcToken: tokIn.address,
+      srcDecimals: String(tokIn.decimals),
+      destToken: tokOut.address,
+      destDecimals: String(tokOut.decimals),
+      amount: amtIn.toString(),
+      side: 'SELL',
+      network: String(tokIn.chainId),
+      version: '6.2',
+    });
+    const resp = await this.httpTransport(`${this.veloraBaseUrl}/prices/?${qs.toString()}`, {
+      method: 'GET',
+      timeoutMs: this.timeoutMs,
+    });
+    const outStr = resp?.priceRoute?.destAmount;
+    if (!outStr || !/^\d+$/.test(String(outStr))) return null;
+    const out = BigInt(outStr);
+    if (out <= 0n) return null;
+    return {
+      subVenue: 'velora',
+      amountOutAtomic: out,
+      approvalAddress: resp?.priceRoute?.tokenTransferProxy || null,
+      rawSubQuote: resp.priceRoute,
+    };
+  }
+
+  async _quoteLifiSameChain(tokIn, tokOut, amtIn, slippageBps, senderAddress, recipientAddress) {
+    const fromAddr = senderAddress || DEFAULT_CHAIN_PROBE_ADDRESSES.ETH;
+    const toAddr = recipientAddress || fromAddr;
+    const qs = new URLSearchParams({
+      fromChain: String(tokIn.chainId),
+      toChain: String(tokOut.chainId),
+      fromToken: tokIn.lifiAddr || tokIn.address,
+      toToken: tokOut.lifiAddr || tokOut.address,
+      fromAmount: amtIn.toString(),
+      fromAddress: fromAddr,
+      toAddress: toAddr,
+      slippage: (Math.max(10, Number(slippageBps)) / 10000).toFixed(4),
+    });
+    const resp = await this.httpTransport(`${this.lifiBaseUrl}/v1/quote?${qs.toString()}`, {
+      method: 'GET',
+      timeoutMs: this.timeoutMs,
+    });
+    const outStr = resp?.estimate?.toAmount;
+    if (!outStr || !/^\d+$/.test(String(outStr))) return null;
+    const out = BigInt(outStr);
+    if (out <= 0n) return null;
+    return {
+      subVenue: `lifi:${resp.tool || 'dex'}`,
+      amountOutAtomic: out,
+      approvalAddress: resp?.estimate?.approvalAddress || resp?.transactionRequest?.to || null,
+      transactionRequest: resp?.transactionRequest || null,
+      rawSubQuote: resp,
+    };
+  }
+
+  async _quoteOpenOcean(tokIn, tokOut, amtIn, slippageBps) {
+    if (![1, 14, 43114].includes(tokIn.chainId)) return null;
+    const qs = new URLSearchParams({
+      inTokenAddress: tokIn.address,
+      outTokenAddress: tokOut.address,
+      amountDecimals: amtIn.toString(),
+      gasPriceDecimals: '20000000000',
+      slippage: (Math.max(10, Number(slippageBps)) / 100).toFixed(2),
+    });
+    const resp = await this.httpTransport(`${this.openOceanBaseUrl}/v4/${tokIn.chainId}/quote?${qs.toString()}`, {
+      method: 'GET',
+      timeoutMs: this.timeoutMs,
+    });
+    const outStr = resp?.data?.outAmount;
+    if (!outStr || !/^\d+$/.test(String(outStr))) return null;
+    const out = BigInt(outStr);
+    if (out <= 0n) return null;
+    return {
+      subVenue: 'openocean',
+      amountOutAtomic: out,
+      approvalAddress: resp?.data?.to || null,
+      rawSubQuote: resp.data,
+    };
+  }
+
+  async _quoteUniswapV3RpcFallback(tokIn, tokOut, amtIn) {
+    if (tokIn.chainId !== 1) return null;
+    const tIn = tokIn.isNative ? tokIn.wrapped : tokIn.address;
+    const tOut = tokOut.isNative ? tokOut.wrapped : tokOut.address;
+    let bestOut = 0n;
+    let bestFee = 3000;
+    for (const fee of [500, 3000, 10000]) {
+      try {
+        const callData = encodeUniswapV3QuoteExactInputSingle({ tokenIn: tIn, tokenOut: tOut, amountIn: amtIn, fee });
+        const resHex = await this._ethRpc(1, 'eth_call', [{ to: UNISWAP_V3_QUOTER_V2_ETH, data: callData }, 'latest']);
+        const out = decodeUint256Hex(resHex, 0);
+        if (out > bestOut) {
+          bestOut = out;
+          bestFee = fee;
+        }
+      } catch {
+        // pool fee tier may not exist
+      }
+    }
+    if (bestOut <= 0n) return null;
+    return {
+      subVenue: `uniswap_v3_rpc:${bestFee}`,
+      amountOutAtomic: bestOut,
+      approvalAddress: UNISWAP_V3_ROUTER02_ETH,
+      rawSubQuote: { fee: bestFee, tokenIn: tIn, tokenOut: tOut },
+    };
+  }
+
+  async quoteAssetPair({
+    inputAsset,
+    outputAsset,
+    amountInAtomic,
+    slippageBps = 100,
+    senderAddress = null,
+    recipientAddress = null,
+  }) {
+    if (!this.supportsPair(inputAsset, outputAsset)) {
+      return { ok: false, venue: this.name, reason: 'unsupported_pair' };
+    }
+    const amtIn = toBigInt(amountInAtomic, 'amountInAtomic');
+    if (amtIn <= 0n) return { ok: false, venue: this.name, reason: 'zero_amount' };
+
+    const tokIn = this._resolveToken(inputAsset);
+    const tokOut = this._resolveToken(outputAsset);
+
+    const hasDistinctRecipient = Boolean(
+      recipientAddress &&
+      senderAddress &&
+      String(recipientAddress).toLowerCase() !== String(senderAddress).toLowerCase()
+    );
+    const settled = await Promise.allSettled([
+      this._quoteKyber(tokIn, tokOut, amtIn),
+      this._quoteVelora(tokIn, tokOut, amtIn),
+      this._quoteLifiSameChain(tokIn, tokOut, amtIn, slippageBps, senderAddress, recipientAddress),
+      ...(hasDistinctRecipient ? [] : [this._quoteOpenOcean(tokIn, tokOut, amtIn, slippageBps)]),
+    ]);
+
+    const subCandidates = settled
+      .filter((r) => r.status === 'fulfilled' && r.value && BigInt(r.value.amountOutAtomic) > 0n)
+      .map((r) => r.value);
+
+    if (subCandidates.length === 0) {
+      const rpcFallback = await this._quoteUniswapV3RpcFallback(tokIn, tokOut, amtIn).catch(() => null);
+      if (rpcFallback) subCandidates.push(rpcFallback);
+    }
+
+    if (subCandidates.length === 0) {
+      return { ok: false, venue: this.name, reason: 'no_evm_dex_route' };
+    }
+
+    subCandidates.sort((a, b) => (b.amountOutAtomic > a.amountOutAtomic ? 1 : b.amountOutAtomic < a.amountOutAtomic ? -1 : 0));
+    const best = subCandidates[0];
+    return {
+      ok: true,
+      venue: this.name,
+      subVenue: best.subVenue,
+      chainId: tokIn.chainId,
+      inputAsset,
+      outputAsset,
+      amountInAtomic: amtIn,
+      amountOutAtomic: best.amountOutAtomic,
+      approvalAddress: best.approvalAddress || null,
+      transactionRequest: best.transactionRequest || null,
+      route: [inputAsset, outputAsset],
+      legs: [{
+        venue: this.name,
+        subVenue: best.subVenue,
+        inputAsset,
+        outputAsset,
+        amountInAtomic: amtIn.toString(),
+        amountOutAtomic: best.amountOutAtomic.toString(),
+      }],
+      subCandidates: subCandidates.map((c) => ({ subVenue: c.subVenue, amountOutAtomic: c.amountOutAtomic.toString() })),
+      rawQuote: best,
+    };
+  }
+
+  async buildSwapTx({
+    inputAsset,
+    outputAsset,
+    amountInAtomic,
+    minOutAtomic = 1n,
+    slippageBps = 100,
+    senderAddress,
+    recipientAddress = null,
+    quote = null,
+  }) {
+    const tokIn = this._resolveToken(inputAsset);
+    const tokOut = this._resolveToken(outputAsset);
+    if (!tokIn || !tokOut || tokIn.chainId !== tokOut.chainId) {
+      throw new Error(`${this.name}: unsupported pair ${inputAsset}->${outputAsset}`);
+    }
+    const amtIn = toBigInt(amountInAtomic, 'amountInAtomic');
+    const sender = toChecksumEvmAddress(senderAddress);
+    const recipient = toChecksumEvmAddress(recipientAddress || sender);
+
+    const q = quote || await this.quoteAssetPair({
+      inputAsset,
+      outputAsset,
+      amountInAtomic: amtIn,
+      slippageBps,
+      senderAddress: sender,
+      recipientAddress: recipient,
+    });
+    if (!q?.ok) throw new Error(`${this.name}: quote failed (${q?.reason || 'unknown'})`);
+    const best = q.rawQuote || q;
+
+    if (best.subVenue === 'kyberswap' && best.rawSubQuote?.routeSummary) {
+      const slug = KYBER_CHAIN_SLUG[tokIn.chainId];
+      const built = await this.httpTransport(`${this.kyberBaseUrl}/${slug}/api/v1/route/build`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-client-id': 'superdex' },
+        body: {
+          routeSummary: best.rawSubQuote.routeSummary,
+          sender,
+          recipient,
+          slippageTolerance: Number(slippageBps),
+          skipSimulateTx: true,
+        },
+        timeoutMs: this.timeoutMs,
+      });
+      if (!built?.data?.data || !built?.data?.routerAddress) {
+        throw new Error(`${this.name}: KyberSwap /route/build returned empty calldata`);
+      }
+      return {
+        chainId: tokIn.chainId,
+        subVenue: 'kyberswap',
+        to: toChecksumEvmAddress(built.data.routerAddress),
+        data: built.data.data,
+        value: tokIn.isNative ? amtIn : 0n,
+        gasLimit: BigInt(built.data.gas || 350000),
+        approvalAddress: tokIn.isNative ? null : toChecksumEvmAddress(built.data.routerAddress),
+        expectedOutAtomic: BigInt(built.data.amountOut || q.amountOutAtomic),
+      };
+    }
+
+    if (best.subVenue === 'velora' && best.rawSubQuote) {
+      const built = await this.httpTransport(`${this.veloraBaseUrl}/transactions/${tokIn.chainId}?ignoreChecks=true`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: {
+          srcToken: tokIn.address,
+          destToken: tokOut.address,
+          srcAmount: amtIn.toString(),
+          priceRoute: best.rawSubQuote,
+          userAddress: sender,
+          receiver: recipient,
+          slippage: Number(slippageBps),
+        },
+        timeoutMs: this.timeoutMs,
+      });
+      if (!built?.data || !built?.to) throw new Error(`${this.name}: Velora /transactions returned empty calldata`);
+      return {
+        chainId: tokIn.chainId,
+        subVenue: 'velora',
+        to: toChecksumEvmAddress(built.to),
+        data: built.data,
+        value: BigInt(built.value || (tokIn.isNative ? amtIn : 0n)),
+        gasLimit: BigInt(built.gas || 350000),
+        approvalAddress: tokIn.isNative ? null : (best.approvalAddress ? toChecksumEvmAddress(best.approvalAddress) : toChecksumEvmAddress(built.to)),
+        expectedOutAtomic: BigInt(q.amountOutAtomic),
+      };
+    }
+
+    if (String(best.subVenue || '').startsWith('lifi:') && best.transactionRequest?.to && best.transactionRequest?.data) {
+      const tr = best.transactionRequest;
+      return {
+        chainId: tokIn.chainId,
+        subVenue: best.subVenue,
+        to: toChecksumEvmAddress(tr.to),
+        data: tr.data,
+        value: BigInt(tr.value || 0),
+        gasLimit: BigInt(tr.gasLimit || 350000),
+        approvalAddress: tokIn.isNative ? null : (best.approvalAddress ? toChecksumEvmAddress(best.approvalAddress) : toChecksumEvmAddress(tr.to)),
+        expectedOutAtomic: BigInt(q.amountOutAtomic),
+      };
+    }
+
+    if (best.subVenue === 'openocean' && recipient.toLowerCase() === sender.toLowerCase()) {
+      const qs = new URLSearchParams({
+        inTokenAddress: tokIn.address,
+        outTokenAddress: tokOut.address,
+        amountDecimals: amtIn.toString(),
+        gasPriceDecimals: '20000000000',
+        slippage: (Math.max(10, Number(slippageBps)) / 100).toFixed(2),
+        account: sender,
+      });
+      const built = await this.httpTransport(`${this.openOceanBaseUrl}/v4/${tokIn.chainId}/swap?${qs.toString()}`, {
+        method: 'GET',
+        timeoutMs: this.timeoutMs,
+      });
+      if (!built?.data?.data || !built?.data?.to) throw new Error(`${this.name}: OpenOcean /swap returned empty calldata`);
+      return {
+        chainId: tokIn.chainId,
+        subVenue: 'openocean',
+        to: toChecksumEvmAddress(built.data.to),
+        data: built.data.data,
+        value: BigInt(built.data.value || (tokIn.isNative ? amtIn : 0n)),
+        gasLimit: BigInt(built.data.estimatedGas || 350000),
+        approvalAddress: tokIn.isNative ? null : toChecksumEvmAddress(built.data.to),
+        expectedOutAtomic: BigInt(built.data.outAmount || q.amountOutAtomic),
+      };
+    }
+
+    // Direct Uniswap V3 SwapRouter02 fallback
+    const fee = Number(best?.rawSubQuote?.fee || 3000);
+    const tIn = tokIn.isNative ? tokIn.wrapped : tokIn.address;
+    const tOut = tokOut.isNative ? tokOut.wrapped : tokOut.address;
+    const data = encodeUniswapV3ExactInputSingle({
+      tokenIn: tIn,
+      tokenOut: tOut,
+      fee,
+      recipient,
+      amountIn: amtIn,
+      amountOutMinimum: toBigInt(minOutAtomic, 'minOutAtomic'),
+    });
+    return {
+      chainId: tokIn.chainId,
+      subVenue: `uniswap_v3_rpc:${fee}`,
+      to: UNISWAP_V3_ROUTER02_ETH,
+      data,
+      value: tokIn.isNative ? amtIn : 0n,
+      gasLimit: 320000n,
+      approvalAddress: tokIn.isNative ? null : UNISWAP_V3_ROUTER02_ETH,
+      expectedOutAtomic: BigInt(q.amountOutAtomic),
+    };
+  }
+
+  async executeSwap({
+    inputAsset,
+    outputAsset,
+    amountInAtomic,
+    minOutAtomic = 1n,
+    slippageBps = 100,
+    wallet,
+    recipientAddress = null,
+    txParams = {},
+    broadcaster = null,
+  }) {
+    if (!wallet || !(wallet.privKey32 || wallet.secretKeyHex || wallet.privKeyHex)) {
+      throw new Error(`${this.name}: EVM wallet with privKey32/privKeyHex required`);
+    }
+    const priv = wallet.privKey32 || wallet.secretKeyHex || wallet.privKeyHex;
+    const ew = deriveEvmWalletFromPrivKey(priv);
+    const amtIn = toBigInt(amountInAtomic, 'amountInAtomic');
+    const minOut = toBigInt(minOutAtomic, 'minOutAtomic');
+    const tokIn = this._resolveToken(inputAsset);
+
+    const builtTx = await this.buildSwapTx({
+      inputAsset,
+      outputAsset,
+      amountInAtomic: amtIn,
+      minOutAtomic: minOut,
+      slippageBps,
+      senderAddress: ew.address,
+      recipientAddress: recipientAddress || ew.address,
+    });
+    if (builtTx.expectedOutAtomic < minOut) {
+      throw new Error(`${this.name}: expectedOut ${builtTx.expectedOutAtomic} < minOut ${minOut}`);
+    }
+
+    const chainId = builtTx.chainId;
+    const useLegacy = chainId === 50 || chainId === 295 || txParams.type === 0;
+    let nonce = txParams.nonce !== undefined ? BigInt(txParams.nonce) : BigInt(await this._ethRpc(chainId, 'eth_getTransactionCount', [ew.address, 'pending']));
+    let gasPrice = txParams.gasPrice !== undefined ? BigInt(txParams.gasPrice) : null;
+    let maxFeePerGas = txParams.maxFeePerGas !== undefined ? BigInt(txParams.maxFeePerGas) : null;
+    let maxPriorityFeePerGas = txParams.maxPriorityFeePerGas !== undefined ? BigInt(txParams.maxPriorityFeePerGas) : null;
+
+    if (useLegacy) {
+      if (gasPrice === null) gasPrice = BigInt(await this._ethRpc(chainId, 'eth_gasPrice', []));
+    } else if (maxFeePerGas === null) {
+      const gp = BigInt(await this._ethRpc(chainId, 'eth_gasPrice', []));
+      maxPriorityFeePerGas = maxPriorityFeePerGas ?? (gp / 10n > 1_000_000_000n ? gp / 10n : 1_000_000_000n);
+      maxFeePerGas = gp * 2n + maxPriorityFeePerGas;
+    }
+
+    const sendRaw = async (signed) => {
+      if (typeof broadcaster === 'function') return broadcaster(signed);
+      if (broadcaster && typeof broadcaster.broadcastTx === 'function') return broadcaster.broadcastTx(signed.rawHex, signed.txHash);
+      const txHash = await this._ethRpc(chainId, 'eth_sendRawTransaction', [signed.rawHex]);
+      return { ok: true, txid: txHash || signed.txHash };
+    };
+
+    let approveTxid = null;
+    if (!tokIn.isNative && builtTx.approvalAddress) {
+      let currentAllowance = 0n;
+      if (txParams.skipAllowanceCheck !== true) {
+        const allowHex = await this._ethRpc(chainId, 'eth_call', [
+          { to: tokIn.address, data: encodeErc20Allowance(ew.address, builtTx.approvalAddress) },
+          'latest',
+        ]).catch(() => '0x0');
+        currentAllowance = decodeUint256Hex(allowHex, 0);
+      }
+      if (currentAllowance < amtIn) {
+        const signedApprove = signEvmTransaction({
+          chainId,
+          nonce,
+          to: tokIn.address,
+          value: 0n,
+          data: encodeErc20Approve(builtTx.approvalAddress, amtIn),
+          gasLimit: 75000n,
+          ...(useLegacy ? { type: 0, gasPrice } : { type: 2, maxFeePerGas, maxPriorityFeePerGas }),
+          privKey32: ew.privKey32,
+        });
+        await sendRaw(signedApprove);
+        approveTxid = signedApprove.txHash;
+        nonce += 1n;
+      }
+    }
+
+    const signedSwap = signEvmTransaction({
+      chainId,
+      nonce,
+      to: builtTx.to,
+      value: builtTx.value,
+      data: builtTx.data,
+      gasLimit: txParams.gasLimit ? BigInt(txParams.gasLimit) : builtTx.gasLimit,
+      ...(useLegacy ? { type: 0, gasPrice } : { type: 2, maxFeePerGas, maxPriorityFeePerGas }),
+      privKey32: ew.privKey32,
+    });
+    const broadcastRes = await sendRaw(signedSwap);
+
+    return {
+      ok: true,
+      venue: this.name,
+      subVenue: builtTx.subVenue,
+      chainId,
+      txid: signedSwap.txHash,
+      rawHex: signedSwap.rawHex,
+      approveTxid,
+      inputAsset,
+      outputAsset,
+      amountInAtomic: amtIn,
+      expectedOutAtomic: builtTx.expectedOutAtomic,
+      broadcastRes,
+    };
+  }
+}
+
+const DEFAULT_LIFI_ASSETS = {
+  ETH: { chainId: '1', chain: 'ETH', token: '0x0000000000000000000000000000000000000000', kind: 'evm', isNative: true },
+  QNT: { chainId: '1', chain: 'ETH', token: '0x4a220e6096b25eadb88358cb44068a3248254675', kind: 'evm', isNative: false },
+  LINK: { chainId: '1', chain: 'ETH', token: '0x514910771af9ca656af840dff83e8264ecf986ca', kind: 'evm', isNative: false },
+  ONDO: { chainId: '1', chain: 'ETH', token: '0xfAbA6f8e4a5E8Ab82F62fe7C39859FA577269BE3', kind: 'evm', isNative: false },
+  WLFI: { chainId: '1', chain: 'ETH', token: '0xdA5e1988097297dCdc1f90D4dFE7909e847CBeF6', kind: 'evm', isNative: false },
+  AVAX: { chainId: '43114', chain: 'AVAX', token: '0x0000000000000000000000000000000000000000', kind: 'evm', isNative: true },
+  FLR: { chainId: '14', chain: 'FLR', token: '0x0000000000000000000000000000000000000000', kind: 'evm', isNative: true },
+  SOL: { chainId: '1151111081099710', chain: 'SOL', token: '11111111111111111111111111111111', kind: 'svm', isNative: true },
+  USDC_SOL: { chainId: '1151111081099710', chain: 'SOL', token: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', kind: 'svm', isNative: false },
+  EURC_SOL: { chainId: '1151111081099710', chain: 'SOL', token: 'HzwqbKZw8HxMN6bF2yFZNrht3c2iXXzpKcFu7uBEDKtr', kind: 'svm', isNative: false },
+  ZBCN: { chainId: '1151111081099710', chain: 'SOL', token: 'ZBCNpuD7YMXzTHB2fhGkGi78MNsHGLRXUhRewNRm9RU', kind: 'svm', isNative: false },
+  SUI: { chainId: '9270000000000000', chain: 'SUI', token: '0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI', kind: 'sui', isNative: true },
+  BTC: { chainId: '20000000000001', chain: 'BTC', token: 'bitcoin', kind: 'utxo', isNative: true },
+};
+
+/**
+ * LI.FI Decentralized Cross-Chain Aggregator Venue (StargateV2, Mayan CCTP, Relay Depository,
+ * Layerswap, Across). Unauthenticated `https://li.quest/v1/quote` + `/v1/status`.
+ */
+class LifiCrossChainVenue {
+  constructor({
+    baseUrl = 'https://li.quest',
+    assetMap = {},
+    rpcUrlsByChainId = {},
+    solanaRpcUrl = 'https://api.mainnet-beta.solana.com',
+    suiRpcUrl = 'https://fullnode.mainnet.sui.io:443',
+    config = {},
+    timeoutMs = 10000,
+    httpTransport = null,
+  } = {}) {
+    this.name = 'lifi_crosschain';
+    this.baseUrl = String(baseUrl).replace(/\/+$/, '');
+    this.assetMap = { ...DEFAULT_LIFI_ASSETS, ...assetMap };
+    this.rpcUrlsByChainId = { ...DEFAULT_EVM_RPCS, ...rpcUrlsByChainId };
+    this.solanaRpcUrl = solanaRpcUrl;
+    this.suiRpcUrl = suiRpcUrl;
+    this.config = config;
+    this.timeoutMs = timeoutMs;
+    this.httpTransport = httpTransport || defaultHttpJson;
+  }
+
+  supportsPair(inputAsset, outputAsset) {
+    if (inputAsset === outputAsset) return false;
+    const a = this.assetMap[inputAsset];
+    const b = this.assetMap[outputAsset];
+    return Boolean(a && b && a.chainId !== b.chainId);
+  }
+
+  async quoteAssetPair({
+    inputAsset,
+    outputAsset,
+    amountInAtomic,
+    slippageBps = 100,
+    fromAddress = null,
+    toAddress = null,
+    allowRouteFallback = true,
+  }) {
+    if (!this.supportsPair(inputAsset, outputAsset)) {
+      return { ok: false, venue: this.name, reason: 'unsupported_pair' };
+    }
+    const amtIn = toBigInt(amountInAtomic, 'amountInAtomic');
+    if (amtIn <= 0n) return { ok: false, venue: this.name, reason: 'zero_amount' };
+
+    const src = this.assetMap[inputAsset];
+    const dst = this.assetMap[outputAsset];
+    const resolvedFrom = fromAddress || DEFAULT_CHAIN_PROBE_ADDRESSES[src.chain] || DEFAULT_CHAIN_PROBE_ADDRESSES.ETH;
+    const resolvedTo = toAddress || DEFAULT_CHAIN_PROBE_ADDRESSES[dst.chain] || DEFAULT_CHAIN_PROBE_ADDRESSES.ETH;
+    const slippageStr = (Math.max(10, Number(slippageBps)) / 10000).toFixed(4);
+
+    const qs = new URLSearchParams({
+      fromChain: src.chainId,
+      toChain: dst.chainId,
+      fromToken: src.token,
+      toToken: dst.token,
+      fromAmount: amtIn.toString(),
+      fromAddress: resolvedFrom,
+      toAddress: resolvedTo,
+      slippage: slippageStr,
+    });
+
+    let resp = null;
+    let quoteErr = null;
+    try {
+      resp = await this.httpTransport(`${this.baseUrl}/v1/quote?${qs.toString()}`, {
+        method: 'GET',
+        timeoutMs: this.timeoutMs,
+      });
+    } catch (err) {
+      quoteErr = err;
+    }
+
+    let outStr = resp?.estimate?.toAmount;
+    let bridgeTool = resp?.tool || null;
+    let approvalAddress = resp?.estimate?.approvalAddress || null;
+    let transactionRequest = resp?.transactionRequest || null;
+    let rawQuote = resp;
+
+    if ((!outStr || !/^\d+$/.test(String(outStr))) && allowRouteFallback) {
+      try {
+        const advResp = await this.httpTransport(`${this.baseUrl}/v1/advanced/routes`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: {
+            fromChainId: Number(src.chainId),
+            toChainId: Number(dst.chainId),
+            fromTokenAddress: src.token,
+            toTokenAddress: dst.token,
+            fromAmount: amtIn.toString(),
+            ...(fromAddress ? { fromAddress: resolvedFrom } : {}),
+            ...(toAddress ? { toAddress: resolvedTo } : {}),
+            options: { slippage: Number(slippageStr) },
+          },
+          timeoutMs: this.timeoutMs,
+        });
+        const route0 = advResp?.routes?.[0] || null;
+        if (route0?.toAmount && /^\d+$/.test(String(route0.toAmount))) {
+          outStr = route0.toAmount;
+          bridgeTool = route0.steps?.[0]?.tool || null;
+          approvalAddress = route0.steps?.[0]?.estimate?.approvalAddress || null;
+          transactionRequest = route0.steps?.[0]?.transactionRequest || null;
+          rawQuote = route0;
+          if (!transactionRequest && route0.steps?.[0] && fromAddress && toAddress) {
+            const stepPayload = {
+              ...route0.steps[0],
+              action: { ...(route0.steps[0].action || {}), fromAddress: resolvedFrom, toAddress: resolvedTo },
+            };
+            const stepTx = await this.httpTransport(`${this.baseUrl}/v1/advanced/stepTransaction`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: stepPayload,
+              timeoutMs: this.timeoutMs,
+            }).catch(() => null);
+            if (stepTx?.transactionRequest) {
+              transactionRequest = stepTx.transactionRequest;
+              approvalAddress = stepTx.estimate?.approvalAddress || approvalAddress;
+            }
+          }
+        }
+      } catch {
+        // preserve original quoteErr if route fallback also fails
+      }
+    }
+
+    if (!outStr || !/^\d+$/.test(String(outStr))) {
+      return { ok: false, venue: this.name, reason: resp?.message || quoteErr?.message || 'no_lifi_quote_out' };
+    }
+    const outAtomic = BigInt(outStr);
+    if (outAtomic <= 0n) return { ok: false, venue: this.name, reason: 'zero_output' };
+
+    return {
+      ok: true,
+      venue: this.name,
+      bridgeTool,
+      fromChainId: src.chainId,
+      toChainId: dst.chainId,
+      originKind: src.kind,
+      inputAsset,
+      outputAsset,
+      amountInAtomic: amtIn,
+      amountOutAtomic: outAtomic,
+      approvalAddress,
+      transactionRequest,
+      depositAddress: src.kind === 'utxo' ? (transactionRequest?.to || null) : null,
+      route: [inputAsset, outputAsset],
+      legs: [{
+        venue: this.name,
+        bridgeTool,
+        inputAsset,
+        outputAsset,
+        amountInAtomic: amtIn.toString(),
+        amountOutAtomic: outAtomic.toString(),
+      }],
+      rawQuote,
+    };
+  }
+
+  async executeSwap({
+    inputAsset,
+    outputAsset,
+    amountInAtomic,
+    minOutAtomic = 1n,
+    slippageBps = 100,
+    wallet = null,
+    recipientAddress,
+    refundAddress = null,
+    deliveryExecutor = null,
+    txParams = {},
+    broadcaster = null,
+    pollSettlement = false,
+    pollIntervalMs = 2500,
+    pollTimeoutMs = 120000,
+  }) {
+    if (!this.supportsPair(inputAsset, outputAsset)) {
+      throw new Error(`${this.name}: unsupported pair ${inputAsset}->${outputAsset}`);
+    }
+    if (!recipientAddress) throw new Error(`${this.name}: recipientAddress required`);
+    const src = this.assetMap[inputAsset];
+    const amtIn = toBigInt(amountInAtomic, 'amountInAtomic');
+    const minOut = toBigInt(minOutAtomic, 'minOutAtomic');
+
+    let fromAddress = refundAddress || wallet?.address || null;
+    if (!fromAddress && wallet && (wallet.privKey32 || wallet.secretKeyHex || wallet.privKeyHex)) {
+      const pk = wallet.privKey32 || wallet.secretKeyHex || wallet.privKeyHex;
+      if (src.kind === 'evm') fromAddress = deriveEvmWalletFromPrivKey(pk).address;
+      else if (src.kind === 'svm') fromAddress = solanaAddressFromEd25519Pub(Buffer.from(ed25519.getPublicKey(Buffer.isBuffer(pk) ? pk : Buffer.from(pk, 'hex'))));
+      else if (src.kind === 'sui') fromAddress = deriveMoveWalletFromPrivKey(pk, 'SUI').address;
+    }
+    if (!fromAddress) throw new Error(`${this.name}: origin sender/refundAddress required`);
+
+    const quote = await this.quoteAssetPair({
+      inputAsset,
+      outputAsset,
+      amountInAtomic: amtIn,
+      slippageBps,
+      fromAddress,
+      toAddress: recipientAddress,
+      allowRouteFallback: true,
+    });
+    if (!quote.ok) throw new Error(`${this.name}: live quote failed (${quote.reason})`);
+    if (BigInt(quote.amountOutAtomic) < minOut) {
+      throw new Error(`${this.name}: quote output ${quote.amountOutAtomic} < minOut ${minOut}`);
+    }
+    const tr = quote.transactionRequest;
+    if (!tr) throw new Error(`${this.name}: missing transactionRequest in quote`);
+
+    let inboundTxid = null;
+    let broadcastRes = null;
+
+    if (src.kind === 'evm') {
+      const pk = wallet?.privKey32 || wallet?.secretKeyHex || wallet?.privKeyHex;
+      if (!pk) throw new Error(`${this.name}: EVM wallet required for ${inputAsset}`);
+      const ew = deriveEvmWalletFromPrivKey(pk);
+      const cid = Number(tr.chainId || src.chainId);
+      const rpcUrl = this.rpcUrlsByChainId[cid];
+      const ethRpc = async (method, params) => {
+        const r = await this.httpTransport(rpcUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: { jsonrpc: '2.0', id: 1, method, params },
+          timeoutMs: this.timeoutMs,
+        });
+        if (r?.error) throw new Error(r.error.message || JSON.stringify(r.error));
+        return r?.result;
+      };
+      let nonce = txParams.nonce !== undefined ? BigInt(txParams.nonce) : BigInt(await ethRpc('eth_getTransactionCount', [ew.address, 'pending']));
+      const gp = txParams.gasPrice !== undefined ? BigInt(txParams.gasPrice) : BigInt(await ethRpc('eth_gasPrice', []));
+      const maxPrio = txParams.maxPriorityFeePerGas !== undefined ? BigInt(txParams.maxPriorityFeePerGas) : (gp / 10n > 1_000_000_000n ? gp / 10n : 1_000_000_000n);
+      const maxFee = txParams.maxFeePerGas !== undefined ? BigInt(txParams.maxFeePerGas) : gp * 2n + maxPrio;
+
+      const sendRaw = async (signed) => {
+        if (typeof broadcaster === 'function') return broadcaster(signed);
+        if (broadcaster && typeof broadcaster.broadcastTx === 'function') return broadcaster.broadcastTx(signed.rawHex, signed.txHash);
+        const h = await ethRpc('eth_sendRawTransaction', [signed.rawHex]);
+        return { ok: true, txid: h || signed.txHash };
+      };
+
+      if (!src.isNative && quote.approvalAddress) {
+        const allowHex = txParams.skipAllowanceCheck
+          ? '0x0'
+          : await ethRpc('eth_call', [{ to: src.token, data: encodeErc20Allowance(ew.address, quote.approvalAddress) }, 'latest']).catch(() => '0x0');
+        if (decodeUint256Hex(allowHex, 0) < amtIn) {
+          const appr = signEvmTransaction({
+            chainId: cid,
+            nonce,
+            to: src.token,
+            value: 0n,
+            data: encodeErc20Approve(quote.approvalAddress, amtIn),
+            gasLimit: 75000n,
+            maxFeePerGas: maxFee,
+            maxPriorityFeePerGas: maxPrio,
+            privKey32: ew.privKey32,
+          });
+          await sendRaw(appr);
+          nonce += 1n;
+        }
+      }
+
+      const signed = signEvmTransaction({
+        chainId: cid,
+        nonce,
+        to: tr.to,
+        value: BigInt(tr.value || 0),
+        data: tr.data || '0x',
+        gasLimit: BigInt(txParams.gasLimit || tr.gasLimit || 450000),
+        maxFeePerGas: maxFee,
+        maxPriorityFeePerGas: maxPrio,
+        privKey32: ew.privKey32,
+      });
+      broadcastRes = await sendRaw(signed);
+      inboundTxid = signed.txHash;
+    } else if (src.kind === 'svm') {
+      const pk = wallet?.privKey32 || wallet?.secretKeyHex || wallet?.privKeyHex;
+      if (!pk) throw new Error(`${this.name}: Solana wallet required for ${inputAsset}`);
+      const signed = signSolanaWireTransaction({
+        wireBase64: tr.data,
+        signerPriv32: pk,
+        requireFeePayer: true,
+      });
+      if (typeof broadcaster === 'function') broadcastRes = await broadcaster(signed);
+      else if (broadcaster && typeof broadcaster.broadcastTx === 'function') broadcastRes = await broadcaster.broadcastTx(signed.signedBase64, signed.txid);
+      else {
+        const rpcRes = await this.httpTransport(this.solanaRpcUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: { jsonrpc: '2.0', id: 1, method: 'sendTransaction', params: [signed.signedBase64, { encoding: 'base64', skipPreflight: false, preflightCommitment: 'confirmed' }] },
+          timeoutMs: this.timeoutMs,
+        });
+        if (rpcRes?.error) throw new Error(rpcRes.error.message || JSON.stringify(rpcRes.error));
+        broadcastRes = { ok: true, txid: rpcRes?.result || signed.txid };
+      }
+      inboundTxid = signed.txid;
+    } else if (src.kind === 'sui') {
+      const pk = wallet?.privKey32 || wallet?.secretKeyHex || wallet?.privKeyHex;
+      if (!pk) throw new Error(`${this.name}: Sui wallet required for SUI`);
+      const signed = signMoveTransactionBytes({ txBytesBase64OrBuf: tr.data, privKey32: pk });
+      if (typeof broadcaster === 'function') broadcastRes = await broadcaster(signed);
+      else if (broadcaster && typeof broadcaster.broadcastTx === 'function') broadcastRes = await broadcaster.broadcastTx(signed, signed.txDigest);
+      else {
+        const rpcRes = await this.httpTransport(this.suiRpcUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: { jsonrpc: '2.0', id: 1, method: 'sui_executeTransactionBlock', params: [signed.txBytesBase64, [signed.serializedSignatureBase64], { showEffects: true }] },
+          timeoutMs: this.timeoutMs,
+        });
+        if (rpcRes?.error) throw new Error(rpcRes.error.message || JSON.stringify(rpcRes.error));
+        broadcastRes = { ok: true, txid: rpcRes?.result?.digest || signed.txDigest };
+      }
+      inboundTxid = signed.txDigest;
+    } else if (src.kind === 'utxo') {
+      if (!deliveryExecutor || typeof deliveryExecutor.sendL1Transfer !== 'function') {
+        throw new Error(`${this.name}: deliveryExecutor required for BTC origin`);
+      }
+      const sent = await deliveryExecutor.sendL1Transfer({
+        asset: inputAsset,
+        chain: 'BTC',
+        destAddr: tr.to,
+        amountAtomic: BigInt(tr.value || amtIn),
+        wallet,
+        txParams,
+      });
+      inboundTxid = sent.txid;
+      broadcastRes = sent.broadcastRes;
+    }
+
+    let status = 'PENDING';
+    let receivingTxHash = null;
+    if (pollSettlement && inboundTxid) {
+      const deadline = Date.now() + Number(pollTimeoutMs);
+      while (Date.now() < deadline) {
+        const stQs = new URLSearchParams({
+          txHash: inboundTxid,
+          fromChain: quote.fromChainId,
+          toChain: quote.toChainId,
+          ...(quote.bridgeTool ? { bridge: quote.bridgeTool } : {}),
+        });
+        const st = await this.httpTransport(`${this.baseUrl}/v1/status?${stQs.toString()}`, {
+          method: 'GET',
+          timeoutMs: this.timeoutMs,
+        }).catch(() => null);
+        if (st?.status) {
+          status = String(st.status).toUpperCase();
+          receivingTxHash = st?.receiving?.txHash || null;
+          if (status === 'DONE' || status === 'FAILED') break;
+        }
+        await sleep(Math.max(50, Number(pollIntervalMs)));
+      }
+    }
+
+    return {
+      ok: status !== 'FAILED',
+      venue: this.name,
+      bridgeTool: quote.bridgeTool,
+      inboundTxid,
+      receivingTxHash,
+      status,
+      inputAsset,
+      outputAsset,
+      amountInAtomic: amtIn,
+      expectedOutAtomic: BigInt(quote.amountOutAtomic),
+      broadcastRes,
+    };
+  }
+}
+
+const DEFAULT_SKIP_GO_ASSETS = {
+  ATOM: { chainId: 'cosmoshub-4', denom: 'uatom', kind: 'cosmos', chain: 'ATOM' },
+  ETH: { chainId: '1', denom: 'ethereum-native', kind: 'evm', chain: 'ETH' },
+  LINK: { chainId: '1', denom: '0x514910771af9ca656af840dff83e8264ecf986ca', kind: 'evm', chain: 'ETH' },
+  AVAX: { chainId: '43114', denom: 'avalanche-native', kind: 'evm', chain: 'AVAX' },
+  SOL: { chainId: 'solana', denom: 'solana-native', kind: 'svm', chain: 'SOL' },
+  USDC_SOL: { chainId: 'solana', denom: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', kind: 'svm', chain: 'SOL' },
+};
+
+const SKIP_COSMOS_HRP_BY_CHAIN_ID = {
+  'cosmoshub-4': 'cosmos',
+  'osmosis-1': 'osmo',
+  'noble-1': 'noble',
+  'axelar-dojo-1': 'axelar',
+  'neutron-1': 'neutron',
+  'stride-1': 'stride',
+  'celestia': 'celestia',
+  'kaiyo-1': 'kujira',
+  'dydx-mainnet-1': 'dydx',
+  'phoenix-1': 'terra',
+  'stargaze-1': 'stars',
+  'juno-1': 'juno',
+  'akashnet-2': 'akash',
+};
+
+/**
+ * Skip Go Cosmos IBC + Osmosis DEX Cross-Chain Venue (`ATOM <-> ETH/AVAX/SOL/USDC_SOL/LINK`).
+ */
+class SkipGoCosmosVenue {
+  constructor({
+    baseUrl = 'https://api.skip.build',
+    cosmosLcdUrl = 'https://cosmos-rest.publicnode.com',
+    rpcUrlsByChainId = {},
+    solanaRpcUrl = 'https://api.mainnet-beta.solana.com',
+    assetMap = {},
+    config = {},
+    timeoutMs = 10000,
+    httpTransport = null,
+  } = {}) {
+    this.name = 'skip_go';
+    this.baseUrl = String(baseUrl).replace(/\/+$/, '');
+    this.cosmosLcdUrl = String(cosmosLcdUrl).replace(/\/+$/, '');
+    this.rpcUrlsByChainId = { ...DEFAULT_EVM_RPCS, ...rpcUrlsByChainId };
+    this.solanaRpcUrl = solanaRpcUrl;
+    this.assetMap = { ...DEFAULT_SKIP_GO_ASSETS, ...assetMap };
+    this.config = config;
+    this.timeoutMs = timeoutMs;
+    this.httpTransport = httpTransport || defaultHttpJson;
+  }
+
+  supportsPair(inputAsset, outputAsset) {
+    if (inputAsset === outputAsset) return false;
+    const a = this.assetMap[inputAsset];
+    const b = this.assetMap[outputAsset];
+    if (!a || !b) return false;
+    // Focus Skip Go on routes involving Cosmos IBC (`ATOM`)
+    return a.kind === 'cosmos' || b.kind === 'cosmos';
+  }
+
+  async quoteAssetPair({ inputAsset, outputAsset, amountInAtomic }) {
+    if (!this.supportsPair(inputAsset, outputAsset)) {
+      return { ok: false, venue: this.name, reason: 'unsupported_pair' };
+    }
+    const amtIn = toBigInt(amountInAtomic, 'amountInAtomic');
+    if (amtIn <= 0n) return { ok: false, venue: this.name, reason: 'zero_amount' };
+
+    const src = this.assetMap[inputAsset];
+    const dst = this.assetMap[outputAsset];
+    const resp = await this.httpTransport(`${this.baseUrl}/v2/fungible/route`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: {
+        source_asset_denom: src.denom,
+        source_asset_chain_id: src.chainId,
+        dest_asset_denom: dst.denom,
+        dest_asset_chain_id: dst.chainId,
+        amount_in: amtIn.toString(),
+        allow_multi_tx: false,
+        smart_relay: true,
+        allow_unsafe: false,
+      },
+      timeoutMs: this.timeoutMs,
+    });
+    const outStr = resp?.amount_out;
+    if (!outStr || !/^\d+$/.test(String(outStr))) {
+      return { ok: false, venue: this.name, reason: resp?.message || 'no_skip_go_route' };
+    }
+    const outAtomic = BigInt(outStr);
+    if (outAtomic <= 0n) return { ok: false, venue: this.name, reason: 'zero_output' };
+
+    return {
+      ok: true,
+      venue: this.name,
+      inputAsset,
+      outputAsset,
+      amountInAtomic: amtIn,
+      amountOutAtomic: outAtomic,
+      requiredChainAddresses: resp.required_chain_addresses || [],
+      route: [inputAsset, outputAsset],
+      legs: [{
+        venue: this.name,
+        inputAsset,
+        outputAsset,
+        amountInAtomic: amtIn.toString(),
+        amountOutAtomic: outAtomic.toString(),
+      }],
+      rawQuote: resp,
+    };
+  }
+
+  buildAddressListForRoute(requiredChainIds, { cosmosAddress, evmAddress, solanaAddress }) {
+    return (requiredChainIds || []).map((cid) => {
+      const s = String(cid);
+      if (s === 'solana') return solanaAddress || DEFAULT_CHAIN_PROBE_ADDRESSES.SOL;
+      if (/^\d+$/.test(s)) return evmAddress || DEFAULT_CHAIN_PROBE_ADDRESSES.ETH;
+      const hrp = SKIP_COSMOS_HRP_BY_CHAIN_ID[s] || s.split('-')[0].replace(/[^a-z]/g, '') || 'cosmos';
+      const baseCosmos = cosmosAddress || DEFAULT_CHAIN_PROBE_ADDRESSES.ATOM;
+      return convertCosmosAddressPrefix(baseCosmos, hrp);
+    });
+  }
+
+  async buildMsgs({ routeResp, cosmosAddress, evmAddress, solanaAddress, slippageBps = 100 }) {
+    const addressList = this.buildAddressListForRoute(routeResp.required_chain_addresses, {
+      cosmosAddress,
+      evmAddress,
+      solanaAddress,
+    });
+    return this.httpTransport(`${this.baseUrl}/v2/fungible/msgs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: {
+        source_asset_denom: routeResp.source_asset_denom,
+        source_asset_chain_id: routeResp.source_asset_chain_id,
+        dest_asset_denom: routeResp.dest_asset_denom,
+        dest_asset_chain_id: routeResp.dest_asset_chain_id,
+        amount_in: routeResp.amount_in,
+        amount_out: routeResp.amount_out,
+        address_list: addressList,
+        operations: routeResp.operations,
+        slippage_tolerance_percent: (Math.max(10, Number(slippageBps)) / 100).toFixed(2),
+      },
+      timeoutMs: this.timeoutMs,
+    });
+  }
+
+  async executeSwap({
+    inputAsset,
+    outputAsset,
+    amountInAtomic,
+    minOutAtomic = 1n,
+    slippageBps = 100,
+    wallet,
+    recipientAddress,
+    refundAddress = null,
+    txParams = {},
+    broadcaster = null,
+  }) {
+    if (!this.supportsPair(inputAsset, outputAsset)) {
+      throw new Error(`${this.name}: unsupported pair ${inputAsset}->${outputAsset}`);
+    }
+    const amtIn = toBigInt(amountInAtomic, 'amountInAtomic');
+    const minOut = toBigInt(minOutAtomic, 'minOutAtomic');
+    const src = this.assetMap[inputAsset];
+    const dst = this.assetMap[outputAsset];
+
+    const quote = await this.quoteAssetPair({ inputAsset, outputAsset, amountInAtomic: amtIn });
+    if (!quote.ok) throw new Error(`${this.name}: route failed (${quote.reason})`);
+    if (BigInt(quote.amountOutAtomic) < minOut) {
+      throw new Error(`${this.name}: quote output ${quote.amountOutAtomic} < minOut ${minOut}`);
+    }
+
+    const pk = wallet?.privKey32 || wallet?.secretKeyHex || wallet?.privKeyHex;
+    if (!pk) throw new Error(`${this.name}: wallet with privKey32 required`);
+    const cosmosAddress = src.kind === 'cosmos'
+      ? (wallet.address || deriveCosmosWalletFromPrivKey(pk, 'cosmos').address)
+      : (dst.kind === 'cosmos' ? recipientAddress : DEFAULT_CHAIN_PROBE_ADDRESSES.ATOM);
+    const evmAddress = src.kind === 'evm'
+      ? (wallet.address || deriveEvmWalletFromPrivKey(pk).address)
+      : (dst.kind === 'evm' ? recipientAddress : DEFAULT_CHAIN_PROBE_ADDRESSES.ETH);
+    const solanaAddress = src.kind === 'svm'
+      ? (wallet.address || solanaAddressFromEd25519Pub(Buffer.from(ed25519.getPublicKey(Buffer.isBuffer(pk) ? pk : Buffer.from(pk, 'hex')))))
+      : (dst.kind === 'svm' ? recipientAddress : DEFAULT_CHAIN_PROBE_ADDRESSES.SOL);
+
+    const msgsResp = await this.buildMsgs({
+      routeResp: quote.rawQuote,
+      cosmosAddress,
+      evmAddress,
+      solanaAddress,
+      slippageBps,
+    });
+    const firstMsg = msgsResp?.msgs?.[0];
+    if (!firstMsg) throw new Error(`${this.name}: /v2/fungible/msgs returned no executable messages`);
+
+    if (firstMsg.multi_chain_msg) {
+      let accountNumber = txParams.accountNumber !== undefined ? BigInt(txParams.accountNumber) : null;
+      let sequence = txParams.sequence !== undefined ? BigInt(txParams.sequence) : null;
+      if (accountNumber === null || sequence === null) {
+        const accRes = await this.httpTransport(`${this.cosmosLcdUrl}/cosmos/auth/v1beta1/accounts/${encodeURIComponent(cosmosAddress)}`, {
+          method: 'GET',
+          timeoutMs: this.timeoutMs,
+        });
+        const acc = accRes?.account?.base_account || accRes?.account || {};
+        accountNumber = BigInt(acc.account_number || 0);
+        sequence = BigInt(acc.sequence || 0);
+      }
+      const parsedMsg = parseSkipGoCosmosMsg(firstMsg.multi_chain_msg);
+      const signed = buildAndSignCosmosTx({
+        messages: [parsedMsg],
+        chainId: firstMsg.multi_chain_msg.chain_id || 'cosmoshub-4',
+        accountNumber,
+        sequence,
+        gasLimit: Number(txParams.gasLimit || 350000),
+        feeAmount: txParams.feeAmount || [{ denom: 'uatom', amount: '9000' }],
+        privKey32: pk,
+      });
+      let broadcastRes = null;
+      if (typeof broadcaster === 'function') broadcastRes = await broadcaster(signed);
+      else if (broadcaster && typeof broadcaster.broadcastTx === 'function') broadcastRes = await broadcaster.broadcastTx(signed.txBytesBase64, signed.txHash);
+      else {
+        broadcastRes = await this.httpTransport(`${this.cosmosLcdUrl}/cosmos/tx/v1beta1/txs`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: { tx_bytes: signed.txBytesBase64, mode: 'BROADCAST_MODE_SYNC' },
+          timeoutMs: this.timeoutMs,
+        });
+      }
+      return {
+        ok: true,
+        venue: this.name,
+        txid: signed.txHash,
+        txBytesBase64: signed.txBytesBase64,
+        inputAsset,
+        outputAsset,
+        amountInAtomic: amtIn,
+        expectedOutAtomic: BigInt(quote.amountOutAtomic),
+        broadcastRes,
+      };
+    }
+
+    if (firstMsg.evm_tx) {
+      const evmTx = firstMsg.evm_tx;
+      const cid = Number(evmTx.chain_id || src.chainId);
+      const ew = deriveEvmWalletFromPrivKey(pk);
+      const rpcUrl = this.rpcUrlsByChainId[cid];
+      const ethRpc = async (method, params) => {
+        const r = await this.httpTransport(rpcUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: { jsonrpc: '2.0', id: 1, method, params },
+          timeoutMs: this.timeoutMs,
+        });
+        if (r?.error) throw new Error(r.error.message || JSON.stringify(r.error));
+        return r?.result;
+      };
+      const nonce = txParams.nonce !== undefined ? BigInt(txParams.nonce) : BigInt(await ethRpc('eth_getTransactionCount', [ew.address, 'pending']));
+      const gp = txParams.gasPrice !== undefined ? BigInt(txParams.gasPrice) : BigInt(await ethRpc('eth_gasPrice', []));
+      const signed = signEvmTransaction({
+        chainId: cid,
+        nonce,
+        to: evmTx.to,
+        value: BigInt(evmTx.value || 0),
+        data: evmTx.data?.startsWith('0x') ? evmTx.data : `0x${evmTx.data || ''}`,
+        gasLimit: BigInt(txParams.gasLimit || 450000),
+        maxFeePerGas: gp * 2n,
+        maxPriorityFeePerGas: gp / 10n > 1_000_000_000n ? gp / 10n : 1_000_000_000n,
+        privKey32: ew.privKey32,
+      });
+      const broadcastRes = typeof broadcaster === 'function'
+        ? await broadcaster(signed)
+        : (broadcaster && typeof broadcaster.broadcastTx === 'function'
+          ? await broadcaster.broadcastTx(signed.rawHex, signed.txHash)
+          : { ok: true, txid: await ethRpc('eth_sendRawTransaction', [signed.rawHex]) });
+      return {
+        ok: true,
+        venue: this.name,
+        txid: signed.txHash,
+        rawHex: signed.rawHex,
+        inputAsset,
+        outputAsset,
+        amountInAtomic: amtIn,
+        expectedOutAtomic: BigInt(quote.amountOutAtomic),
+        broadcastRes,
+      };
+    }
+
+    if (firstMsg.svm_tx?.tx) {
+      const signed = signSolanaWireTransaction({ wireBase64: firstMsg.svm_tx.tx, signerPriv32: pk, requireFeePayer: true });
+      const broadcastRes = typeof broadcaster === 'function'
+        ? await broadcaster(signed)
+        : (broadcaster && typeof broadcaster.broadcastTx === 'function'
+          ? await broadcaster.broadcastTx(signed.signedBase64, signed.txid)
+          : await this.httpTransport(this.solanaRpcUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: { jsonrpc: '2.0', id: 1, method: 'sendTransaction', params: [signed.signedBase64, { encoding: 'base64' }] },
+              timeoutMs: this.timeoutMs,
+            }));
+      return {
+        ok: true,
+        venue: this.name,
+        txid: signed.txid,
+        signedBase64: signed.signedBase64,
+        inputAsset,
+        outputAsset,
+        amountInAtomic: amtIn,
+        expectedOutAtomic: BigInt(quote.amountOutAtomic),
+        broadcastRes,
+      };
+    }
+
+    throw new Error(`${this.name}: unsupported Skip Go message payload`);
+  }
+}
+
+const DEFAULT_ALGORAND_ASAS = {
+  ALGO: 0,
+  USDC_ALGO: 31566704,
+};
+
+/**
+ * Algorand Vestige v4 Native DEX Aggregator Venue (`ALGO <-> USDC_ALGO` across Tinyman/Pact/Folks).
+ */
+class AlgorandVestigeDexVenue {
+  constructor({
+    baseUrl = 'https://api.vestigelabs.org',
+    algodUrl = 'https://mainnet-api.algonode.cloud',
+    asaMap = {},
+    config = {},
+    timeoutMs = 8000,
+    httpTransport = null,
+  } = {}) {
+    this.name = 'algorand_vestige';
+    this.baseUrl = String(baseUrl).replace(/\/+$/, '');
+    this.algodUrl = String(algodUrl).replace(/\/+$/, '');
+    this.asaMap = { ...DEFAULT_ALGORAND_ASAS, ...asaMap };
+    this.config = config;
+    this.timeoutMs = timeoutMs;
+    this.httpTransport = httpTransport || defaultHttpJson;
+  }
+
+  _resolveAsa(asset) {
+    if (this.asaMap[asset] !== undefined) return Number(this.asaMap[asset]);
+    const cfg = this.config?.assets?.[asset];
+    if (cfg && String(cfg.chain || '').toUpperCase() === 'ALGO') {
+      return cfg.asaId !== undefined && cfg.asaId !== null ? Number(cfg.asaId) : 0;
+    }
+    return null;
+  }
+
+  supportsPair(inputAsset, outputAsset) {
+    return inputAsset !== outputAsset && this._resolveAsa(inputAsset) !== null && this._resolveAsa(outputAsset) !== null;
+  }
+
+  async quoteAssetPair({ inputAsset, outputAsset, amountInAtomic }) {
+    if (!this.supportsPair(inputAsset, outputAsset)) {
+      return { ok: false, venue: this.name, reason: 'unsupported_pair' };
+    }
+    const amtIn = toBigInt(amountInAtomic, 'amountInAtomic');
+    if (amtIn <= 0n) return { ok: false, venue: this.name, reason: 'zero_amount' };
+
+    const fromAsa = this._resolveAsa(inputAsset);
+    const toAsa = this._resolveAsa(outputAsset);
+    const qs = new URLSearchParams({
+      network_id: '0',
+      from_asa: String(fromAsa),
+      to_asa: String(toAsa),
+      amount: amtIn.toString(),
+      mode: 'sef',
+    });
+    const resp = await this.httpTransport(`${this.baseUrl}/swap/v4?${qs.toString()}`, {
+      method: 'GET',
+      timeoutMs: this.timeoutMs,
+    });
+    const rawOut = resp?.amount_out;
+    if (rawOut === undefined || rawOut === null || !/^\d+$/.test(String(rawOut))) {
+      return { ok: false, venue: this.name, reason: 'no_vestige_amount_out' };
+    }
+    const outAtomic = BigInt(rawOut);
+    if (outAtomic <= 0n) return { ok: false, venue: this.name, reason: 'zero_output' };
+
+    return {
+      ok: true,
+      venue: this.name,
+      inputAsset,
+      outputAsset,
+      amountInAtomic: amtIn,
+      amountOutAtomic: outAtomic,
+      route: [inputAsset, outputAsset],
+      legs: [{
+        venue: this.name,
+        inputAsset,
+        outputAsset,
+        amountInAtomic: amtIn.toString(),
+        amountOutAtomic: outAtomic.toString(),
+      }],
+      rawQuote: resp,
+    };
+  }
+
+  async buildSwapTxGroup({ rawQuote, senderAddress, slippageBps = 100 }) {
+    const slipFrac = (Math.max(10, Number(slippageBps)) / 10000).toFixed(4);
+    const qs = new URLSearchParams({ sender: senderAddress, slippage: slipFrac });
+    const txns = await this.httpTransport(`${this.baseUrl}/swap/v4/transactions?${qs.toString()}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: rawQuote,
+      timeoutMs: this.timeoutMs,
+    });
+    if (!Array.isArray(txns) || txns.length === 0) {
+      throw new Error(`${this.name}: /swap/v4/transactions returned empty group`);
+    }
+    return txns;
+  }
+
+  async executeSwap({
+    inputAsset,
+    outputAsset,
+    amountInAtomic,
+    minOutAtomic = 1n,
+    slippageBps = 100,
+    wallet,
+    rawQuote = null,
+    broadcaster = null,
+  }) {
+    if (!this.supportsPair(inputAsset, outputAsset)) {
+      throw new Error(`${this.name}: unsupported pair ${inputAsset}->${outputAsset}`);
+    }
+    const pk = wallet?.privKey32 || wallet?.secretKeyHex || wallet?.privKeyHex;
+    if (!pk) throw new Error(`${this.name}: Algorand wallet with privKey32 required`);
+    const aw = deriveAlgorandWalletFromPrivKey(pk);
+    const amtIn = toBigInt(amountInAtomic, 'amountInAtomic');
+    const minOut = toBigInt(minOutAtomic, 'minOutAtomic');
+
+    let quoteBody = rawQuote;
+    let expectedOut = minOut;
+    if (!quoteBody) {
+      const q = await this.quoteAssetPair({ inputAsset, outputAsset, amountInAtomic: amtIn });
+      if (!q.ok) throw new Error(`${this.name}: quote failed (${q.reason})`);
+      if (BigInt(q.amountOutAtomic) < minOut) {
+        throw new Error(`${this.name}: quoted output ${q.amountOutAtomic} < minOut ${minOut}`);
+      }
+      quoteBody = q.rawQuote;
+      expectedOut = BigInt(q.amountOutAtomic);
+    }
+
+    const txns = await this.buildSwapTxGroup({ rawQuote: quoteBody, senderAddress: aw.address, slippageBps });
+    const signed = signAlgorandAtomicTxGroup({ txns, privKey32: aw.privKey32, signerAddress: aw.address });
+
+    let broadcastRes = null;
+    if (typeof broadcaster === 'function') {
+      broadcastRes = await broadcaster(signed);
+    } else if (broadcaster && typeof broadcaster.broadcastTx === 'function') {
+      broadcastRes = await broadcaster.broadcastTx(signed.signedGroupBytes, signed.primaryTxid);
+    } else {
+      const rawRes = await httpRequest(`${this.algodUrl}/v2/transactions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-binary', Accept: 'application/json' },
+        body: signed.signedGroupBytes,
+        timeoutMs: this.timeoutMs,
+      });
+      if (rawRes.statusCode < 200 || rawRes.statusCode >= 300) {
+        throw new Error(`${this.name}: Algod broadcast HTTP ${rawRes.statusCode}: ${String(rawRes.text || '').slice(0, 140)}`);
+      }
+      broadcastRes = JSON.parse(rawRes.text || '{}');
+    }
+
+    return {
+      ok: true,
+      venue: this.name,
+      txid: broadcastRes?.txId || signed.primaryTxid,
+      txids: signed.txids,
+      signedGroupBase64: signed.signedGroupBase64,
+      inputAsset,
+      outputAsset,
+      amountInAtomic: amtIn,
+      expectedOutAtomic: expectedOut,
+      broadcastRes,
+    };
+  }
+}
+
+const DEFAULT_MINSWAP_TOKENS = {
+  ADA: 'lovelace',
+  NIGHT: '0691b2fecca1ac4f53cb6dfb00b7013e561d1f34403b957cbb5af1fa4e49474854',
+};
+
+/**
+ * Cardano Minswap Native DEX Aggregator Venue (`ADA <-> NIGHT`).
+ */
+class CardanoMinswapDexVenue {
+  constructor({
+    baseUrl = 'https://agg-api.minswap.org',
+    koiosUrl = 'https://api.koios.rest/api/v1',
+    tokenMap = {},
+    config = {},
+    timeoutMs = 8000,
+    httpTransport = null,
+  } = {}) {
+    this.name = 'cardano_minswap';
+    this.baseUrl = String(baseUrl).replace(/\/+$/, '');
+    this.koiosUrl = String(koiosUrl).replace(/\/+$/, '');
+    this.tokenMap = { ...DEFAULT_MINSWAP_TOKENS, ...tokenMap };
+    this.config = config;
+    this.timeoutMs = timeoutMs;
+    this.httpTransport = httpTransport || defaultHttpJson;
+  }
+
+  supportsPair(inputAsset, outputAsset) {
+    return inputAsset !== outputAsset && Boolean(this.tokenMap[inputAsset]) && Boolean(this.tokenMap[outputAsset]);
+  }
+
+  async quoteAssetPair({ inputAsset, outputAsset, amountInAtomic, slippageBps = 100 }) {
+    if (!this.supportsPair(inputAsset, outputAsset)) {
+      return { ok: false, venue: this.name, reason: 'unsupported_pair' };
+    }
+    const amtIn = toBigInt(amountInAtomic, 'amountInAtomic');
+    if (amtIn <= 0n) return { ok: false, venue: this.name, reason: 'zero_amount' };
+
+    const resp = await this.httpTransport(`${this.baseUrl}/aggregator/estimate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: {
+        amount: amtIn.toString(),
+        token_in: this.tokenMap[inputAsset],
+        token_out: this.tokenMap[outputAsset],
+        slippage: Math.max(0.1, Number(slippageBps) / 100),
+        allow_multi_hops: true,
+        amount_in_decimal: false,
+      },
+      timeoutMs: this.timeoutMs,
+    });
+    const outStr = resp?.amount_out;
+    if (!outStr || !/^\d+$/.test(String(outStr))) {
+      return { ok: false, venue: this.name, reason: resp?.message || 'no_minswap_amount_out' };
+    }
+    const outAtomic = BigInt(outStr);
+    if (outAtomic <= 0n) return { ok: false, venue: this.name, reason: 'zero_output' };
+
+    return {
+      ok: true,
+      venue: this.name,
+      inputAsset,
+      outputAsset,
+      amountInAtomic: amtIn,
+      amountOutAtomic: outAtomic,
+      minAmountOutAtomic: resp.min_amount_out ? BigInt(resp.min_amount_out) : outAtomic,
+      route: [inputAsset, outputAsset],
+      legs: [{
+        venue: this.name,
+        inputAsset,
+        outputAsset,
+        amountInAtomic: amtIn.toString(),
+        amountOutAtomic: outAtomic.toString(),
+      }],
+      rawQuote: resp,
+    };
+  }
+
+  async buildUnsignedSwapTx({ estimateResp, senderAddress, slippageBps = 100 }) {
+    const resp = await this.httpTransport(`${this.baseUrl}/aggregator/build-tx`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: {
+        sender: senderAddress,
+        min_amount_out: String(estimateResp.min_amount_out || estimateResp.amount_out),
+        estimate: {
+          amount: String(estimateResp.amount_in),
+          token_in: estimateResp.token_in,
+          token_out: estimateResp.token_out,
+          slippage: Math.max(0.1, Number(slippageBps) / 100),
+          paths: estimateResp.paths || [],
+        },
+        amount_in_decimal: false,
+      },
+      timeoutMs: this.timeoutMs,
+    });
+    if (!resp?.cbor) {
+      throw new Error(`${this.name}: /aggregator/build-tx failed (${resp?.message || resp?.error || 'no cbor'})`);
+    }
+    return resp;
+  }
+
+  async executeSwap({
+    inputAsset,
+    outputAsset,
+    amountInAtomic,
+    minOutAtomic = 1n,
+    slippageBps = 100,
+    wallet,
+    rawQuote = null,
+    broadcaster = null,
+  }) {
+    if (!this.supportsPair(inputAsset, outputAsset)) {
+      throw new Error(`${this.name}: unsupported pair ${inputAsset}->${outputAsset}`);
+    }
+    const pk = wallet?.privKey32 || wallet?.secretKeyHex || wallet?.privKeyHex;
+    if (!pk) throw new Error(`${this.name}: Cardano wallet with privKey32 required`);
+    const cw = deriveCardanoWalletFromPrivKey(pk);
+    const amtIn = toBigInt(amountInAtomic, 'amountInAtomic');
+    const minOut = toBigInt(minOutAtomic, 'minOutAtomic');
+
+    let est = rawQuote;
+    let expectedOut = minOut;
+    if (!est) {
+      const q = await this.quoteAssetPair({ inputAsset, outputAsset, amountInAtomic: amtIn, slippageBps });
+      if (!q.ok) throw new Error(`${this.name}: estimate failed (${q.reason})`);
+      if (BigInt(q.amountOutAtomic) < minOut) {
+        throw new Error(`${this.name}: estimate ${q.amountOutAtomic} < minOut ${minOut}`);
+      }
+      est = q.rawQuote;
+      expectedOut = BigInt(q.amountOutAtomic);
+    }
+
+    const built = await this.buildUnsignedSwapTx({ estimateResp: est, senderAddress: wallet.address || cw.address, slippageBps });
+    const signed = signUnsignedCardanoTxCbor({ unsignedTxHexOrBuf: built.cbor, privKey32: cw.privKey32 });
+
+    let broadcastRes = null;
+    if (typeof broadcaster === 'function') {
+      broadcastRes = await broadcaster(signed);
+    } else if (broadcaster && typeof broadcaster.broadcastTx === 'function') {
+      broadcastRes = await broadcaster.broadcastTx(signed.rawHex, signed.txid);
+    } else {
+      const rawRes = await httpRequest(`${this.koiosUrl}/submittx`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/cbor' },
+        body: signed.rawCbor,
+        timeoutMs: this.timeoutMs,
+      });
+      if (rawRes.statusCode < 200 || rawRes.statusCode >= 300) {
+        throw new Error(`${this.name}: Koios submittx HTTP ${rawRes.statusCode}: ${String(rawRes.text || '').slice(0, 140)}`);
+      }
+      broadcastRes = { ok: true, txid: signed.txid, raw: rawRes.text };
+    }
+
+    return {
+      ok: true,
+      venue: this.name,
+      txid: signed.txid,
+      rawHex: signed.rawHex,
+      inputAsset,
+      outputAsset,
+      amountInAtomic: amtIn,
+      expectedOutAtomic: expectedOut,
+      broadcastRes,
+    };
+  }
+}
+
+const DEFAULT_CHAINFLIP_ASSETS = {
+  DOT: { asset: 'dot.hub', decimals: 10 },
+  BTC: { asset: 'btc.btc', decimals: 8 },
+  ETH: { asset: 'eth.eth', decimals: 18 },
+  SOL: { asset: 'sol.sol', decimals: 9 },
+  USDC_SOL: { asset: 'usdc.sol', decimals: 6 },
+};
+
+/**
+ * Chainflip Decentralized Cross-Chain AMM Venue (Stateless MCP JSON-RPC).
+ * Covers DOT (`dot.hub`), BTC, ETH, SOL, USDC_SOL with fast graceful fallback when upstream halts.
+ */
+class ChainflipVenue {
+  constructor({
+    mcpUrl = 'https://chainflip-broker.io/mcp',
+    assetMap = {},
+    config = {},
+    timeoutMs = 3500,
+    httpReq = httpRequest,
+  } = {}) {
+    this.name = 'chainflip';
+    this.mcpUrl = mcpUrl;
+    this.assetMap = { ...DEFAULT_CHAINFLIP_ASSETS, ...assetMap };
+    this.config = config;
+    this.timeoutMs = timeoutMs;
+    this.httpReq = httpReq;
+  }
+
+  supportsPair(inputAsset, outputAsset) {
+    return inputAsset !== outputAsset && Boolean(this.assetMap[inputAsset]) && Boolean(this.assetMap[outputAsset]);
+  }
+
+  async _mcpToolCall(toolName, args = {}) {
+    const res = await this.httpReq(this.mcpUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: toolName, arguments: args },
+      }),
+      timeoutMs: this.timeoutMs,
+    });
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      throw new Error(`Chainflip MCP HTTP ${res.statusCode}`);
+    }
+    const text = String(res.text || '').trim();
+    let rpc = null;
+    if (text.startsWith('{')) {
+      rpc = JSON.parse(text);
+    } else {
+      const dataLines = text.split('\n').filter((l) => l.startsWith('data:'));
+      for (let i = dataLines.length - 1; i >= 0; i--) {
+        const jsonPart = dataLines[i].slice(5).trim();
+        if (jsonPart.startsWith('{')) {
+          rpc = JSON.parse(jsonPart);
+          break;
+        }
+      }
+    }
+    if (!rpc) throw new Error('Chainflip MCP unparseable response');
+    if (rpc.error) throw new Error(rpc.error.message || 'Chainflip MCP RPC error');
+    const contentText = rpc.result?.content?.[0]?.text;
+    if (rpc.result?.isError) {
+      throw new Error(contentText || 'Chainflip tool call error');
+    }
+    if (typeof contentText === 'string' && (contentText.trim().startsWith('{') || contentText.trim().startsWith('['))) {
+      return JSON.parse(contentText);
+    }
+    return rpc.result?.structuredContent || contentText || rpc.result;
+  }
+
+  async quoteAssetPair({ inputAsset, outputAsset, amountInAtomic }) {
+    if (!this.supportsPair(inputAsset, outputAsset)) {
+      return { ok: false, venue: this.name, reason: 'unsupported_pair' };
+    }
+    const amtIn = toBigInt(amountInAtomic, 'amountInAtomic');
+    if (amtIn <= 0n) return { ok: false, venue: this.name, reason: 'zero_amount' };
+
+    const src = this.assetMap[inputAsset];
+    const dst = this.assetMap[outputAsset];
+    try {
+      const resp = await this._mcpToolCall('get_native_quotes', {
+        sourceAsset: src.asset,
+        destinationAsset: dst.asset,
+        amount: amtIn.toString(),
+      });
+      const quotes = Array.isArray(resp) ? resp : (Array.isArray(resp?.quotes) ? resp.quotes : [resp]);
+      let bestOut = 0n;
+      let bestRaw = null;
+      for (const q of quotes) {
+        if (!q || typeof q !== 'object') continue;
+        const egressRaw = q.egressAmount ?? q.egress_amount ?? q.estimatedOutput ?? q.output_amount;
+        if (egressRaw === undefined || egressRaw === null) continue;
+        const out = /^\d+$/.test(String(egressRaw))
+          ? BigInt(egressRaw)
+          : parseDecimalToAtomic(String(egressRaw), dst.decimals, { truncate: true });
+        if (out > bestOut) {
+          bestOut = out;
+          bestRaw = q;
+        }
+      }
+      if (bestOut <= 0n) return { ok: false, venue: this.name, reason: 'chainflip_unavailable_or_halted' };
+      return {
+        ok: true,
+        venue: this.name,
+        inputAsset,
+        outputAsset,
+        amountInAtomic: amtIn,
+        amountOutAtomic: bestOut,
+        route: [inputAsset, outputAsset],
+        legs: [{
+          venue: this.name,
+          inputAsset,
+          outputAsset,
+          amountInAtomic: amtIn.toString(),
+          amountOutAtomic: bestOut.toString(),
+        }],
+        rawQuote: bestRaw,
+      };
+    } catch (err) {
+      return { ok: false, venue: this.name, reason: err?.message || 'chainflip_halted' };
+    }
+  }
+
+  async executeSwap({
+    inputAsset,
+    outputAsset,
+    amountInAtomic,
+    minOutAtomic = 1n,
+    recipientAddress,
+    refundAddress,
+    wallet = null,
+    deliveryExecutor,
+    txParams = {},
+  }) {
+    if (!this.supportsPair(inputAsset, outputAsset)) {
+      throw new Error(`${this.name}: unsupported pair ${inputAsset}->${outputAsset}`);
+    }
+    const amtIn = toBigInt(amountInAtomic, 'amountInAtomic');
+    const src = this.assetMap[inputAsset];
+    const dst = this.assetMap[outputAsset];
+    const started = await this._mcpToolCall('start_swap', {
+      sourceAsset: src.asset,
+      destinationAsset: dst.asset,
+      destinationAddress: recipientAddress,
+      refundAddress,
+    });
+    const depositAddress = started?.depositAddress || started?.deposit_address;
+    if (!depositAddress) throw new Error(`${this.name}: start_swap returned no depositAddress`);
+    if (!deliveryExecutor || typeof deliveryExecutor.sendL1Transfer !== 'function') {
+      throw new Error(`${this.name}: deliveryExecutor required`);
+    }
+    const inChain = String(this.config?.assets?.[inputAsset]?.chain || inputAsset).toUpperCase();
+    const sent = await deliveryExecutor.sendL1Transfer({
+      asset: inputAsset,
+      chain: inChain,
+      destAddr: depositAddress,
+      amountAtomic: amtIn,
+      wallet,
+      txParams,
+    });
+    return {
+      ok: true,
+      venue: this.name,
+      depositAddress,
+      swapId: started?.id || started?.channelId || null,
+      inboundTxid: sent.txid,
+      inputAsset,
+      outputAsset,
+      amountInAtomic: amtIn,
+      expectedOutAtomic: toBigInt(minOutAtomic, 'minOutAtomic'),
+      broadcastRes: sent.broadcastRes,
+    };
+  }
+}
+
+/**
+ * Live Public Native-DEX & Ecosystem RPC Registry for all single-asset / emerging L1 ecosystems
+ * (`HBAR`, `XDC`, `VET`, `SUI`, `NEAR`, `XPR`, `FLR`, `AVAX`, `IOTA`, `KAS`, `DOT`, `CC`).
+ */
+class EcosystemNativeDexRegistry {
+  constructor({ httpTransport = null, timeoutMs = 8000 } = {}) {
+    this.httpTransport = httpTransport || defaultHttpJson;
+    this.timeoutMs = timeoutMs;
+  }
+
+  getDescriptors() {
+    return {
+      HBAR: { chain: 'HBAR', nativeDex: 'SaucerSwap V2', rpcUrl: 'https://mainnet.hashio.io/api', dexApi: 'https://api.saucerswap.finance/v2/pools', crossChainBridge: 'Requires Funded Federated Solver (no decentralized cross-chain bridge)' },
+      XDC: { chain: 'XDC', nativeDex: 'XSwap V3', rpcUrl: 'https://erpc.xinfin.network', dexApi: 'https://api.geckoterminal.com/api/v2/networks/xdc/dexes/xswap-v3/pools?page=1', crossChainBridge: 'Requires Funded Federated Solver (LI.FI chain 50 disabled upstream)' },
+      VET: { chain: 'VET', nativeDex: 'Vexchange V2 / BetterSwap', rpcUrl: 'https://mainnet.vechain.org/blocks/best', dexApi: 'https://mainnet.vechain.org/blocks/best', crossChainBridge: 'Requires Funded Federated Solver (Thor Clause RLP wired; no decentralized bridge)' },
+      SUI: { chain: 'SUI', nativeDex: 'Cetus / Aftermath', rpcUrl: 'https://fullnode.mainnet.sui.io:443', dexApi: 'https://api-sui.cetus.zone/router_v2/find_routes', crossChainBridge: 'NEAR Intents 1Click + LI.FI Mayan CCTP ($0-float)' },
+      NEAR: { chain: 'NEAR', nativeDex: 'Ref Finance', rpcUrl: 'https://rpc.mainnet.near.org', dexApi: 'https://smartrouter.ref.finance/findPath', crossChainBridge: 'NEAR Intents 1Click ($0-float)' },
+      XPR: { chain: 'XPR', nativeDex: 'Proton Swaps / Alcor', rpcUrl: 'https://proton.greymass.com', dexApi: 'https://proton.alcor.exchange/api/v2/tickers', crossChainBridge: 'Requires Funded Federated Solver (Antelope L1 not on 1Click/THOR/LI.FI)' },
+      FLR: { chain: 'FLR', nativeDex: 'SparkDEX / OpenOcean v4', rpcUrl: 'https://flare-api.flare.network/ext/C/rpc', dexApi: 'https://open-api.openocean.finance/v4/14/tokenList', crossChainBridge: 'LI.FI StargateV2 ($0-float)' },
+      AVAX: { chain: 'AVAX', nativeDex: 'LFJ / KyberSwap / OpenOcean', rpcUrl: 'https://api.avax.network/ext/bc/C/rpc', dexApi: 'https://open-api.openocean.finance/v4/43114/tokenList', crossChainBridge: 'NEAR 1Click + THORChain + LI.FI + Skip Go ($0-float)' },
+      IOTA: { chain: 'IOTA', nativeDex: 'IOTA Rebased Move', rpcUrl: 'https://api.mainnet.iota.cafe', dexApi: 'https://api.mainnet.iota.cafe', crossChainBridge: 'Requires Funded Federated Solver (Move Ed25519 signer wired; no cross-chain bridge)' },
+      KAS: { chain: 'KAS', nativeDex: 'Kaspa BlockDAG L1', rpcUrl: 'https://api.kaspa.org/info/virtual-chain-blue-score', dexApi: 'https://api.kaspa.org/info/virtual-chain-blue-score', crossChainBridge: 'Requires Funded Federated Solver (PoW BlockDAG without smart-contract AMM)' },
+      DOT: { chain: 'DOT', nativeDex: 'Hydration / AssetHub', rpcUrl: 'https://polkadot-rpc.publicnode.com', dexApi: 'https://chainflip-broker.io/mcp', crossChainBridge: 'Chainflip dot.hub (currently halted upstream) -> Funded Federated Solver' },
+      CC: { chain: 'CC', nativeDex: 'Canton Global Synchronizer (Daml CIP-0056)', rpcUrl: null, dexApi: null, crossChainBridge: 'Requires Funded Canton Splice Participant Solver (permissioned L1)' },
+    };
+  }
+
+  async inspectEcosystemVenue(chain) {
+    const c = String(chain || '').toUpperCase();
+    const desc = this.getDescriptors()[c];
+    if (!desc) return { ok: false, chain: c, reason: 'unknown_ecosystem' };
+    if (c === 'CC') {
+      return { ok: false, chain: 'CC', nativeDex: desc.nativeDex, reason: 'permissioned_canton_participant_required' };
+    }
+    try {
+      if (c === 'HBAR') {
+        const [chainId, pools] = await Promise.all([
+          this.httpTransport(desc.rpcUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: { jsonrpc: '2.0', id: 1, method: 'eth_chainId', params: [] }, timeoutMs: this.timeoutMs }),
+          this.httpTransport(desc.dexApi, { method: 'GET', timeoutMs: this.timeoutMs }),
+        ]);
+        return { ok: true, chain: c, nativeDex: desc.nativeDex, rpcChainId: chainId?.result, poolCount: Array.isArray(pools) ? pools.length : 0 };
+      }
+      if (c === 'XDC') {
+        const [chainId, pools] = await Promise.all([
+          this.httpTransport(desc.rpcUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: { jsonrpc: '2.0', id: 1, method: 'eth_chainId', params: [] }, timeoutMs: this.timeoutMs }),
+          this.httpTransport(desc.dexApi, { method: 'GET', timeoutMs: this.timeoutMs }).catch(() => ({ data: [] })),
+        ]);
+        return { ok: true, chain: c, nativeDex: desc.nativeDex, rpcChainId: chainId?.result, poolCount: Array.isArray(pools?.data) ? pools.data.length : 0 };
+      }
+      if (c === 'VET') {
+        const best = await this.httpTransport(desc.rpcUrl, { method: 'GET', timeoutMs: this.timeoutMs });
+        return { ok: Boolean(best?.id), chain: c, nativeDex: desc.nativeDex, bestBlock: best?.number, blockRef: best?.id?.slice(0, 18) };
+      }
+      if (c === 'XPR') {
+        const [swaps, tickers] = await Promise.all([
+          this.httpTransport(`${desc.rpcUrl}/v1/chain/get_table_rows`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: { code: 'proton.swaps', scope: 'proton.swaps', table: 'pools', json: true, limit: 10 },
+            timeoutMs: this.timeoutMs,
+          }),
+          this.httpTransport(desc.dexApi, { method: 'GET', timeoutMs: this.timeoutMs }).catch(() => []),
+        ]);
+        return { ok: true, chain: c, nativeDex: desc.nativeDex, protonSwapsPools: swaps?.rows?.length || 0, alcorTickers: Array.isArray(tickers) ? tickers.length : 0 };
+      }
+      if (c === 'IOTA') {
+        const res = await this.httpTransport(desc.rpcUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: { jsonrpc: '2.0', id: 1, method: 'iotax_getTotalSupply', params: ['0x2::iota::IOTA'] },
+          timeoutMs: this.timeoutMs,
+        });
+        return { ok: Boolean(res?.result?.value), chain: c, nativeDex: desc.nativeDex, totalSupply: res?.result?.value || null };
+      }
+      if (c === 'KAS') {
+        const res = await this.httpTransport(desc.rpcUrl, { method: 'GET', timeoutMs: this.timeoutMs });
+        return { ok: Boolean(res?.blueScore), chain: c, nativeDex: desc.nativeDex, blueScore: res?.blueScore };
+      }
+      if (c === 'DOT') {
+        const res = await this.httpTransport(desc.rpcUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: { jsonrpc: '2.0', id: 1, method: 'system_chain', params: [] },
+          timeoutMs: this.timeoutMs,
+        });
+        return { ok: Boolean(res?.result), chain: c, nativeDex: desc.nativeDex, systemChain: res?.result };
+      }
+      if (c === 'SUI') {
+        const res = await this.httpTransport(desc.rpcUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: { jsonrpc: '2.0', id: 1, method: 'sui_getLatestCheckpointSequenceNumber', params: [] },
+          timeoutMs: this.timeoutMs,
+        });
+        return { ok: Boolean(res?.result), chain: c, nativeDex: desc.nativeDex, checkpoint: res?.result };
+      }
+      if (c === 'FLR' || c === 'AVAX') {
+        const res = await this.httpTransport(desc.rpcUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: { jsonrpc: '2.0', id: 1, method: 'eth_chainId', params: [] },
+          timeoutMs: this.timeoutMs,
+        });
+        return { ok: Boolean(res?.result), chain: c, nativeDex: desc.nativeDex, rpcChainId: res?.result };
+      }
+      return { ok: true, chain: c, nativeDex: desc.nativeDex };
+    } catch (err) {
+      return { ok: false, chain: c, nativeDex: desc.nativeDex, reason: err?.message || 'probe_failed' };
+    }
   }
 }
 
@@ -2460,6 +4629,7 @@ class SolverChainStateProvider {
       BTC: 'https://blockstream.info/api',
       LTC: 'https://litecoinspace.org/api',
       ADA: 'https://api.koios.rest/api/v1',
+      NIGHT: 'https://api.koios.rest/api/v1',
       XRP: 'https://xrplcluster.com',
       XAH: config?.rpc?.xah?.rpcUrl || 'https://xahau.network',
       XLM: 'https://horizon.stellar.org',
@@ -2467,6 +4637,22 @@ class SolverChainStateProvider {
       ALGO: 'https://mainnet-api.algonode.cloud',
       NEAR: 'https://rpc.mainnet.near.org',
       XMR: cfgXmrUrls,
+      ETH: 'https://ethereum-rpc.publicnode.com',
+      AVAX: 'https://api.avax.network/ext/bc/C/rpc',
+      FLR: 'https://flare-api.flare.network/ext/C/rpc',
+      XDC: 'https://erpc.xinfin.network',
+      HBAR: 'https://mainnet.hashio.io/api',
+      HBAR_MIRROR: 'https://mainnet-public.mirrornode.hedera.com',
+      VET: 'https://mainnet.vechain.org',
+      DOGE: 'https://api.blockcypher.com/v1/doge/main',
+      DASH: 'https://api.blockcypher.com/v1/dash/main',
+      ZEC: 'https://api.blockchair.com/zcash',
+      ATOM: 'https://cosmos-rest.publicnode.com',
+      SUI: 'https://fullnode.mainnet.sui.io:443',
+      IOTA: 'https://api.mainnet.iota.cafe',
+      KAS: 'https://api.kaspa.org',
+      XPR: 'https://proton.greymass.com',
+      DOT: 'https://polkadot-rpc.publicnode.com',
       ...(config.rpcUrls || {}),
       ...rpcUrls,
     };
@@ -2803,15 +4989,123 @@ class SolverChainStateProvider {
     const chain = String(assetCfg.chain || asset).toUpperCase();
     if (!address) return 0n;
 
-    if (chain === 'BTC' || chain === 'LTC' || chain === 'ZEC' || chain === 'DASH') {
+    if (chain === 'BTC' || chain === 'LTC' || chain === 'ZEC' || chain === 'DASH' || chain === 'DOGE') {
       const base = String(this.rpcUrls[chain] || '').replace(/\/+$/, '');
       if (!base) return 0n;
+      if (base.includes('blockcypher.com')) {
+        const resp = await this._httpJson(`${base}/addrs/${encodeURIComponent(address)}/balance`);
+        return BigInt(resp?.balance || 0);
+      }
+      if (base.includes('blockchair.com')) {
+        const resp = await this._httpJson(`${base}/dashboards/address/${encodeURIComponent(address)}`);
+        return BigInt(resp?.data?.[address]?.address?.balance || 0);
+      }
       const utxos = await this._httpJson(`${base}/address/${encodeURIComponent(address)}/utxo`);
       let total = 0n;
       for (const u of Array.isArray(utxos) ? utxos : []) {
         if (u?.status?.confirmed !== false) total += BigInt(u.value || 0);
       }
       return total;
+    }
+
+    if (chain === 'NIGHT') {
+      const base = String(this.rpcUrls.ADA).replace(/\/+$/, '');
+      const policyId = String(assetCfg.policyId || '0691b2fecca1ac4f53cb6dfb00b7013e561d1f34403b957cbb5af1fa').toLowerCase();
+      const rows = await this._httpJson(`${base}/address_utxos`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: { _addresses: [address], _extended: true },
+      });
+      let total = 0n;
+      for (const u of Array.isArray(rows) ? rows : []) {
+        for (const ma of Array.isArray(u.asset_list) ? u.asset_list : []) {
+          if (String(ma.policy_id || '').toLowerCase() === policyId) {
+            total += BigInt(ma.quantity || 0);
+          }
+        }
+      }
+      return total;
+    }
+
+    if (chain === 'ETH' || chain === 'AVAX' || chain === 'FLR' || chain === 'XDC' || chain === 'HBAR') {
+      if (chain === 'HBAR' && /^0\.0\.\d+$/.test(address)) {
+        const mirror = String(this.rpcUrls.HBAR_MIRROR || 'https://mainnet-public.mirrornode.hedera.com').replace(/\/+$/, '');
+        const acc = await this._httpJson(`${mirror}/api/v1/accounts/${encodeURIComponent(address)}`);
+        return BigInt(acc?.balance?.balance || 0);
+      }
+      const url = this.rpcUrls[chain];
+      const normAddr = normalizeEvmAddressHex(address);
+      if (assetCfg.tokenContract) {
+        const resp = await this._httpJson(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: {
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'eth_call',
+            params: [{ to: normalizeEvmAddressHex(assetCfg.tokenContract), data: encodeErc20BalanceOf(normAddr) }, 'latest'],
+          },
+        });
+        return decodeUint256Hex(resp?.result || '0x0', 0);
+      }
+      const resp = await this._httpJson(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: { jsonrpc: '2.0', id: 1, method: 'eth_getBalance', params: [normAddr, 'latest'] },
+      });
+      const wei = BigInt(resp?.result || '0x0');
+      // Hedera JSON-RPC returns 18-dec weibars; SuperDex HBAR uses 8-dec tinybars
+      return chain === 'HBAR' ? wei / (10n ** 10n) : wei;
+    }
+
+    if (chain === 'VET') {
+      const base = String(this.rpcUrls.VET).replace(/\/+$/, '');
+      const normAddr = normalizeEvmAddressHex(address);
+      const acc = await this._httpJson(`${base}/accounts/${normAddr}`);
+      return BigInt(acc?.balance || '0x0');
+    }
+
+    if (chain === 'ATOM') {
+      const base = String(this.rpcUrls.ATOM).replace(/\/+$/, '');
+      const resp = await this._httpJson(`${base}/cosmos/bank/v1beta1/balances/${encodeURIComponent(address)}/by_denom?denom=uatom`);
+      return BigInt(resp?.balance?.amount || '0');
+    }
+
+    if (chain === 'SUI') {
+      const resp = await this._httpJson(this.rpcUrls.SUI, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: { jsonrpc: '2.0', id: 1, method: 'suix_getBalance', params: [address, '0x2::sui::SUI'] },
+      });
+      return BigInt(resp?.result?.totalBalance || '0');
+    }
+
+    if (chain === 'IOTA') {
+      const resp = await this._httpJson(this.rpcUrls.IOTA, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: { jsonrpc: '2.0', id: 1, method: 'iotax_getBalance', params: [address, '0x2::iota::IOTA'] },
+      });
+      return BigInt(resp?.result?.totalBalance || '0');
+    }
+
+    if (chain === 'KAS') {
+      const base = String(this.rpcUrls.KAS).replace(/\/+$/, '');
+      const resp = await this._httpJson(`${base}/addresses/${encodeURIComponent(address)}/balance`);
+      return BigInt(resp?.balance || 0);
+    }
+
+    if (chain === 'XPR') {
+      const base = String(this.rpcUrls.XPR).replace(/\/+$/, '');
+      const resp = await this._httpJson(`${base}/v1/chain/get_currency_balance`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: { code: 'eosio.token', account: address, symbol: 'XPR' },
+      });
+      const first = Array.isArray(resp) ? resp[0] : null;
+      if (!first) return 0n;
+      const numPart = String(first).trim().split(/\s+/)[0];
+      return parseDecimalToAtomic(numPart, 4, { truncate: true });
     }
 
     if (chain === 'ADA') {
@@ -2972,14 +5266,87 @@ class SolverChainStateProvider {
     requiredAmountAtomic = null,
   }) {
     const c = String(chain || '').toUpperCase();
-    if (c === 'BTC' || c === 'LTC' || c === 'ZEC' || c === 'DASH') {
+    if (c === 'BTC' || c === 'LTC' || c === 'ZEC' || c === 'DASH' || c === 'DOGE') {
       const base = String(this.rpcUrls[c] || '').replace(/\/+$/, '');
       if (!base) return {};
+      if (base.includes('blockcypher.com')) {
+        const resp = await this._httpJson(`${base}/addrs/${encodeURIComponent(address)}?unspentOnly=true&includeScript=true`);
+        const refs = Array.isArray(resp?.txrefs) ? resp.txrefs : [];
+        const utxos = refs.map((u) => ({
+          txid: u.tx_hash,
+          vout: Number(u.tx_output_n),
+          valueSats: BigInt(u.value),
+          ...(u.script ? { scriptPubKey: u.script } : {}),
+        }));
+        return { utxos, feeSats: c === 'DOGE' ? 1_000_000n : 1_000n };
+      }
+      if (base.includes('blockchair.com')) {
+        const resp = await this._httpJson(`${base}/dashboards/address/${encodeURIComponent(address)}`);
+        const raw = Array.isArray(resp?.data?.[address]?.utxo) ? resp.data[address].utxo : [];
+        const utxos = raw.map((u) => ({ txid: u.transaction_hash, vout: Number(u.index), valueSats: BigInt(u.value) }));
+        return { utxos, feeSats: 10_000n };
+      }
       const utxosRaw = await this._httpJson(`${base}/address/${encodeURIComponent(address)}/utxo`);
       const utxos = (Array.isArray(utxosRaw) ? utxosRaw : [])
         .filter((u) => u?.status?.confirmed !== false)
         .map((u) => ({ txid: u.txid, vout: Number(u.vout), valueSats: BigInt(u.value) }));
-      return { utxos, feeSats: c === 'LTC' || c === 'DASH' ? 1000n : (c === 'ZEC' ? 10000n : 600n) };
+      return { utxos, feeSats: c === 'LTC' || c === 'DASH' ? 1000n : (c === 'ZEC' ? 10000n : (c === 'DOGE' ? 1000000n : 600n)) };
+    }
+    if (c === 'ETH' || c === 'AVAX' || c === 'FLR' || c === 'XDC' || c === 'HBAR') {
+      const url = this.rpcUrls[c];
+      const normAddr = normalizeEvmAddressHex(address);
+      const [nonceRes, gasRes] = await Promise.all([
+        this._httpJson(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: { jsonrpc: '2.0', id: 1, method: 'eth_getTransactionCount', params: [normAddr, 'pending'] } }),
+        this._httpJson(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: { jsonrpc: '2.0', id: 2, method: 'eth_gasPrice', params: [] } }),
+      ]);
+      const gasPrice = BigInt(gasRes?.result || '0x3b9aca00');
+      const useLegacy = c === 'XDC' || c === 'HBAR';
+      return {
+        chainId: EVM_CHAIN_IDS[c],
+        nonce: BigInt(nonceRes?.result || '0x0'),
+        gasPrice,
+        ...(useLegacy ? { type: 0 } : { type: 2, maxFeePerGas: gasPrice * 2n, maxPriorityFeePerGas: gasPrice / 10n > 1_000_000_000n ? gasPrice / 10n : 1_000_000_000n }),
+      };
+    }
+    if (c === 'VET') {
+      const base = String(this.rpcUrls.VET).replace(/\/+$/, '');
+      const best = await this._httpJson(`${base}/blocks/best`);
+      return {
+        chainTag: 0x4a,
+        blockRef: String(best?.id || '0x0000000000000000').slice(0, 18),
+        nonce: BigInt(Date.now()),
+      };
+    }
+    if (c === 'ATOM') {
+      const base = String(this.rpcUrls.ATOM).replace(/\/+$/, '');
+      const resp = await this._httpJson(`${base}/cosmos/auth/v1beta1/accounts/${encodeURIComponent(address)}`);
+      const acc = resp?.account?.base_account || resp?.account || {};
+      return {
+        chainId: 'cosmoshub-4',
+        accountNumber: BigInt(acc.account_number || 0),
+        sequence: BigInt(acc.sequence || 0),
+      };
+    }
+    if (c === 'NIGHT') {
+      const base = String(this.rpcUrls.ADA).replace(/\/+$/, '');
+      const [rows, tips] = await Promise.all([
+        this._httpJson(`${base}/address_utxos`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: { _addresses: [address], _extended: true },
+        }),
+        this._httpJson(`${base}/tip`).catch(() => []),
+      ]);
+      const tipSlot = Number(tips?.[0]?.abs_slot || 0);
+      return {
+        utxos: (Array.isArray(rows) ? rows : []).map((u) => ({
+          txid: u.tx_hash,
+          vout: Number(u.tx_index),
+          valueLovelace: BigInt(u.value),
+          assetList: Array.isArray(u.asset_list) ? u.asset_list : [],
+        })),
+        ttlSlot: tipSlot > 0 ? tipSlot + 1800 : null,
+      };
     }
     if (c === 'ADA') {
       const base = String(this.rpcUrls.ADA).replace(/\/+$/, '');
@@ -3127,6 +5494,7 @@ function createDefaultBroadcasters({ config = {}, rpcUrls = {}, httpReq = httpRe
     BTC: 'https://blockstream.info/api',
     LTC: 'https://litecoinspace.org/api',
     ADA: 'https://api.koios.rest/api/v1',
+    NIGHT: 'https://api.koios.rest/api/v1',
     XRP: 'https://xrplcluster.com',
     XAH: 'https://xahau.network',
     XLM: 'https://horizon.stellar.org',
@@ -3136,13 +5504,71 @@ function createDefaultBroadcasters({ config = {}, rpcUrls = {}, httpReq = httpRe
     XMR: (Array.isArray(config?.rpc?.xmr?.rpcUrls) && config.rpc.xmr.rpcUrls.length > 0)
       ? config.rpc.xmr.rpcUrls
       : DEFAULT_XMR_MAINNET_RPCS,
+    ETH: 'https://ethereum-rpc.publicnode.com',
+    AVAX: 'https://api.avax.network/ext/bc/C/rpc',
+    FLR: 'https://flare-api.flare.network/ext/C/rpc',
+    XDC: 'https://erpc.xinfin.network',
+    HBAR: 'https://mainnet.hashio.io/api',
+    VET: 'https://mainnet.vechain.org',
+    DOGE: 'https://api.blockcypher.com/v1/doge/main',
+    DASH: 'https://api.blockcypher.com/v1/dash/main',
+    ZEC: 'https://api.blockchair.com/zcash',
+    ATOM: 'https://cosmos-rest.publicnode.com',
+    SUI: 'https://fullnode.mainnet.sui.io:443',
+    IOTA: 'https://api.mainnet.iota.cafe',
     ...(config.rpcUrls || {}),
     ...rpcUrls,
   };
+  const makeEvmBroadcaster = (url) => ({
+    async broadcastTx(rawHex, txid) {
+      const res = await httpReq(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_sendRawTransaction', params: [rawHex] }),
+        timeoutMs: 12000,
+      });
+      const parsed = JSON.parse(res.text || '{}');
+      if (parsed?.error) return { ok: false, error: parsed.error.message || JSON.stringify(parsed.error) };
+      return { ok: true, txid: parsed?.result || txid };
+    },
+  });
+  const makeBlockCypherBroadcaster = (baseUrl) => ({
+    async broadcastTx(rawHex, txid) {
+      const clean = String(baseUrl).replace(/\/+$/, '');
+      const res = await httpReq(`${clean}/txs/push`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tx: rawHex }),
+        timeoutMs: 12000,
+      });
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        return { ok: false, error: `HTTP ${res.statusCode}: ${String(res.text || '').slice(0, 120)}` };
+      }
+      const parsed = JSON.parse(res.text || '{}');
+      return { ok: true, txid: parsed?.tx?.hash || txid };
+    },
+  });
+  const makeMoveBroadcaster = (url, method) => ({
+    async broadcastTx(payload, txid) {
+      const txBytesBase64 = typeof payload === 'object' ? payload.txBytesBase64 : payload;
+      const sig = typeof payload === 'object' ? payload.serializedSignatureBase64 : null;
+      const res = await httpReq(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params: [txBytesBase64, [sig], { showEffects: true }] }),
+        timeoutMs: 12000,
+      });
+      const parsed = JSON.parse(res.text || '{}');
+      if (parsed?.error) return { ok: false, error: parsed.error.message || JSON.stringify(parsed.error) };
+      return { ok: true, txid: parsed?.result?.digest || txid };
+    },
+  });
+  const koiosAdapter = new CardanoKoiosBinaryAdapter({ koiosUrl: urls.ADA });
   return {
     BTC: new BitcoinEsploraBinaryAdapter({ chain: 'BTC', esploraUrl: urls.BTC }),
     LTC: new BitcoinEsploraBinaryAdapter({ chain: 'LTC', esploraUrl: urls.LTC }),
-    ADA: new CardanoKoiosBinaryAdapter({ koiosUrl: urls.ADA }),
+    ADA: koiosAdapter,
+    NIGHT: koiosAdapter,
     XRP: new XrplRpcAdapter({ chain: 'XRP', rpcUrl: urls.XRP }),
     XAH: new XrplRpcAdapter({ chain: 'XAH', rpcUrl: urls.XAH }),
     XLM: new StellarHorizonAdapter({ horizonUrl: urls.XLM }),
@@ -3150,8 +5576,63 @@ function createDefaultBroadcasters({ config = {}, rpcUrls = {}, httpReq = httpRe
     ALGO: new AlgorandRpcAdapter({ algodUrl: urls.ALGO }),
     NEAR: new NearRpcAdapter({ rpcUrl: urls.NEAR }),
     XMR: new MoneroDaemonRpcAdapter({ rpcUrls: Array.isArray(urls.XMR) ? urls.XMR : [urls.XMR] }),
-    ...(urls.ZEC ? { ZEC: new ZcashDashRpcAdapter({ chain: 'ZEC', rpcUrl: urls.ZEC }) } : {}),
-    ...(urls.DASH ? { DASH: new ZcashDashRpcAdapter({ chain: 'DASH', rpcUrl: urls.DASH }) } : {}),
+    ETH: makeEvmBroadcaster(urls.ETH),
+    AVAX: makeEvmBroadcaster(urls.AVAX),
+    FLR: makeEvmBroadcaster(urls.FLR),
+    XDC: makeEvmBroadcaster(urls.XDC),
+    HBAR: makeEvmBroadcaster(urls.HBAR),
+    VET: {
+      async broadcastTx(rawHex, txid) {
+        const res = await httpReq(`${String(urls.VET).replace(/\/+$/, '')}/transactions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ raw: rawHex }),
+          timeoutMs: 12000,
+        });
+        if (res.statusCode < 200 || res.statusCode >= 300) return { ok: false, error: `HTTP ${res.statusCode}` };
+        const parsed = JSON.parse(res.text || '{}');
+        return { ok: true, txid: parsed?.id || txid };
+      },
+    },
+    DOGE: String(urls.DOGE).includes('blockcypher.com')
+      ? makeBlockCypherBroadcaster(urls.DOGE)
+      : new ZcashDashRpcAdapter({ chain: 'DOGE', rpcUrl: urls.DOGE }),
+    DASH: String(urls.DASH).includes('blockcypher.com')
+      ? makeBlockCypherBroadcaster(urls.DASH)
+      : new ZcashDashRpcAdapter({ chain: 'DASH', rpcUrl: urls.DASH }),
+    ZEC: String(urls.ZEC).includes('blockchair.com')
+      ? {
+          async broadcastTx(rawHex, txid) {
+            const res = await httpReq(`${String(urls.ZEC).replace(/\/+$/, '')}/push/transaction`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ data: rawHex }),
+              timeoutMs: 12000,
+            });
+            if (res.statusCode < 200 || res.statusCode >= 300) return { ok: false, error: `HTTP ${res.statusCode}` };
+            const parsed = JSON.parse(res.text || '{}');
+            return { ok: true, txid: parsed?.data?.transaction_hash || txid };
+          },
+        }
+      : new ZcashDashRpcAdapter({ chain: 'ZEC', rpcUrl: urls.ZEC }),
+    ATOM: {
+      async broadcastTx(txBytesBase64, txid) {
+        const res = await httpReq(`${String(urls.ATOM).replace(/\/+$/, '')}/cosmos/tx/v1beta1/txs`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ tx_bytes: txBytesBase64, mode: 'BROADCAST_MODE_SYNC' }),
+          timeoutMs: 12000,
+        });
+        const parsed = JSON.parse(res.text || '{}');
+        const code = Number(parsed?.tx_response?.code || 0);
+        if (res.statusCode < 200 || res.statusCode >= 300 || code !== 0) {
+          return { ok: false, error: parsed?.tx_response?.raw_log || `HTTP ${res.statusCode} code=${code}` };
+        }
+        return { ok: true, txid: parsed?.tx_response?.txhash || txid };
+      },
+    },
+    SUI: makeMoveBroadcaster(urls.SUI, 'sui_executeTransactionBlock'),
+    IOTA: makeMoveBroadcaster(urls.IOTA, 'iota_executeTransactionBlock'),
   };
 }
 
@@ -3264,26 +5745,30 @@ class DirectL1DeliveryExecutor {
       };
     }
 
-    if (resolvedChain === 'ZEC' || resolvedChain === 'DASH') {
-      const rawPriv = w.privKey32 || w.secretKeyHex;
+    if (resolvedChain === 'ZEC' || resolvedChain === 'DASH' || resolvedChain === 'DOGE') {
+      const rawPriv = w.privKey32 || w.secretKeyHex || w.privKeyHex;
       if (!rawPriv) throw new Error(`Missing privKey32/secretKeyHex for ${resolvedChain} L1 transfer`);
       const net = txParams.network || w.network || 'mainnet';
       const walletObj = w.scriptPubKeyHex
         ? w
         : (resolvedChain === 'ZEC'
           ? deriveZcashTransparentWallet(rawPriv, { network: net })
-          : deriveDashSingleKeyWallet(rawPriv, { network: net }));
+          : resolvedChain === 'DOGE'
+            ? deriveDogecoinSingleKeyWallet(rawPriv, { network: net })
+            : deriveDashSingleKeyWallet(rawPriv, { network: net }));
       const walletSpkBuf = Buffer.from(walletObj.scriptPubKeyHex, 'hex');
       const utxos = Array.isArray(txParams.utxos) ? txParams.utxos : [];
       if (utxos.length === 0) throw new Error(`Missing solver UTXOs for ${resolvedChain} L1 transfer`);
-      const feeSats = toBigInt(txParams.feeSats ?? (resolvedChain === 'ZEC' ? 10_000n : 1_000n), 'feeSats');
-      const dustLimit = BigInt(resolvedChain === 'ZEC' ? 546 : 5460);
+      const feeSats = toBigInt(txParams.feeSats ?? (resolvedChain === 'ZEC' ? 10_000n : resolvedChain === 'DOGE' ? 1_000_000n : 1_000n), 'feeSats');
+      const dustLimit = BigInt(resolvedChain === 'ZEC' ? 546 : resolvedChain === 'DOGE' ? 1_000_000 : 5460);
       const totalIn = utxos.reduce((s, u) => s + BigInt(u.valueSats), 0n);
       if (totalIn < amt + feeSats) throw new Error(`Insufficient ${resolvedChain} solver UTXO balance`);
 
       const destSpk = resolvedChain === 'ZEC'
         ? zcashScriptPubKeyFromAddress(destAddr)
-        : dashScriptPubKeyFromAddress(destAddr);
+        : resolvedChain === 'DOGE'
+          ? dogecoinScriptPubKeyFromAddress(destAddr)
+          : dashScriptPubKeyFromAddress(destAddr);
       const outputs = [{ valueSats: amt, scriptPubKey: destSpk }];
       if (cleanMemo) {
         outputs.push({ valueSats: 0n, scriptPubKey: buildOpReturnScript(cleanMemo) });
@@ -3300,12 +5785,173 @@ class DirectL1DeliveryExecutor {
             expiryHeight: Number(txParams.expiryHeight || 0),
             ...(txParams.consensusBranchId !== undefined ? { consensusBranchId: txParams.consensusBranchId } : {}),
           })
-        : signSingleKeyDashTx({ utxos, outputs, privKey32: rawPriv });
+        : resolvedChain === 'DOGE'
+          ? signSingleKeyDogecoinTx({ utxos, outputs, privKey32: rawPriv })
+          : signSingleKeyDashTx({ utxos, outputs, privKey32: rawPriv });
       return {
         chain: resolvedChain,
         txid: normalizeChainTxid(resolvedChain, built.txid),
         vout: 0,
         rawHex: built.rawHex,
+        fillMemo: cleanMemo,
+      };
+    }
+
+    if (resolvedChain === 'ETH' || resolvedChain === 'AVAX' || resolvedChain === 'FLR' || resolvedChain === 'XDC' || resolvedChain === 'HBAR') {
+      const rawPriv = w.privKey32 || w.secretKeyHex || w.privKeyHex;
+      if (!rawPriv) throw new Error(`Missing privKey32/privKeyHex for ${resolvedChain} L1 transfer`);
+      const cid = Number(txParams.chainId || EVM_CHAIN_IDS[resolvedChain]);
+      const useLegacy = resolvedChain === 'XDC' || resolvedChain === 'HBAR' || txParams.type === 0;
+      const isToken = Boolean(assetCfg.tokenContract);
+      const to = isToken ? assetCfg.tokenContract : destAddr;
+      const value = isToken ? 0n : (resolvedChain === 'HBAR' ? amt * (10n ** 10n) : amt);
+      const data = isToken
+        ? encodeErc20Transfer(destAddr, amt)
+        : (cleanMemo ? `0x${Buffer.from(cleanMemo, 'utf8').toString('hex')}` : '0x');
+      const signed = signEvmTransaction({
+        chainId: cid,
+        nonce: BigInt(txParams.nonce ?? 0n),
+        to,
+        value,
+        data,
+        gasLimit: BigInt(txParams.gasLimit ?? (isToken ? 85_000n : 26_000n)),
+        ...(useLegacy
+          ? { type: 0, gasPrice: BigInt(txParams.gasPrice ?? 12_500_000_000n) }
+          : {
+              type: 2,
+              maxFeePerGas: BigInt(txParams.maxFeePerGas ?? 30_000_000_000n),
+              maxPriorityFeePerGas: BigInt(txParams.maxPriorityFeePerGas ?? 1_500_000_000n),
+            }),
+        privKey32: rawPriv,
+      });
+      return {
+        chain: resolvedChain,
+        txid: normalizeChainTxid(resolvedChain, signed.txHash),
+        vout: 0,
+        rawHex: signed.rawHex,
+        fillMemo: cleanMemo,
+      };
+    }
+
+    if (resolvedChain === 'VET') {
+      const rawPriv = w.privKey32 || w.secretKeyHex || w.privKeyHex;
+      if (!rawPriv) throw new Error('Missing privKey32/privKeyHex for VET L1 transfer');
+      const signed = signVechainThorTransaction({
+        chainTag: Number(txParams.chainTag ?? 0x4a),
+        blockRef: txParams.blockRef || '0x0000000000000000',
+        clauses: [{
+          to: destAddr,
+          value: amt,
+          data: cleanMemo ? `0x${Buffer.from(cleanMemo, 'utf8').toString('hex')}` : '0x',
+        }],
+        gas: Number(txParams.gas ?? 25000),
+        nonce: BigInt(txParams.nonce ?? Date.now()),
+        privKey32: rawPriv,
+      });
+      return {
+        chain: 'VET',
+        txid: normalizeChainTxid('VET', signed.txHash),
+        vout: 0,
+        rawHex: signed.rawHex,
+        fillMemo: cleanMemo,
+      };
+    }
+
+    if (resolvedChain === 'ATOM') {
+      const rawPriv = w.privKey32 || w.secretKeyHex || w.privKeyHex;
+      if (!rawPriv) throw new Error('Missing privKey32/privKeyHex for ATOM L1 transfer');
+      const cw = deriveCosmosWalletFromPrivKey(rawPriv, 'cosmos');
+      const msg = encodeCosmosMsgSend({
+        fromAddress: w.address || cw.address,
+        toAddress: destAddr,
+        amount: { denom: 'uatom', amount: amt.toString() },
+      });
+      const signed = buildAndSignCosmosTx({
+        messages: [msg],
+        memo: cleanMemo || '',
+        chainId: txParams.chainId || 'cosmoshub-4',
+        accountNumber: BigInt(txParams.accountNumber ?? 0n),
+        sequence: BigInt(txParams.sequence ?? 0n),
+        gasLimit: Number(txParams.gasLimit ?? 150000),
+        feeAmount: txParams.feeAmount || [{ denom: 'uatom', amount: '5000' }],
+        privKey32: cw.privKey32,
+      });
+      return {
+        chain: 'ATOM',
+        txid: normalizeChainTxid('ATOM', signed.txHash),
+        vout: 0,
+        rawBase64: signed.txBytesBase64,
+        fillMemo: cleanMemo,
+      };
+    }
+
+    if (resolvedChain === 'NIGHT') {
+      const priv32 = Buffer.isBuffer(w.privKey32) ? w.privKey32 : Buffer.from(w.privKey32 || w.secretKeyHex || w.privKeyHex, 'hex');
+      const pub32 = Buffer.from(ed25519.getPublicKey(priv32));
+      const solverAddr = w.address || cardanoEnterpriseAddressFromEd25519Pub(pub32, txParams.network || 'mainnet').address;
+      const utxos = Array.isArray(txParams.utxos) ? txParams.utxos : [];
+      if (utxos.length === 0) throw new Error('Missing solver Cardano UTXOs for NIGHT transfer');
+      const policyIdHex = String(assetCfg.policyId || '0691b2fecca1ac4f53cb6dfb00b7013e561d1f34403b957cbb5af1fa').toLowerCase();
+      const assetNameHex = '4e49474854'; // "NIGHT"
+      const feeLovelace = toBigInt(txParams.feeLovelace ?? 200_000n, 'feeLovelace');
+      const minAdaWithToken = 1_500_000n;
+      const totalLovelace = utxos.reduce((s, u) => s + BigInt(u.valueLovelace), 0n);
+      let totalNight = 0n;
+      for (const u of utxos) {
+        for (const ma of Array.isArray(u.assetList) ? u.assetList : []) {
+          if (String(ma.policy_id || '').toLowerCase() === policyIdHex) totalNight += BigInt(ma.quantity || 0);
+        }
+      }
+      if (totalNight < amt) throw new Error('Insufficient NIGHT solver token balance');
+      if (totalLovelace < minAdaWithToken + feeLovelace) throw new Error('Insufficient ADA for NIGHT min-UTxO + fee');
+      const outputs = [{
+        addressBytes: rawAddressBytesFromCardanoBech32(destAddr),
+        valueLovelace: minAdaWithToken,
+        multiAssets: [{ policyIdHex, assetNameHex, amount: amt }],
+      }];
+      const changeAda = totalLovelace - minAdaWithToken - feeLovelace;
+      const changeNight = totalNight - amt;
+      if (changeAda >= 1_000_000n || changeNight > 0n) {
+        outputs.push({
+          addressBytes: rawAddressBytesFromCardanoBech32(solverAddr),
+          valueLovelace: changeAda >= 1_000_000n ? changeAda : 1_000_000n,
+          ...(changeNight > 0n ? { multiAssets: [{ policyIdHex, assetNameHex, amount: changeNight }] } : {}),
+        });
+      }
+      const aux = cleanMemo ? buildCardanoCip20AuxDataCbor(cleanMemo) : null;
+      const bodyBuilt = buildCardanoTxBodyCbor({
+        inputs: utxos.map((u) => ({ txid: u.txid, vout: Number(u.vout) })),
+        outputs,
+        feeLovelace,
+        ttl: txParams.ttlSlot ?? null,
+        auxiliaryDataHashHex: aux ? aux.auxHashHex : null,
+      });
+      const sig64 = Buffer.from(ed25519.sign(bodyBuilt.txBodyHash, priv32));
+      const assembled = assembleSignedCardanoTx({
+        txBodyCbor: bodyBuilt.txBodyCbor,
+        witnesses: [{ pubKey: pub32, signature: sig64 }],
+        auxCbor: aux ? aux.auxCbor : null,
+      });
+      return {
+        chain: 'NIGHT',
+        txid: normalizeChainTxid('ADA', assembled.txid),
+        vout: 0,
+        rawHex: assembled.rawHex,
+        fillMemo: cleanMemo,
+      };
+    }
+
+    if (resolvedChain === 'SUI' || resolvedChain === 'IOTA') {
+      const rawPriv = w.privKey32 || w.secretKeyHex || w.privKeyHex;
+      if (!rawPriv) throw new Error(`Missing privKey32/privKeyHex for ${resolvedChain} L1 transfer`);
+      if (!txParams.txBytesBase64) throw new Error(`Missing pre-built Move txBytesBase64 for ${resolvedChain} L1 transfer`);
+      const signed = signMoveTransactionBytes({ txBytesBase64OrBuf: txParams.txBytesBase64, privKey32: rawPriv });
+      return {
+        chain: resolvedChain,
+        txid: normalizeChainTxid(resolvedChain, signed.txDigest),
+        vout: 0,
+        rawBase64: signed.txBytesBase64,
+        serializedSignatureBase64: signed.serializedSignatureBase64,
         fillMemo: cleanMemo,
       };
     }
@@ -3594,9 +6240,11 @@ class DirectL1DeliveryExecutor {
     if (!this.chainStateProvider) return txParams || {};
     const c = String(chain || '').toUpperCase();
     const needsHydrate =
-      ((c === 'BTC' || c === 'LTC' || c === 'ADA') && (!Array.isArray(txParams.utxos) || txParams.utxos.length === 0)) ||
+      ((c === 'BTC' || c === 'LTC' || c === 'ADA' || c === 'NIGHT' || c === 'DOGE' || c === 'DASH' || c === 'ZEC') && (!Array.isArray(txParams.utxos) || txParams.utxos.length === 0)) ||
       (c === 'XMR' && (!Array.isArray(txParams.inputs) || txParams.inputs.length === 0)) ||
-      ((c === 'XRP' || c === 'XAH' || c === 'XLM') && txParams.sequence === undefined) ||
+      ((c === 'XRP' || c === 'XAH' || c === 'XLM' || c === 'ATOM') && txParams.sequence === undefined) ||
+      ((c === 'ETH' || c === 'AVAX' || c === 'FLR' || c === 'XDC' || c === 'HBAR') && txParams.nonce === undefined) ||
+      (c === 'VET' && !txParams.blockRef) ||
       (c === 'SOL' && !txParams.recentBlockhash) ||
       (c === 'ALGO' && (!txParams.firstValid || !txParams.genesisHashBase64)) ||
       (c === 'NEAR' && (txParams.nonce === undefined || !txParams.blockHash));
@@ -3665,19 +6313,136 @@ class LiquidityAggregatorRouter {
   constructor({
     config = {},
     venues = [],
-    pivotAssets = ['XAH', 'RLUSD', 'XRP', 'SOL', 'BTC', 'USDC_SOL', 'ETH'],
+    pivotAssets = ['XAH', 'RLUSD', 'XRP', 'SOL', 'BTC', 'USDC_SOL', 'ETH', 'XLM', 'ADA', 'AVAX', 'ATOM'],
     protocolFeeBps = 20,
     solverSpreadBps = 30,
+    maxHops = null,
+    maxCandidatePaths = 6,
   } = {}) {
     this.config = config;
     this.venues = venues;
     this.pivotAssets = pivotAssets;
     this.protocolFeeBps = BigInt(protocolFeeBps);
     this.solverSpreadBps = BigInt(solverSpreadBps);
+    this.maxHops = Math.max(1, Math.min(4, Number(maxHops || config?.maxSwapHops || 4)));
+    this.maxCandidatePaths = Math.max(1, Math.min(12, Number(maxCandidatePaths || 6)));
   }
 
   getVenue(name) {
     return this.venues.find((v) => v && v.name === name) || null;
+  }
+
+  _allKnownAssets() {
+    const cfgKeys = this.config?.assets && typeof this.config.assets === 'object'
+      ? Object.keys(this.config.assets)
+      : [];
+    const defaults = Object.keys(DEFAULT_ASSETS || {});
+    return [...new Set([...cfgKeys, ...defaults, ...this.pivotAssets])];
+  }
+
+  _estimatedVenueCost(venueName) {
+    const n = String(venueName || '');
+    if (n.startsWith('xrpl_dex') || n === 'stellar_sdex' || n === 'solana_jupiter' || n === 'evm_dex_aggregator' || n === 'algorand_vestige' || n === 'cardano_minswap') {
+      return 10;
+    }
+    if (n === 'kraken_public_spot') return 55;
+    return 20;
+  }
+
+  /**
+   * Enumerates top acyclic multi-hop paths `[inputAsset, ..., outputAsset]` of length `2..maxHops`
+   * across all registered venues (native DEXs, cross-chain protocols, and spot liquidity).
+   */
+  findCandidatePaths(
+    inputAsset,
+    outputAsset,
+    { maxHops = this.maxHops, maxPaths = this.maxCandidatePaths, excludeSpot = false } = {}
+  ) {
+    const inAsset = String(inputAsset || '').trim().toUpperCase();
+    const outAsset = String(outputAsset || '').trim().toUpperCase();
+    const capHops = Math.max(1, Math.min(4, Number(maxHops || 4)));
+    const limit = Math.max(1, Math.min(16, Number(maxPaths || 6)));
+    if (!inAsset || !outAsset || inAsset === outAsset || capHops < 2) return [];
+
+    const activeVenues = this.venues.filter(
+      (v) => v && typeof v.supportsPair === 'function' && (!excludeSpot || v.name !== 'kraken_public_spot')
+    );
+    const assets = this._allKnownAssets();
+    if (!assets.includes(inAsset)) assets.push(inAsset);
+    if (!assets.includes(outAsset)) assets.push(outAsset);
+
+    const adj = new Map();
+    for (const a of assets) {
+      const row = new Map();
+      for (const b of assets) {
+        if (a === b) continue;
+        let bestCost = Infinity;
+        let bestVenue = null;
+        for (const v of activeVenues) {
+          if (v.supportsPair(a, b)) {
+            const c = this._estimatedVenueCost(v.name) + 12;
+            if (c < bestCost) {
+              bestCost = c;
+              bestVenue = v;
+            }
+          }
+        }
+        if (bestVenue) row.set(b, { cost: bestCost, venue: bestVenue });
+      }
+      if (row.size > 0) adj.set(a, row);
+    }
+    if (!adj.has(inAsset)) return [];
+
+    const queue = [{ cost: 0, path: [inAsset], venues: [] }];
+    const found = [];
+    const seenPath = new Set();
+    const visitCounts = new Map();
+    let steps = 0;
+
+    while (queue.length > 0 && found.length < limit && steps < 4000) {
+      steps += 1;
+      queue.sort((a, b) => (a.cost !== b.cost ? a.cost - b.cost : a.path.length - b.path.length));
+      const cur = queue.shift();
+      const hopsUsed = cur.path.length - 1;
+      const node = cur.path[cur.path.length - 1];
+
+      if (node === outAsset) {
+        if (hopsUsed >= 2) {
+          const key = cur.path.join('>');
+          if (!seenPath.has(key)) {
+            seenPath.add(key);
+            found.push(cur.path);
+          }
+        }
+        continue;
+      }
+      if (hopsUsed >= capHops) continue;
+
+      const vKey = `${node}:${hopsUsed}`;
+      const vc = visitCounts.get(vKey) || 0;
+      if (vc >= limit + 2) continue;
+      visitCounts.set(vKey, vc + 1);
+
+      const neighbors = adj.get(node);
+      if (!neighbors) continue;
+      for (const [next, edge] of neighbors.entries()) {
+        if (cur.path.includes(next)) continue;
+        if (hopsUsed === 0 && next === outAsset) continue;
+        if (cur.venues.length > 0) {
+          const prevVenue = cur.venues[cur.venues.length - 1];
+          if (prevVenue.name === edge.venue.name) {
+            const prevNode = cur.path[cur.path.length - 2];
+            if (prevVenue.supportsPair(prevNode, next)) continue;
+          }
+        }
+        queue.push({
+          cost: cur.cost + edge.cost,
+          path: [...cur.path, next],
+          venues: [...cur.venues, edge.venue],
+        });
+      }
+    }
+    return found;
   }
 
   async _quoteDirectExternal(inputAsset, outputAsset, amountInAtomic) {
@@ -3694,13 +6459,17 @@ class LiquidityAggregatorRouter {
     return results;
   }
 
-  async quoteBestRoute({ inputAsset, outputAsset, amountInAtomic, superdexState = null, allowTwoLeg = true }) {
+  async quoteBestRoute({ inputAsset, outputAsset, amountInAtomic, superdexState = null, allowTwoLeg = true, maxHops = null }) {
     const inAsset = String(inputAsset || '').trim().toUpperCase();
     const outAsset = String(outputAsset || '').trim().toUpperCase();
     const amtIn = toBigInt(amountInAtomic, 'amountInAtomic');
     if (amtIn <= 0n || inAsset === outAsset) {
       return { ok: false, reason: 'invalid_quote_request', best: null, candidates: [] };
     }
+
+    const capHops = maxHops !== null && maxHops !== undefined
+      ? Math.max(1, Math.min(4, Number(maxHops)))
+      : (allowTwoLeg === false ? 1 : this.maxHops);
 
     const candidates = [];
 
@@ -3714,7 +6483,7 @@ class LiquidityAggregatorRouter {
           amountIn: amtIn,
           minOut: 1n,
           useBalance: false,
-          maxHops: Number(this.config?.maxSwapHops ?? 4),
+          maxHops: capHops,
         });
         if (res.ok && res.amountInRemaining === 0n && res.amountOut > 0n) {
           candidates.push({
@@ -3727,6 +6496,8 @@ class LiquidityAggregatorRouter {
             amountOutAtomic: res.amountOut,
             netSolverOutAtomic: res.amountOut,
             route: res.route,
+            hopCount: Math.max(1, (res.route?.length || 2) - 1),
+            hopsCount: Math.max(1, (res.route?.length || 2) - 1),
             legs: [{
               venue: 'superdex_internal',
               inputAsset: inAsset,
@@ -3744,54 +6515,89 @@ class LiquidityAggregatorRouter {
     const netInAfterProtocolFee = (amtIn * (BPS_DENOM - this.protocolFeeBps)) / BPS_DENOM;
 
     const directQuotes = await this._quoteDirectExternal(inAsset, outAsset, netInAfterProtocolFee);
+    const directBestByVenue = new Map();
     for (const q of directQuotes) {
       const netOut = (BigInt(q.amountOutAtomic) * (BPS_DENOM - this.solverSpreadBps)) / BPS_DENOM;
       if (netOut > 0n) {
+        const prev = directBestByVenue.get(q.venue) || 0n;
+        if (BigInt(q.amountOutAtomic) > prev) directBestByVenue.set(q.venue, BigInt(q.amountOutAtomic));
         candidates.push({
           ...q,
           tier: 2,
+          hopCount: 1,
+          hopsCount: 1,
           grossAmountInAtomic: amtIn,
           netSolverOutAtomic: netOut,
         });
       }
     }
 
-    if (allowTwoLeg) {
-      const pivotJobs = [];
+    if (capHops >= 2) {
+      const pathMap = new Map();
       for (const pivot of this.pivotAssets) {
         if (pivot === inAsset || pivot === outAsset) continue;
-        pivotJobs.push((async () => {
-          const leg1List = await this._quoteDirectExternal(inAsset, pivot, netInAfterProtocolFee);
-          if (leg1List.length === 0) return null;
-          leg1List.sort((a, b) => (BigInt(b.amountOutAtomic) > BigInt(a.amountOutAtomic) ? 1 : -1));
-          const bestLeg1 = leg1List[0];
-
-          const leg2List = await this._quoteDirectExternal(pivot, outAsset, BigInt(bestLeg1.amountOutAtomic));
-          if (leg2List.length === 0) return null;
-          leg2List.sort((a, b) => (BigInt(b.amountOutAtomic) > BigInt(a.amountOutAtomic) ? 1 : -1));
-          const bestLeg2 = leg2List[0];
-
-          const netOut = (BigInt(bestLeg2.amountOutAtomic) * (BPS_DENOM - this.solverSpreadBps)) / BPS_DENOM;
-          if (netOut <= 0n) return null;
-
-          return {
-            ok: true,
-            venue: `${bestLeg1.venue}+${bestLeg2.venue}`,
-            tier: 2,
-            inputAsset: inAsset,
-            outputAsset: outAsset,
-            amountInAtomic: amtIn,
-            amountOutAtomic: BigInt(bestLeg2.amountOutAtomic),
-            netSolverOutAtomic: netOut,
-            route: [inAsset, pivot, outAsset],
-            legs: [
-              ...(bestLeg1.legs || []),
-              ...(bestLeg2.legs || []),
-            ],
-          };
-        })());
+        const p = [inAsset, pivot, outAsset];
+        pathMap.set(p.join('>'), p);
       }
-      const composed = await Promise.allSettled(pivotJobs);
+      // Include top 2..4-hop paths (decentralized-first, then all-venue incl. spot for spoke chains)
+      for (const p of this.findCandidatePaths(inAsset, outAsset, { maxHops: capHops, maxPaths: this.maxCandidatePaths, excludeSpot: true })) {
+        pathMap.set(p.join('>'), p);
+      }
+      for (const p of this.findCandidatePaths(inAsset, outAsset, { maxHops: capHops, maxPaths: this.maxCandidatePaths, excludeSpot: false })) {
+        pathMap.set(p.join('>'), p);
+      }
+
+      const pathJobs = [...pathMap.values()].map((path) => (async () => {
+        let curAmt = netInAfterProtocolFee;
+        const chosenLegs = [];
+        const flatLegs = [];
+        for (let i = 0; i < path.length - 1; i++) {
+          const hopQuotes = await this._quoteDirectExternal(path[i], path[i + 1], curAmt);
+          if (hopQuotes.length === 0) return null;
+          hopQuotes.sort((a, b) => (BigInt(b.amountOutAtomic) > BigInt(a.amountOutAtomic) ? 1 : -1));
+          const bestHop = hopQuotes[0];
+          chosenLegs.push(bestHop);
+          if (Array.isArray(bestHop.legs) && bestHop.legs.length > 0) {
+            flatLegs.push(...bestHop.legs);
+          } else {
+            flatLegs.push({
+              venue: bestHop.venue,
+              inputAsset: path[i],
+              outputAsset: path[i + 1],
+              amountInAtomic: curAmt.toString(),
+              amountOutAtomic: BigInt(bestHop.amountOutAtomic).toString(),
+            });
+          }
+          curAmt = BigInt(bestHop.amountOutAtomic);
+          if (curAmt <= 0n) return null;
+        }
+
+        const allSameVenue = chosenLegs.every((l) => l.venue === chosenLegs[0].venue);
+        if (allSameVenue) {
+          const dBest = directBestByVenue.get(chosenLegs[0].venue);
+          if (dBest && dBest >= curAmt) return null;
+        }
+
+        const netOut = (curAmt * (BPS_DENOM - this.solverSpreadBps)) / BPS_DENOM;
+        if (netOut <= 0n) return null;
+
+        return {
+          ok: true,
+          venue: chosenLegs.map((l) => l.venue).join('+'),
+          tier: 2,
+          inputAsset: inAsset,
+          outputAsset: outAsset,
+          amountInAtomic: amtIn,
+          amountOutAtomic: curAmt,
+          netSolverOutAtomic: netOut,
+          route: path,
+          hopCount: path.length - 1,
+          hopsCount: path.length - 1,
+          legs: flatLegs,
+        };
+      })());
+
+      const composed = await Promise.allSettled(pathJobs);
       for (const c of composed) {
         if (c.status === 'fulfilled' && c.value) candidates.push(c.value);
       }
@@ -3801,6 +6607,9 @@ class LiquidityAggregatorRouter {
       const oa = BigInt(a.netSolverOutAtomic || a.amountOutAtomic || 0n);
       const ob = BigInt(b.netSolverOutAtomic || b.amountOutAtomic || 0n);
       if (oa !== ob) return ob > oa ? 1 : -1;
+      const ha = Number(a.hopsCount || (a.route?.length ? a.route.length - 1 : 1));
+      const hb = Number(b.hopsCount || (b.route?.length ? b.route.length - 1 : 1));
+      if (ha !== hb) return ha - hb;
       return String(a.venue) < String(b.venue) ? -1 : 1;
     });
 
@@ -3812,13 +6621,14 @@ class LiquidityAggregatorRouter {
   }
 
   /**
-   * Executes a 1-leg or 2-leg external route sequentially across registered venues,
+   * Executes a 1..N-leg external route sequentially across registered venues,
    * chaining each leg's realized/expected output into the next leg with strict min-out guards.
    */
   async executeRoute({
     quote,
     wallets = {},
     solverAddresses = {},
+    finalRecipientAddress = null,
     deliveryExecutor = null,
     txParamsByChain = {},
     slippageBps = 100,
@@ -3844,13 +6654,15 @@ class LiquidityAggregatorRouter {
       const outChain = String(this.config?.assets?.[leg.outputAsset]?.chain || leg.outputAsset).toUpperCase();
       const legMinOut = (BigInt(leg.amountOutAtomic) * slipFactor) / 10000n;
       const inWallet = wallets[inChain] || deliveryExecutor?.wallets?.[inChain] || null;
-      const recipientAddress = solverAddresses[outChain] || wallets[outChain]?.address || deliveryExecutor?.wallets?.[outChain]?.address || null;
+      const isFinalLeg = idx === quote.legs.length - 1;
+      const recipientAddress = (isFinalLeg && finalRecipientAddress)
+        ? finalRecipientAddress
+        : (solverAddresses[outChain] || wallets[outChain]?.address || deliveryExecutor?.wallets?.[outChain]?.address || null);
       const refundAddress = solverAddresses[inChain] || inWallet?.address || null;
       const legTxParams = typeof txParamsByChain === 'function'
         ? await txParamsByChain({ leg, legIndex: idx, inChain, outChain })
         : (txParamsByChain[inChain] || {});
 
-      const isFinalLeg = idx === quote.legs.length - 1;
       const res = await venue.executeSwap({
         inputAsset: leg.inputAsset,
         outputAsset: leg.outputAsset,
@@ -3867,7 +6679,7 @@ class LiquidityAggregatorRouter {
         withdraw: Boolean(withdrawSpotToL1 && isFinalLeg),
         withdrawToAddress: recipientAddress,
         solanaRpcUrl,
-        broadcaster: deliveryExecutor?.broadcasters?.SOL || null,
+        broadcaster: deliveryExecutor?.broadcasters?.[inChain] || deliveryExecutor?.broadcasters?.SOL || null,
       });
       if (!res?.ok) {
         throw new Error(`Upstream leg ${idx + 1} (${leg.venue} ${leg.inputAsset}->${leg.outputAsset}) failed`);
@@ -3880,6 +6692,7 @@ class LiquidityAggregatorRouter {
       ok: true,
       venue: quote.venue,
       route: quote.route,
+      hopsCount: quote.legs.length,
       inputAsset: quote.inputAsset,
       outputAsset: quote.outputAsset,
       legReceipts,
@@ -4388,6 +7201,14 @@ module.exports = {
   simulateL1SellBase,
   simulateL1BuyBase,
   XrplNativeDexVenue,
+  StellarNativeSdexVenue,
+  EvmDexAggregatorVenue,
+  LifiCrossChainVenue,
+  SkipGoCosmosVenue,
+  AlgorandVestigeDexVenue,
+  CardanoMinswapDexVenue,
+  ChainflipVenue,
+  EcosystemNativeDexRegistry,
   NearIntents1ClickVenue,
   ThorchainMayaVenue,
   SolanaJupiterVenue,

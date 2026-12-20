@@ -295,11 +295,13 @@ function decodeCborAt(buf, offset = 0) {
   }
   if (major === 5) {
     const map = new Map();
+    const entries = [];
     if (indef) {
       while (buf[offset] !== 0xff) {
         const k = decodeCborAt(buf, offset);
         const v = decodeCborAt(buf, k.off);
         map.set(k.value, v.value);
+        entries.push({ key: k, val: v });
         offset = v.off;
       }
       offset += 1;
@@ -308,10 +310,11 @@ function decodeCborAt(buf, offset = 0) {
         const k = decodeCborAt(buf, offset);
         const v = decodeCborAt(buf, k.off);
         map.set(k.value, v.value);
+        entries.push({ key: k, val: v });
         offset = v.off;
       }
     }
-    return { value: map, off: offset, start };
+    return { value: map, entries, off: offset, start };
   }
   if (major === 6) {
     const inner = decodeCborAt(buf, offset);
@@ -398,6 +401,32 @@ function buildCardanoTxBodyCbor({ inputs, outputs, feeLovelace, ttl = null, auxi
       : (out.addressHex ? Buffer.from(out.addressHex, 'hex') : rawAddressBytesFromCardanoBech32(out.address));
     const amt = typeof out.valueLovelace === 'bigint' ? out.valueLovelace : BigInt(String(out.valueLovelace));
     if (amt <= 0n) throw new RangeError('Cardano output lovelace must be positive');
+    if (Array.isArray(out.multiAssets) && out.multiAssets.length > 0) {
+      const policyMap = new Map();
+      for (const ma of out.multiAssets) {
+        const policyHex = String(ma.policyIdHex || '').trim().toLowerCase();
+        const assetHex = String(ma.assetNameHex || '').trim().toLowerCase();
+        const qty = typeof ma.amount === 'bigint' ? ma.amount : BigInt(String(ma.amount));
+        if (!/^[0-9a-f]{56}$/.test(policyHex)) {
+          throw new Error(`Invalid Cardano multi-asset policyIdHex (expected 28 bytes hex): ${policyHex}`);
+        }
+        if (qty <= 0n) continue;
+        if (!policyMap.has(policyHex)) policyMap.set(policyHex, new Map());
+        const assetsForPolicy = policyMap.get(policyHex);
+        assetsForPolicy.set(assetHex, (assetsForPolicy.get(assetHex) || 0n) + qty);
+      }
+      if (policyMap.size > 0) {
+        const cborMultiAsset = new Map();
+        for (const [pHex, assetMap] of policyMap.entries()) {
+          const inner = new Map();
+          for (const [aHex, qty] of assetMap.entries()) {
+            inner.set(Buffer.from(aHex, 'hex'), qty);
+          }
+          cborMultiAsset.set(Buffer.from(pHex, 'hex'), inner);
+        }
+        return [addrBuf, [amt, cborMultiAsset]];
+      }
+    }
     return [addrBuf, amt];
   });
 
@@ -457,6 +486,88 @@ function assembleSignedCardanoTx({ txBodyCbor, witnesses, auxCbor = null }) {
   };
 }
 
+function deriveCardanoWalletFromPrivKey(privKey32, network = 'mainnet') {
+  const priv = Buffer.isBuffer(privKey32)
+    ? privKey32
+    : privKey32 instanceof Uint8Array
+      ? Buffer.from(privKey32)
+      : Buffer.from(String(privKey32 || '').trim().replace(/^0x/i, ''), 'hex');
+  if (priv.length !== 32) {
+    throw new Error(`Cardano Ed25519 private key must be 32 bytes (got ${priv.length})`);
+  }
+  const pub32 = Buffer.from(ed25519.getPublicKey(Uint8Array.from(priv)));
+  const info = cardanoEnterpriseAddressFromEd25519Pub(pub32, network);
+  return {
+    privKey32: priv,
+    pubKey32: pub32,
+    pubKeyHex: pub32.toString('hex'),
+    ...info,
+  };
+}
+
+/**
+ * Signs an externally constructed unsigned Cardano CBOR transaction (e.g. Minswap Aggregator
+ * `/aggregator/build-tx`), preserving the exact raw CBOR bytes of the body, existing Plutus
+ * scripts/datums/redeemers in the witness set, and auxiliary data so the txid never mutates.
+ */
+function signUnsignedCardanoTxCbor({ unsignedTxHexOrBuf, privKey32 }) {
+  const buf = Buffer.isBuffer(unsignedTxHexOrBuf)
+    ? unsignedTxHexOrBuf
+    : Buffer.from(String(unsignedTxHexOrBuf || '').trim().replace(/^0x/i, ''), 'hex');
+  const top = decodeCborAt(buf, 0);
+  if (!Array.isArray(top.value) || top.value.length < 3 || !top.items?.[0] || !top.items?.[1]) {
+    throw new Error('Invalid unsigned Cardano CBOR transaction envelope');
+  }
+  const wallet = deriveCardanoWalletFromPrivKey(privKey32);
+  const bodySlice = buf.subarray(top.items[0].start, top.items[0].off);
+  const txBodyHash = blake2b256(bodySlice);
+  const sig64 = Buffer.from(ed25519.sign(Uint8Array.from(txBodyHash), Uint8Array.from(wallet.privKey32)));
+
+  const witItem = top.items[1];
+  const existingVkeys = [];
+  const preservedEntries = [];
+  if (Array.isArray(witItem.entries)) {
+    for (const entry of witItem.entries) {
+      if (entry.key.value === 0n) {
+        if (Array.isArray(entry.val.value)) {
+          for (const pair of entry.val.value) {
+            if (Array.isArray(pair) && pair.length === 2) {
+              existingVkeys.push([Buffer.from(pair[0]), Buffer.from(pair[1])]);
+            }
+          }
+        }
+      } else {
+        preservedEntries.push([
+          new RawCbor(buf.subarray(entry.key.start, entry.key.off)),
+          new RawCbor(buf.subarray(entry.val.start, entry.val.off)),
+        ]);
+      }
+    }
+  }
+  existingVkeys.push([wallet.pubKey32, sig64]);
+
+  const newWitMap = new Map();
+  newWitMap.set(0n, new CborTag(CONWAY_SET_TAG, existingVkeys));
+  for (const [kRaw, vRaw] of preservedEntries) {
+    newWitMap.set(kRaw, vRaw);
+  }
+
+  const isValid = top.value.length >= 4 && typeof top.value[2] === 'boolean' ? top.value[2] : true;
+  const auxIdx = top.value.length >= 4 ? 3 : 2;
+  const auxItem = top.items[auxIdx] && top.value[auxIdx] !== null
+    ? new RawCbor(buf.subarray(top.items[auxIdx].start, top.items[auxIdx].off))
+    : null;
+
+  const rawCbor = encodeCbor([new RawCbor(bodySlice), newWitMap, isValid, auxItem]);
+  return {
+    rawCbor,
+    rawHex: rawCbor.toString('hex'),
+    txid: txBodyHash.toString('hex'),
+    byteLength: rawCbor.length,
+    signerAddress: wallet.address,
+  };
+}
+
 function extractCip20MemoFromAux(auxVal) {
   if (!auxVal) return null;
   let metaMap = null;
@@ -511,10 +622,25 @@ function parseRawCardanoTx(rawHexOrBuf) {
           throw new Error('Unsupported Cardano transaction_output CBOR representation');
         }
         const valueLovelace = Array.isArray(val) ? BigInt(val[0]) : BigInt(val);
+        const multiAssets = [];
+        if (Array.isArray(val) && val[1] instanceof Map) {
+          for (const [policyBuf, assetMap] of val[1].entries()) {
+            if (!(assetMap instanceof Map)) continue;
+            const policyIdHex = Buffer.from(policyBuf).toString('hex').toLowerCase();
+            for (const [assetNameBuf, qty] of assetMap.entries()) {
+              multiAssets.push({
+                policyIdHex,
+                assetNameHex: Buffer.from(assetNameBuf).toString('hex').toLowerCase(),
+                amount: BigInt(qty),
+              });
+            }
+          }
+        }
         return {
           vout,
           addressHex: Buffer.from(addrBuf).toString('hex').toLowerCase(),
           valueLovelace,
+          ...(multiAssets.length > 0 ? { multiAssets } : {}),
         };
       })
     : [];
@@ -553,5 +679,7 @@ module.exports = {
   estimateCardanoFeeLovelace,
   buildCardanoTxBodyCbor,
   assembleSignedCardanoTx,
+  deriveCardanoWalletFromPrivKey,
+  signUnsignedCardanoTxCbor,
   parseRawCardanoTx,
 };

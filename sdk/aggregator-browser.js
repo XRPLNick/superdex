@@ -27,7 +27,9 @@ const { parseDecimalToAtomic, PRICE_SCALE } = require('../src/core/amounts');
 const BPS_DENOM = 10000n;
 const USD_INTERNAL_DECIMALS = 6;
 
-const DEFAULT_PIVOT_ASSETS = Object.freeze(['XAH', 'RLUSD', 'XRP', 'SOL', 'BTC', 'USDC_SOL', 'ETH']);
+const DEFAULT_PIVOT_ASSETS = Object.freeze([
+  'XAH', 'RLUSD', 'XRP', 'SOL', 'BTC', 'USDC_SOL', 'ETH', 'XLM', 'ADA', 'AVAX', 'ATOM',
+]);
 
 const DEFAULT_ASSET_DECIMALS = Object.freeze({
   BTC: 8,
@@ -44,6 +46,7 @@ const DEFAULT_ASSET_DECIMALS = Object.freeze({
   XLM: 7,
   EVR: 6,
   RLUSD: 6,
+  USDC_XRP: 6,
   USDC_SOL: 6,
   EURC_SOL: 6,
   USDC_XLM: 7,
@@ -73,7 +76,47 @@ const DEFAULT_ASSET_DECIMALS = Object.freeze({
 
 const DEFAULT_XRPL_ISSUERS = Object.freeze({
   RLUSD: { chain: 'XRP', code: 'RLUSD', issuer: 'rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De' },
+  USDC_XRP: { chain: 'XRP', code: 'USDC', issuer: 'rGm7WCVp9gb4jZHWTEtGUr4dd74z2XuWhE' },
   EVR: { chain: 'XAH', code: 'EVR', issuer: 'rEvernodee8dJLaFsujS6q1EiXvZYmHXr8' },
+});
+
+const EVM_DEX_TOKENS = Object.freeze({
+  ETH: { chainId: 1, address: '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE', lifiAddr: '0x0000000000000000000000000000000000000000' },
+  QNT: { chainId: 1, address: '0x4a220e6096b25eadb88358cb44068a3248254675', lifiAddr: '0x4a220e6096b25eadb88358cb44068a3248254675' },
+  LINK: { chainId: 1, address: '0x514910771af9ca656af840dff83e8264ecf986ca', lifiAddr: '0x514910771af9ca656af840dff83e8264ecf986ca' },
+  ONDO: { chainId: 1, address: '0xfAbA6f8e4a5E8Ab82F62fe7C39859FA577269BE3', lifiAddr: '0xfAbA6f8e4a5E8Ab82F62fe7C39859FA577269BE3' },
+  WLFI: { chainId: 1, address: '0xdA5e1988097297dCdc1f90D4dFE7909e847CBeF6', lifiAddr: '0xdA5e1988097297dCdc1f90D4dFE7909e847CBeF6' },
+});
+
+const LIFI_BROWSER_ASSETS = Object.freeze({
+  ETH: { chainId: '1', token: '0x0000000000000000000000000000000000000000', probe: '0x86B81E756b4463bB7f885ebdd2336df112b25C99' },
+  QNT: { chainId: '1', token: '0x4a220e6096b25eadb88358cb44068a3248254675', probe: '0x86B81E756b4463bB7f885ebdd2336df112b25C99' },
+  LINK: { chainId: '1', token: '0x514910771af9ca656af840dff83e8264ecf986ca', probe: '0x86B81E756b4463bB7f885ebdd2336df112b25C99' },
+  ONDO: { chainId: '1', token: '0xfAbA6f8e4a5E8Ab82F62fe7C39859FA577269BE3', probe: '0x86B81E756b4463bB7f885ebdd2336df112b25C99' },
+  WLFI: { chainId: '1', token: '0xdA5e1988097297dCdc1f90D4dFE7909e847CBeF6', probe: '0x86B81E756b4463bB7f885ebdd2336df112b25C99' },
+  AVAX: { chainId: '43114', token: '0x0000000000000000000000000000000000000000', probe: '0x86B81E756b4463bB7f885ebdd2336df112b25C99' },
+  FLR: { chainId: '14', token: '0x0000000000000000000000000000000000000000', probe: '0x86B81E756b4463bB7f885ebdd2336df112b25C99' },
+  SOL: { chainId: '1151111081099710', token: '11111111111111111111111111111111', probe: 'Gsc6hiSDX4CJjfM9KFotMabQrvq3cTqgriwb9URDMpY8' },
+  USDC_SOL: { chainId: '1151111081099710', token: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', probe: 'Gsc6hiSDX4CJjfM9KFotMabQrvq3cTqgriwb9URDMpY8' },
+  EURC_SOL: { chainId: '1151111081099710', token: 'HzwqbKZw8HxMN6bF2yFZNrht3c2iXXzpKcFu7uBEDKtr', probe: 'Gsc6hiSDX4CJjfM9KFotMabQrvq3cTqgriwb9URDMpY8' },
+  ZBCN: { chainId: '1151111081099710', token: 'ZBCNpuD7YMXzTHB2fhGkGi78MNsHGLRXUhRewNRm9RU', probe: 'Gsc6hiSDX4CJjfM9KFotMabQrvq3cTqgriwb9URDMpY8' },
+  SUI: { chainId: '9270000000000000', token: '0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI', probe: '0x0b4d780b1b96d70e5bd3d30a3e19068cefa35219ec3d2204f0743b5ed0a42518' },
+  BTC: { chainId: '20000000000001', token: 'bitcoin', probe: 'bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh' },
+});
+
+const SKIP_GO_BROWSER_ASSETS = Object.freeze({
+  ATOM: { chainId: 'cosmoshub-4', denom: 'uatom' },
+  ETH: { chainId: '1', denom: 'ethereum-native' },
+  LINK: { chainId: '1', denom: '0x514910771af9ca656af840dff83e8264ecf986ca' },
+  AVAX: { chainId: '43114', denom: 'avalanche-native' },
+  SOL: { chainId: 'solana', denom: 'solana-native' },
+  USDC_SOL: { chainId: 'solana', denom: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v' },
+});
+
+const ALGO_VESTIGE_ASAS = Object.freeze({ ALGO: 0, USDC_ALGO: 31566704 });
+const MINSWAP_CARDANO_TOKENS = Object.freeze({
+  ADA: 'lovelace',
+  NIGHT: '0691b2fecca1ac4f53cb6dfb00b7013e561d1f34403b957cbb5af1fa4e49474854',
 });
 
 const STELLAR_ASSETS = Object.freeze({
@@ -87,6 +130,44 @@ const JUPITER_MINTS = Object.freeze({
   USDC_SOL: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
   EURC_SOL: 'HzwqbKZw8HxMN6bF2yFZNrht3c2iXXzpKcFu7uBEDKtr',
   ZBCN: 'ZBCNpuD7YMXzTHB2fhGkGi78MNsHGLRXUhRewNRm9RU',
+});
+
+const NEAR_1CLICK_BROWSER_ASSETS = Object.freeze({
+  BTC: 'nep141:btc.omft.near',
+  LTC: 'nep141:ltc.omft.near',
+  ZEC: 'nep141:zec.omft.near',
+  DASH: 'nep141:dash.omft.near',
+  SOL: 'nep141:sol.omft.near',
+  USDC_SOL: 'nep141:sol-5ce3bf3a31af18be40ba30f721101b4341690186.omft.near',
+  NEAR: 'nep141:wrap.near',
+  ADA: 'nep141:cardano.omft.near',
+  XRP: 'nep141:xrp.omft.near',
+  XLM: 'nep245:v2_1.omni.hot.tg:1100_111bzQBB5v7AhLyPMDwS8uJgQV24KaAPXtwyVWu2KXbbfQU6NXRCz',
+  USDC_XLM: 'nep245:v2_1.omni.hot.tg:1100_111bzQBB65GxAPAVoxqmMcgYo5oS3txhqs1Uh1cgahKQUeTUq1TJu',
+  ETH: 'nep141:eth.omft.near',
+  LINK: 'nep141:eth-0x514910771af9ca656af840dff83e8264ecf986ca.omft.near',
+  DOGE: 'nep141:doge.omft.near',
+  AVAX: 'nep141:avax.omdep.near',
+  SUI: 'nep141:sui.omft.near',
+});
+
+const BROWSER_PROBE_ADDRESSES = Object.freeze({
+  BTC: 'bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh',
+  LTC: 'LedumqBoJGyB7RRZjiwq95SHwvcmUamtDP',
+  ZEC: 't1dHZWxJ7BwWiTFnJW1mezsUSzNSa747Go5',
+  DASH: 'Xv6oLsXsBKwi1ZKzRUGkib4Ka3qBQPcvSV',
+  DOGE: 'DQZ43spcX2dQPcv1JAx6QpY8cqyngJSfbo',
+  SOL: 'Gsc6hiSDX4CJjfM9KFotMabQrvq3cTqgriwb9URDMpY8',
+  USDC_SOL: 'Gsc6hiSDX4CJjfM9KFotMabQrvq3cTqgriwb9URDMpY8',
+  NEAR: 'ebd607b6e56d88302ec6720698a56a4997d05d204284b86e39f7edd24296f649',
+  ADA: 'addr1vxsw85yqhkrcqavcgy96s2sc455rm84hln29vnc5k03tgjgjcxues',
+  XRP: 'rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe',
+  XLM: 'GA2226DVH7XAGTRL7LELZ35V5QEAJDVQZLZOEKEIMXBGHB3CB5FCYYPH',
+  USDC_XLM: 'GA2226DVH7XAGTRL7LELZ35V5QEAJDVQZLZOEKEIMXBGHB3CB5FCYYPH',
+  ETH: '0x86B81E756b4463bB7f885ebdd2336df112b25C99',
+  LINK: '0x86B81E756b4463bB7f885ebdd2336df112b25C99',
+  AVAX: '0x86B81E756b4463bB7f885ebdd2336df112b25C99',
+  SUI: '0x0b4d780b1b96d70e5bd3d30a3e19068cefa35219ec3d2204f0743b5ed0a42518',
 });
 
 const THORCHAIN_ASSETS = Object.freeze({
@@ -146,7 +227,7 @@ const GATE_USD_PAIRS = Object.freeze({
   IOTA: 'IOTA_USDT',
 });
 
-const USD_PEGGED_ASSETS = new Set(['RLUSD', 'USDC_SOL', 'USDC_XLM', 'USDC_ALGO']);
+const USD_PEGGED_ASSETS = new Set(['RLUSD', 'USDC_XRP', 'USDC_SOL', 'USDC_XLM', 'USDC_ALGO']);
 
 const EXTERNAL_VENUES = Object.freeze([
   Object.freeze({
@@ -160,7 +241,7 @@ const EXTERNAL_VENUES = Object.freeze([
     id: 'xrpl_dex:XRP',
     label: 'XRPL L1 DEX',
     shortLabel: 'XRPL DEX',
-    assets: Object.freeze(['XRP', 'RLUSD']),
+    assets: Object.freeze(['XRP', 'RLUSD', 'USDC_XRP']),
     baseFeeBps: 10,
   }),
   Object.freeze({
@@ -178,6 +259,27 @@ const EXTERNAL_VENUES = Object.freeze([
     baseFeeBps: 8,
   }),
   Object.freeze({
+    id: 'evm_dex_aggregator',
+    label: 'EVM DEX Aggregator (Kyber/Velora/LI.FI/OpenOcean)',
+    shortLabel: 'EVM DEX',
+    assets: Object.freeze(['ETH', 'QNT', 'LINK', 'ONDO', 'WLFI']),
+    baseFeeBps: 8,
+  }),
+  Object.freeze({
+    id: 'algorand_vestige',
+    label: 'Algorand Vestige v4 DEX',
+    shortLabel: 'Vestige',
+    assets: Object.freeze(['ALGO', 'USDC_ALGO']),
+    baseFeeBps: 10,
+  }),
+  Object.freeze({
+    id: 'cardano_minswap',
+    label: 'Cardano Minswap DEX',
+    shortLabel: 'Minswap',
+    assets: Object.freeze(['ADA', 'NIGHT']),
+    baseFeeBps: 15,
+  }),
+  Object.freeze({
     id: 'thorchain_maya',
     label: 'THORChain',
     shortLabel: 'THORChain',
@@ -190,10 +292,34 @@ const EXTERNAL_VENUES = Object.freeze([
     shortLabel: 'NEAR 1Click',
     assets: Object.freeze([
       'BTC', 'LTC', 'ZEC', 'DASH', 'SOL', 'USDC_SOL', 'NEAR', 'ADA',
-      'XRP', 'XLM', 'USDC_XLM', 'ALGO', 'USDC_ALGO',
+      'XRP', 'XLM', 'USDC_XLM',
       'ETH', 'LINK', 'DOGE', 'AVAX', 'SUI',
     ]),
     baseFeeBps: 22,
+  }),
+  Object.freeze({
+    id: 'lifi_crosschain',
+    label: 'LI.FI Cross-Chain (Stargate/Mayan/Relay/Layerswap)',
+    shortLabel: 'LI.FI',
+    assets: Object.freeze([
+      'ETH', 'QNT', 'LINK', 'ONDO', 'WLFI', 'AVAX', 'FLR',
+      'SOL', 'USDC_SOL', 'EURC_SOL', 'ZBCN', 'SUI', 'BTC',
+    ]),
+    baseFeeBps: 20,
+  }),
+  Object.freeze({
+    id: 'skip_go',
+    label: 'Skip Go Cosmos IBC + Osmosis',
+    shortLabel: 'Skip Go',
+    assets: Object.freeze(['ATOM', 'ETH', 'LINK', 'AVAX', 'SOL', 'USDC_SOL']),
+    baseFeeBps: 18,
+  }),
+  Object.freeze({
+    id: 'chainflip',
+    label: 'Chainflip Decentralized AMM',
+    shortLabel: 'Chainflip',
+    assets: Object.freeze(['DOT', 'BTC', 'ETH', 'SOL', 'USDC_SOL']),
+    baseFeeBps: 20,
   }),
   Object.freeze({
     id: 'kraken_public_spot',
@@ -201,7 +327,7 @@ const EXTERNAL_VENUES = Object.freeze([
     shortLabel: 'Kraken Spot',
     assets: Object.freeze([
       'XMR', 'ZEC', 'DASH', 'BTC', 'LTC', 'SOL', 'ADA', 'XRP', 'XLM', 'ALGO', 'NEAR',
-      'EURC_SOL', 'RLUSD', 'USDC_SOL', 'USDC_XLM', 'USDC_ALGO', 'XAH', 'EVR',
+      'EURC_SOL', 'RLUSD', 'USDC_XRP', 'USDC_SOL', 'USDC_XLM', 'USDC_ALGO', 'XAH', 'EVR',
       'ETH', 'QNT', 'LINK', 'ONDO', 'WLFI', 'HBAR', 'XDC', 'SHX', 'ZBCN', 'XPR',
       'DOGE', 'AVAX', 'CC', 'SUI', 'ATOM', 'DOT', 'FLR', 'NIGHT', 'VET', 'KAS', 'IOTA',
     ]),
@@ -233,6 +359,9 @@ function venueSupportsPair(venue, inputAsset, outputAsset) {
  *     via Xahau L1 DEX + Spot wins cleanly).
  */
 function estimateVenueLegFeeBps(venue, inputAsset, outputAsset) {
+  if (venue.id === 'lifi_crosschain' && (inputAsset === 'BTC' || outputAsset === 'BTC')) {
+    return 28;
+  }
   if (venue.id !== 'kraken_public_spot') {
     return venue.baseFeeBps;
   }
@@ -358,7 +487,97 @@ function computeXahActivationBundle({
 }
 
 /**
- * Pure-BigInt synchronous multi-venue + 2-leg pivot external liquidity matrix.
+ * Topological multi-hop pathfinder over `EXTERNAL_VENUES`.
+ * Returns top acyclic multi-hop paths `[inputAsset, ..., outputAsset]` of length `2..maxHops`
+ * ranked by estimated fee + hop penalty (zero network calls).
+ */
+function findTopVenuePaths(
+  inputAsset,
+  outputAsset,
+  { maxHops = 4, maxPaths = 4, excludeSpot = true } = {}
+) {
+  const inAsset = String(inputAsset || '').toUpperCase();
+  const outAsset = String(outputAsset || '').toUpperCase();
+  const capHops = Math.max(1, Math.min(4, Number(maxHops || 4)));
+  const limit = Math.max(1, Math.min(16, Number(maxPaths || 4)));
+  if (!inAsset || !outAsset || inAsset === outAsset || capHops < 2) return [];
+
+  const venues = excludeSpot
+    ? EXTERNAL_VENUES.filter((v) => v.id !== 'kraken_public_spot')
+    : EXTERNAL_VENUES;
+
+  const adj = new Map();
+  for (const v of venues) {
+    for (const a of v.assets) {
+      if (!adj.has(a)) adj.set(a, new Map());
+      const row = adj.get(a);
+      for (const b of v.assets) {
+        if (a === b) continue;
+        const cost = estimateVenueLegFeeBps(v, a, b) + 6;
+        const cur = row.get(b);
+        if (!cur || cost < cur.cost) {
+          row.set(b, { cost, venueId: v.id });
+        }
+      }
+    }
+  }
+  if (!adj.has(inAsset) || !adj.has(outAsset)) return [];
+
+  const queue = [{ cost: 0, path: [inAsset], venues: [] }];
+  const found = [];
+  const seenPath = new Set();
+  const expansionsByState = new Map();
+  let steps = 0;
+
+  while (queue.length > 0 && found.length < limit && steps < 4000) {
+    steps += 1;
+    queue.sort((a, b) => (a.cost !== b.cost ? a.cost - b.cost : a.path.length - b.path.length));
+    const cur = queue.shift();
+    const hopsUsed = cur.path.length - 1;
+    const node = cur.path[cur.path.length - 1];
+
+    if (node === outAsset) {
+      if (hopsUsed >= 2) {
+        const key = cur.path.join('>');
+        if (!seenPath.has(key)) {
+          seenPath.add(key);
+          found.push(cur.path);
+        }
+      }
+      continue;
+    }
+    if (hopsUsed >= capHops) continue;
+
+    const visitKey = `${node}:${hopsUsed}`;
+    const visitCount = expansionsByState.get(visitKey) || 0;
+    if (visitCount >= limit + 2) continue;
+    expansionsByState.set(visitKey, visitCount + 1);
+
+    const neighbors = adj.get(node);
+    if (!neighbors) continue;
+    for (const [next, edge] of neighbors.entries()) {
+      if (cur.path.includes(next)) continue;
+      if (hopsUsed === 0 && next === outAsset) continue; // 1-hop handled separately
+      // Skip degenerate consecutive hops on the exact same venue when that venue supports collapsing them
+      if (cur.venues.length > 0) {
+        const prevVenueId = cur.venues[cur.venues.length - 1];
+        if (prevVenueId === edge.venueId) {
+          const prevNode = cur.path[cur.path.length - 2];
+          if (venueSupportsPair(VENUE_BY_ID[prevVenueId], prevNode, next)) continue;
+        }
+      }
+      queue.push({
+        cost: cur.cost + edge.cost,
+        path: [...cur.path, next],
+        venues: [...cur.venues, edge.venueId],
+      });
+    }
+  }
+  return found;
+}
+
+/**
+ * Pure-BigInt synchronous multi-venue + 1..4-hop dynamic external liquidity matrix.
  * Makes ZERO outbound network requests so Sandbox / offline mode stays clean.
  */
 function quoteDeterministicMatrix({
@@ -371,6 +590,8 @@ function quoteDeterministicMatrix({
   solverSpreadBps = 25,
   pivotAssets = DEFAULT_PIVOT_ASSETS,
   allowTwoLeg = true,
+  maxHops = null,
+  excludeSpot = false,
   activateXahWallet = false,
 } = {}) {
   const inAsset = String(inputAsset || '').toUpperCase();
@@ -379,6 +600,13 @@ function quoteDeterministicMatrix({
   if (!inAsset || !outAsset || inAsset === outAsset || amtIn <= 0n || typeof getUsdPrice !== 'function') {
     return { ok: false, best: null, candidates: [] };
   }
+
+  const capHops = maxHops !== null && maxHops !== undefined
+    ? Math.max(1, Math.min(4, Number(maxHops)))
+    : (allowTwoLeg === false ? 1 : 4);
+  const activeVenues = excludeSpot
+    ? EXTERNAL_VENUES.filter((v) => v.id !== 'kraken_public_spot')
+    : EXTERNAL_VENUES;
 
   const protoBps = BigInt(protocolFeeBps);
   const spreadBps = BigInt(solverSpreadBps);
@@ -390,7 +618,7 @@ function quoteDeterministicMatrix({
   const directBestByVenue = new Map();
 
   // 1. Direct 1-leg external venues
-  for (const venue of EXTERNAL_VENUES) {
+  for (const venue of activeVenues) {
     const leg = quoteDeterministicLeg(venue, inAsset, outAsset, netIn, getUsdPrice, getDecimals);
     if (!leg) continue;
     const netSolverOutAtomic = (leg.amountOutAtomic * (BPS_DENOM - spreadBps)) / BPS_DENOM;
@@ -410,6 +638,7 @@ function quoteDeterministicMatrix({
       amountOutAtomic: leg.amountOutAtomic,
       netSolverOutAtomic,
       route: [inAsset, outAsset],
+      hopCount: 1,
       hopsCount: 1,
       effectiveFeeBps: leg.feeBps + Number(protoBps) + Number(spreadBps),
       legs: [{
@@ -425,14 +654,58 @@ function quoteDeterministicMatrix({
     });
   }
 
+  const pushComposedCandidate = (route, legList) => {
+    const lastLeg = legList[legList.length - 1];
+    const netSolverOutAtomic = (lastLeg.amountOutAtomic * (BPS_DENOM - spreadBps)) / BPS_DENOM;
+    if (netSolverOutAtomic <= 0n) return;
+    const venueCombo = legList.map((l) => l.venue).join('+');
+    const key = `${venueCombo}|${route.join('->')}`;
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+
+    const uniqueLabels = [];
+    const uniqueShorts = [];
+    for (const l of legList) {
+      if (uniqueLabels[uniqueLabels.length - 1] !== l.venueLabel) uniqueLabels.push(l.venueLabel);
+      if (uniqueShorts[uniqueShorts.length - 1] !== l.shortLabel) uniqueShorts.push(l.shortLabel);
+    }
+    const feeSum = legList.reduce((acc, l) => acc + Number(l.feeBps || 0), 0);
+
+    candidates.push({
+      ok: true,
+      venue: venueCombo,
+      venueLabel: uniqueLabels.join(' + '),
+      shortVenueLabel: uniqueShorts.join(' + '),
+      inputAsset: inAsset,
+      outputAsset: outAsset,
+      amountInAtomic: amtIn,
+      amountOutAtomic: lastLeg.amountOutAtomic,
+      netSolverOutAtomic,
+      route,
+      hopCount: legList.length,
+      hopsCount: legList.length,
+      effectiveFeeBps: feeSum + Number(protoBps) + Number(spreadBps),
+      legs: legList.map((l) => ({
+        venue: l.venue,
+        venueLabel: l.venueLabel,
+        shortLabel: l.shortLabel,
+        inputAsset: l.inputAsset,
+        outputAsset: l.outputAsset,
+        amountInAtomic: l.amountInAtomic.toString(),
+        amountOutAtomic: l.amountOutAtomic.toString(),
+        feeBps: l.feeBps,
+      })),
+    });
+  };
+
   // 2. Composed 2-leg cross-venue pivot routes
-  if (allowTwoLeg && Array.isArray(pivotAssets)) {
+  if (capHops >= 2 && Array.isArray(pivotAssets)) {
     for (const rawPivot of pivotAssets) {
       const pivot = String(rawPivot || '').toUpperCase();
       if (!pivot || pivot === inAsset || pivot === outAsset) continue;
 
       const leg1Quotes = [];
-      for (const v of EXTERNAL_VENUES) {
+      for (const v of activeVenues) {
         const l1 = quoteDeterministicLeg(v, inAsset, pivot, netIn, getUsdPrice, getDecimals);
         if (l1) leg1Quotes.push(l1);
       }
@@ -441,7 +714,7 @@ function quoteDeterministicMatrix({
       const bestLeg1 = leg1Quotes[0];
 
       const leg2Quotes = [];
-      for (const v of EXTERNAL_VENUES) {
+      for (const v of activeVenues) {
         const l2 = quoteDeterministicLeg(v, pivot, outAsset, bestLeg1.amountOutAtomic, getUsdPrice, getDecimals);
         if (l2) leg2Quotes.push(l2);
       }
@@ -449,63 +722,57 @@ function quoteDeterministicMatrix({
       leg2Quotes.sort((a, b) => (b.amountOutAtomic > a.amountOutAtomic ? 1 : b.amountOutAtomic < a.amountOutAtomic ? -1 : 0));
       const bestLeg2 = leg2Quotes[0];
 
-      // Skip degenerate same-venue 2-leg when that venue already provides a better or equal 1-leg route
       if (bestLeg1.venue === bestLeg2.venue) {
         const directOut = directBestByVenue.get(bestLeg1.venue);
         if (directOut && directOut >= bestLeg2.amountOutAtomic) continue;
       }
 
-      const netSolverOutAtomic = (bestLeg2.amountOutAtomic * (BPS_DENOM - spreadBps)) / BPS_DENOM;
-      if (netSolverOutAtomic <= 0n) continue;
+      pushComposedCandidate([inAsset, pivot, outAsset], [bestLeg1, bestLeg2]);
+    }
+  }
 
-      const venueCombo = `${bestLeg1.venue}+${bestLeg2.venue}`;
-      const key = `${venueCombo}|${inAsset}->${pivot}->${outAsset}`;
-      if (seenKeys.has(key)) continue;
-      seenKeys.add(key);
-
-      const labelCombo = bestLeg1.venue === bestLeg2.venue
-        ? bestLeg1.venueLabel
-        : `${bestLeg1.venueLabel} + ${bestLeg2.venueLabel}`;
-      const shortCombo = bestLeg1.venue === bestLeg2.venue
-        ? bestLeg1.shortLabel
-        : `${bestLeg1.shortLabel} + ${bestLeg2.shortLabel}`;
-
-      candidates.push({
-        ok: true,
-        venue: venueCombo,
-        venueLabel: labelCombo,
-        shortVenueLabel: shortCombo,
-        inputAsset: inAsset,
-        outputAsset: outAsset,
-        amountInAtomic: amtIn,
-        amountOutAtomic: bestLeg2.amountOutAtomic,
-        netSolverOutAtomic,
-        route: [inAsset, pivot, outAsset],
-        hopsCount: 2,
-        effectiveFeeBps: bestLeg1.feeBps + bestLeg2.feeBps + Number(protoBps) + Number(spreadBps),
-        legs: [
-          {
-            venue: bestLeg1.venue,
-            venueLabel: bestLeg1.venueLabel,
-            shortLabel: bestLeg1.shortLabel,
-            inputAsset: bestLeg1.inputAsset,
-            outputAsset: bestLeg1.outputAsset,
-            amountInAtomic: bestLeg1.amountInAtomic.toString(),
-            amountOutAtomic: bestLeg1.amountOutAtomic.toString(),
-            feeBps: bestLeg1.feeBps,
-          },
-          {
-            venue: bestLeg2.venue,
-            venueLabel: bestLeg2.venueLabel,
-            shortLabel: bestLeg2.shortLabel,
-            inputAsset: bestLeg2.inputAsset,
-            outputAsset: bestLeg2.outputAsset,
-            amountInAtomic: bestLeg2.amountInAtomic.toString(),
-            amountOutAtomic: bestLeg2.amountOutAtomic.toString(),
-            feeBps: bestLeg2.feeBps,
-          },
-        ],
-      });
+  // 3. General 2..4-hop Bellman-Ford dynamic relaxation across all venues & 39 assets
+  if (capHops >= 2) {
+    let frontier = new Map([[inAsset, { amount: netIn, route: [inAsset], legs: [] }]]);
+    const bestOverallByAsset = new Map([[inAsset, netIn]]);
+    for (let hop = 1; hop <= capHops; hop++) {
+      const nextFrontier = new Map();
+      for (const [curAsset, st] of frontier.entries()) {
+        for (const v of activeVenues) {
+          if (!v.assets.includes(curAsset)) continue;
+          const prevLeg = st.legs.length > 0 ? st.legs[st.legs.length - 1] : null;
+          for (const nextAsset of v.assets) {
+            if (nextAsset === curAsset || st.route.includes(nextAsset)) continue;
+            if (hop === 1 && nextAsset === outAsset) continue;
+            if (prevLeg && prevLeg.venue === v.id && venueSupportsPair(v, prevLeg.inputAsset, nextAsset)) {
+              continue;
+            }
+            const leg = quoteDeterministicLeg(v, curAsset, nextAsset, st.amount, getUsdPrice, getDecimals);
+            if (!leg || leg.amountOutAtomic <= 0n) continue;
+            const nextRoute = [...st.route, nextAsset];
+            const nextLegs = [...st.legs, leg];
+            if (nextAsset === outAsset) {
+              if (nextLegs.length >= 2) {
+                pushComposedCandidate(nextRoute, nextLegs);
+              }
+              continue;
+            }
+            if (hop < capHops) {
+              const prevBestOverall = bestOverallByAsset.get(nextAsset) || 0n;
+              const prevNext = nextFrontier.get(nextAsset);
+              if (leg.amountOutAtomic > prevBestOverall && (!prevNext || leg.amountOutAtomic > prevNext.amount)) {
+                nextFrontier.set(nextAsset, { amount: leg.amountOutAtomic, route: nextRoute, legs: nextLegs });
+              }
+            }
+          }
+        }
+      }
+      for (const [asset, st] of nextFrontier.entries()) {
+        const curBest = bestOverallByAsset.get(asset) || 0n;
+        if (st.amount > curBest) bestOverallByAsset.set(asset, st.amount);
+      }
+      frontier = nextFrontier;
+      if (frontier.size === 0) break;
     }
   }
 
@@ -774,6 +1041,124 @@ async function probeThorchainLive({
   };
 }
 
+async function probeEvmDexLive({ kyberBase, lifiBase, inputAsset, outputAsset, amountInAtomic, fetchImpl, timeoutMs }) {
+  const tIn = EVM_DEX_TOKENS[inputAsset];
+  const tOut = EVM_DEX_TOKENS[outputAsset];
+  if (!tIn || !tOut || tIn.chainId !== tOut.chainId) return null;
+  const jobs = [
+    fetchJsonWithTimeout(
+      fetchImpl,
+      `${kyberBase}/ethereum/api/v1/routes?tokenIn=${encodeURIComponent(tIn.address)}&tokenOut=${encodeURIComponent(tOut.address)}&amountIn=${amountInAtomic.toString()}`,
+      { method: 'GET', headers: { 'x-client-id': 'superdex' } },
+      timeoutMs
+    ).then((d) => toBigIntSafe(d?.data?.routeSummary?.amountOut)).catch(() => 0n),
+    fetchJsonWithTimeout(
+      fetchImpl,
+      `${lifiBase}/v1/quote?fromChain=${tIn.chainId}&toChain=${tOut.chainId}&fromToken=${encodeURIComponent(tIn.lifiAddr)}&toToken=${encodeURIComponent(tOut.lifiAddr)}&fromAmount=${amountInAtomic.toString()}&fromAddress=0x86B81E756b4463bB7f885ebdd2336df112b25C99&toAddress=0x86B81E756b4463bB7f885ebdd2336df112b25C99&slippage=0.01`,
+      { method: 'GET' },
+      timeoutMs
+    ).then((d) => toBigIntSafe(d?.estimate?.toAmount)).catch(() => 0n),
+  ];
+  const outs = await Promise.all(jobs);
+  const best = outs.reduce((m, v) => (v > m ? v : m), 0n);
+  if (best <= 0n) return null;
+  const meta = getVenueMeta('evm_dex_aggregator');
+  return { venue: meta.id, venueLabel: meta.label, shortLabel: meta.shortLabel, inputAsset, outputAsset, amountInAtomic, amountOutAtomic: best, feeBps: meta.baseFeeBps };
+}
+
+async function probeLifiCrossChainLive({ lifiBase, inputAsset, outputAsset, amountInAtomic, fetchImpl, timeoutMs }) {
+  const src = LIFI_BROWSER_ASSETS[inputAsset];
+  const dst = LIFI_BROWSER_ASSETS[outputAsset];
+  if (!src || !dst || src.chainId === dst.chainId) return null;
+  const qs = new URLSearchParams({
+    fromChain: src.chainId,
+    toChain: dst.chainId,
+    fromToken: src.token,
+    toToken: dst.token,
+    fromAmount: amountInAtomic.toString(),
+    fromAddress: src.probe,
+    toAddress: dst.probe,
+    slippage: '0.01',
+  });
+  let outAtomic = 0n;
+  try {
+    const data = await fetchJsonWithTimeout(fetchImpl, `${lifiBase}/v1/quote?${qs.toString()}`, { method: 'GET' }, timeoutMs);
+    outAtomic = toBigIntSafe(data?.estimate?.toAmount);
+  } catch {
+    outAtomic = 0n;
+  }
+  if (outAtomic <= 0n) {
+    try {
+      const adv = await fetchJsonWithTimeout(fetchImpl, `${lifiBase}/v1/advanced/routes`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fromChainId: Number(src.chainId),
+          toChainId: Number(dst.chainId),
+          fromTokenAddress: src.token,
+          toTokenAddress: dst.token,
+          fromAmount: amountInAtomic.toString(),
+          options: { slippage: 0.01 },
+        }),
+      }, timeoutMs);
+      outAtomic = toBigIntSafe(adv?.routes?.[0]?.toAmount);
+    } catch {
+      outAtomic = 0n;
+    }
+  }
+  if (outAtomic <= 0n) return null;
+  const meta = getVenueMeta('lifi_crosschain');
+  return { venue: meta.id, venueLabel: meta.label, shortLabel: meta.shortLabel, inputAsset, outputAsset, amountInAtomic, amountOutAtomic: outAtomic, feeBps: meta.baseFeeBps };
+}
+
+async function probeSkipGoLive({ skipGoBase, inputAsset, outputAsset, amountInAtomic, fetchImpl, timeoutMs }) {
+  const src = SKIP_GO_BROWSER_ASSETS[inputAsset];
+  const dst = SKIP_GO_BROWSER_ASSETS[outputAsset];
+  if (!src || !dst || (inputAsset !== 'ATOM' && outputAsset !== 'ATOM')) return null;
+  const data = await fetchJsonWithTimeout(fetchImpl, `${skipGoBase}/v2/fungible/route`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      source_asset_denom: src.denom,
+      source_asset_chain_id: src.chainId,
+      dest_asset_denom: dst.denom,
+      dest_asset_chain_id: dst.chainId,
+      amount_in: amountInAtomic.toString(),
+      allow_multi_tx: false,
+      smart_relay: true,
+    }),
+  }, timeoutMs);
+  const outAtomic = toBigIntSafe(data?.amount_out);
+  if (outAtomic <= 0n) return null;
+  const meta = getVenueMeta('skip_go');
+  return { venue: meta.id, venueLabel: meta.label, shortLabel: meta.shortLabel, inputAsset, outputAsset, amountInAtomic, amountOutAtomic: outAtomic, feeBps: meta.baseFeeBps };
+}
+
+async function probeAlgorandVestigeLive({ vestigeBase, inputAsset, outputAsset, amountInAtomic, fetchImpl, timeoutMs }) {
+  if (ALGO_VESTIGE_ASAS[inputAsset] === undefined || ALGO_VESTIGE_ASAS[outputAsset] === undefined) return null;
+  const qs = `network_id=0&from_asa=${ALGO_VESTIGE_ASAS[inputAsset]}&to_asa=${ALGO_VESTIGE_ASAS[outputAsset]}&amount=${amountInAtomic.toString()}&mode=sef`;
+  const data = await fetchJsonWithTimeout(fetchImpl, `${vestigeBase}/swap/v4?${qs}`, { method: 'GET' }, timeoutMs);
+  const outAtomic = toBigIntSafe(data?.amount_out);
+  if (outAtomic <= 0n) return null;
+  const meta = getVenueMeta('algorand_vestige');
+  return { venue: meta.id, venueLabel: meta.label, shortLabel: meta.shortLabel, inputAsset, outputAsset, amountInAtomic, amountOutAtomic: outAtomic, feeBps: meta.baseFeeBps };
+}
+
+async function probeCardanoMinswapLive({ minswapBase, inputAsset, outputAsset, amountInAtomic, fetchImpl, timeoutMs }) {
+  const tIn = MINSWAP_CARDANO_TOKENS[inputAsset];
+  const tOut = MINSWAP_CARDANO_TOKENS[outputAsset];
+  if (!tIn || !tOut) return null;
+  const data = await fetchJsonWithTimeout(fetchImpl, `${minswapBase}/aggregator/estimate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ amount: amountInAtomic.toString(), token_in: tIn, token_out: tOut, slippage: 1, allow_multi_hops: true, amount_in_decimal: false }),
+  }, timeoutMs);
+  const outAtomic = toBigIntSafe(data?.amount_out);
+  if (outAtomic <= 0n) return null;
+  const meta = getVenueMeta('cardano_minswap');
+  return { venue: meta.id, venueLabel: meta.label, shortLabel: meta.shortLabel, inputAsset, outputAsset, amountInAtomic, amountOutAtomic: outAtomic, feeBps: meta.baseFeeBps };
+}
+
 async function probeKrakenDepthLive({
   baseUrl,
   inputAsset,
@@ -873,9 +1258,55 @@ async function probeKrakenDepthLive({
   };
 }
 
+async function probeNear1ClickLive({ near1ClickBase, inputAsset, outputAsset, amountInAtomic, getDecimals, fetchImpl, timeoutMs }) {
+  const originAsset = NEAR_1CLICK_BROWSER_ASSETS[inputAsset];
+  const destinationAsset = NEAR_1CLICK_BROWSER_ASSETS[outputAsset];
+  if (!originAsset || !destinationAsset) return null;
+  const wireIn = inputAsset === 'NEAR'
+    ? scaleDecimalsBigInt(amountInAtomic, Number(getDecimals('NEAR')), 24)
+    : amountInAtomic;
+  const isStellarIn = inputAsset === 'XLM' || inputAsset === 'USDC_XLM';
+  const payload = {
+    dry: true,
+    swapType: 'EXACT_INPUT',
+    slippageTolerance: 100,
+    originAsset,
+    depositType: 'ORIGIN_CHAIN',
+    ...(isStellarIn ? { depositMode: 'MEMO' } : {}),
+    destinationAsset,
+    amount: wireIn.toString(),
+    refundTo: BROWSER_PROBE_ADDRESSES[inputAsset] || BROWSER_PROBE_ADDRESSES.ETH,
+    refundType: 'ORIGIN_CHAIN',
+    recipient: BROWSER_PROBE_ADDRESSES[outputAsset] || BROWSER_PROBE_ADDRESSES.ETH,
+    recipientType: 'DESTINATION_CHAIN',
+    deadline: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+  };
+  const data = await fetchJsonWithTimeout(fetchImpl, `${near1ClickBase}/v0/quote`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  }, timeoutMs);
+  let outAtomic = toBigIntSafe(data?.quote?.amountOut ?? data?.amountOut);
+  if (outputAsset === 'NEAR' && outAtomic > 0n) {
+    outAtomic = scaleDecimalsBigInt(outAtomic, 24, Number(getDecimals('NEAR')));
+  }
+  if (outAtomic <= 0n) return null;
+  const meta = getVenueMeta('near_intents_1click');
+  return {
+    venue: meta.id,
+    venueLabel: meta.label,
+    shortLabel: meta.shortLabel,
+    inputAsset,
+    outputAsset,
+    amountInAtomic,
+    amountOutAtomic: outAtomic,
+    feeBps: meta.baseFeeBps,
+  };
+}
+
 /**
  * Opt-in browser-native live venue probing across CORS-accessible public APIs.
- * Never throws on unreachable venues; aggregates direct 1-leg & 2-leg pivot live quotes.
+ * Never throws on unreachable venues; aggregates direct 1-leg & 2..4-hop multi-venue live quotes.
  */
 async function quoteLiveMatrix({
   inputAsset,
@@ -888,6 +1319,8 @@ async function quoteLiveMatrix({
   solverSpreadBps = 25,
   pivotAssets = DEFAULT_PIVOT_ASSETS,
   allowTwoLeg = true,
+  maxHops = null,
+  excludeSpot = false,
   endpoints = {},
 } = {}) {
   const inAsset = String(inputAsset || '').toUpperCase();
@@ -897,12 +1330,22 @@ async function quoteLiveMatrix({
     return { ok: false, best: null, candidates: [], probedVenues: [] };
   }
 
+  const capHops = maxHops !== null && maxHops !== undefined
+    ? Math.max(1, Math.min(4, Number(maxHops)))
+    : (allowTwoLeg === false ? 1 : 4);
+
   const urls = {
     xahauRpc: endpoints.xahauRpc || 'https://xahau.network',
     xrplRpc: endpoints.xrplRpc || 'https://xrplcluster.com',
     stellarHorizon: String(endpoints.stellarHorizon || 'https://horizon.stellar.org').replace(/\/+$/, ''),
     jupiterBase: String(endpoints.jupiterBase || 'https://lite-api.jup.ag/swap/v1').replace(/\/+$/, ''),
-    thorchainBase: String(endpoints.thorchainBase || 'https://thornode.ninerealms.com').replace(/\/+$/, ''),
+    thorchainBase: String(endpoints.thorchainBase || 'https://gateway.liquify.com/chain/thorchain_api').replace(/\/+$/, ''),
+    near1ClickBase: String(endpoints.near1ClickBase || 'https://1click.chaindefuser.com').replace(/\/+$/, ''),
+    kyberBase: String(endpoints.kyberBase || 'https://aggregator-api.kyberswap.com').replace(/\/+$/, ''),
+    lifiBase: String(endpoints.lifiBase || 'https://li.quest').replace(/\/+$/, ''),
+    skipGoBase: String(endpoints.skipGoBase || 'https://api.skip.build').replace(/\/+$/, ''),
+    vestigeBase: String(endpoints.vestigeBase || 'https://api.vestigelabs.org').replace(/\/+$/, ''),
+    minswapBase: String(endpoints.minswapBase || 'https://agg-api.minswap.org').replace(/\/+$/, ''),
     krakenBase: String(endpoints.krakenBase || 'https://api.kraken.com').replace(/\/+$/, ''),
   };
 
@@ -934,7 +1377,32 @@ async function quoteLiveMatrix({
       probedSet.add('thorchain_maya');
       jobs.push(probeThorchainLive({ baseUrl: urls.thorchainBase, inputAsset: a, outputAsset: b, amountInAtomic: qty, getDecimals, fetchImpl, timeoutMs }));
     }
+    if (venueSupportsPair(VENUE_BY_ID.near_intents_1click, a, b)) {
+      probedSet.add('near_intents_1click');
+      jobs.push(probeNear1ClickLive({ near1ClickBase: urls.near1ClickBase, inputAsset: a, outputAsset: b, amountInAtomic: qty, getDecimals, fetchImpl, timeoutMs }));
+    }
+    if (venueSupportsPair(VENUE_BY_ID.evm_dex_aggregator, a, b)) {
+      probedSet.add('evm_dex_aggregator');
+      jobs.push(probeEvmDexLive({ kyberBase: urls.kyberBase, lifiBase: urls.lifiBase, inputAsset: a, outputAsset: b, amountInAtomic: qty, fetchImpl, timeoutMs }));
+    }
+    if (venueSupportsPair(VENUE_BY_ID.lifi_crosschain, a, b)) {
+      probedSet.add('lifi_crosschain');
+      jobs.push(probeLifiCrossChainLive({ lifiBase: urls.lifiBase, inputAsset: a, outputAsset: b, amountInAtomic: qty, fetchImpl, timeoutMs }));
+    }
+    if (venueSupportsPair(VENUE_BY_ID.skip_go, a, b)) {
+      probedSet.add('skip_go');
+      jobs.push(probeSkipGoLive({ skipGoBase: urls.skipGoBase, inputAsset: a, outputAsset: b, amountInAtomic: qty, fetchImpl, timeoutMs }));
+    }
+    if (venueSupportsPair(VENUE_BY_ID.algorand_vestige, a, b)) {
+      probedSet.add('algorand_vestige');
+      jobs.push(probeAlgorandVestigeLive({ vestigeBase: urls.vestigeBase, inputAsset: a, outputAsset: b, amountInAtomic: qty, fetchImpl, timeoutMs }));
+    }
+    if (venueSupportsPair(VENUE_BY_ID.cardano_minswap, a, b)) {
+      probedSet.add('cardano_minswap');
+      jobs.push(probeCardanoMinswapLive({ minswapBase: urls.minswapBase, inputAsset: a, outputAsset: b, amountInAtomic: qty, fetchImpl, timeoutMs }));
+    }
     if (
+      !excludeSpot &&
       (USD_PEGGED_ASSETS.has(a) || KRAKEN_USD_PAIRS[a]) &&
       (USD_PEGGED_ASSETS.has(b) || KRAKEN_USD_PAIRS[b])
     ) {
@@ -964,6 +1432,7 @@ async function quoteLiveMatrix({
       amountOutAtomic: leg.amountOutAtomic,
       netSolverOutAtomic,
       route: [inAsset, outAsset],
+      hopCount: 1,
       hopsCount: 1,
       legs: [{
         venue: leg.venue,
@@ -978,64 +1447,67 @@ async function quoteLiveMatrix({
     });
   }
 
-  if (allowTwoLeg && Array.isArray(pivotAssets)) {
-    const pivotJobs = [];
-    for (const rawPivot of pivotAssets) {
-      const pivot = String(rawPivot || '').toUpperCase();
-      if (!pivot || pivot === inAsset || pivot === outAsset) continue;
-      pivotJobs.push((async () => {
-        const l1List = await probeDirect(inAsset, pivot, netIn);
-        if (l1List.length === 0) return null;
-        l1List.sort((a, b) => (b.amountOutAtomic > a.amountOutAtomic ? 1 : -1));
-        const best1 = l1List[0];
-
-        const l2List = await probeDirect(pivot, outAsset, best1.amountOutAtomic);
-        if (l2List.length === 0) return null;
-        l2List.sort((a, b) => (b.amountOutAtomic > a.amountOutAtomic ? 1 : -1));
-        const best2 = l2List[0];
-
-        const netSolverOutAtomic = (best2.amountOutAtomic * (BPS_DENOM - spreadBps)) / BPS_DENOM;
-        if (netSolverOutAtomic <= 0n) return null;
-
-        return {
-          ok: true,
-          live: true,
-          venue: `${best1.venue}+${best2.venue}`,
-          venueLabel: best1.venue === best2.venue ? best1.venueLabel : `${best1.venueLabel} + ${best2.venueLabel}`,
-          shortVenueLabel: best1.venue === best2.venue ? best1.shortLabel : `${best1.shortLabel} + ${best2.shortLabel}`,
-          inputAsset: inAsset,
-          outputAsset: outAsset,
-          amountInAtomic: amtIn,
-          amountOutAtomic: best2.amountOutAtomic,
-          netSolverOutAtomic,
-          route: [inAsset, pivot, outAsset],
-          hopsCount: 2,
-          legs: [
-            {
-              venue: best1.venue,
-              venueLabel: best1.venueLabel,
-              shortLabel: best1.shortLabel,
-              inputAsset: best1.inputAsset,
-              outputAsset: best1.outputAsset,
-              amountInAtomic: best1.amountInAtomic.toString(),
-              amountOutAtomic: best1.amountOutAtomic.toString(),
-              feeBps: best1.feeBps,
-            },
-            {
-              venue: best2.venue,
-              venueLabel: best2.venueLabel,
-              shortLabel: best2.shortLabel,
-              inputAsset: best2.inputAsset,
-              outputAsset: best2.outputAsset,
-              amountInAtomic: best2.amountInAtomic.toString(),
-              amountOutAtomic: best2.amountOutAtomic.toString(),
-              feeBps: best2.feeBps,
-            },
-          ],
-        };
-      })());
+  if (capHops >= 2) {
+    const pathMap = new Map();
+    if (Array.isArray(pivotAssets)) {
+      for (const rawPivot of pivotAssets) {
+        const pivot = String(rawPivot || '').toUpperCase();
+        if (!pivot || pivot === inAsset || pivot === outAsset) continue;
+        const p = [inAsset, pivot, outAsset];
+        pathMap.set(p.join('>'), p);
+      }
     }
-    const composed = await Promise.allSettled(pivotJobs);
+    for (const p of findTopVenuePaths(inAsset, outAsset, { maxHops: capHops, maxPaths: 3, excludeSpot: true })) {
+      pathMap.set(p.join('>'), p);
+    }
+
+    const pathJobs = [...pathMap.values()].map((path) => (async () => {
+      let curQty = netIn;
+      const chosenLegs = [];
+      for (let i = 0; i < path.length - 1; i++) {
+        const hopList = await probeDirect(path[i], path[i + 1], curQty);
+        if (hopList.length === 0) return null;
+        hopList.sort((a, b) => (b.amountOutAtomic > a.amountOutAtomic ? 1 : -1));
+        const bestHop = hopList[0];
+        chosenLegs.push(bestHop);
+        curQty = bestHop.amountOutAtomic;
+      }
+      const netSolverOutAtomic = (curQty * (BPS_DENOM - spreadBps)) / BPS_DENOM;
+      if (netSolverOutAtomic <= 0n) return null;
+      const uniqueLabels = [];
+      const uniqueShorts = [];
+      for (const l of chosenLegs) {
+        if (uniqueLabels[uniqueLabels.length - 1] !== l.venueLabel) uniqueLabels.push(l.venueLabel);
+        if (uniqueShorts[uniqueShorts.length - 1] !== l.shortLabel) uniqueShorts.push(l.shortLabel);
+      }
+      return {
+        ok: true,
+        live: true,
+        venue: chosenLegs.map((l) => l.venue).join('+'),
+        venueLabel: uniqueLabels.join(' + '),
+        shortVenueLabel: uniqueShorts.join(' + '),
+        inputAsset: inAsset,
+        outputAsset: outAsset,
+        amountInAtomic: amtIn,
+        amountOutAtomic: curQty,
+        netSolverOutAtomic,
+        route: path,
+        hopCount: chosenLegs.length,
+        hopsCount: chosenLegs.length,
+        legs: chosenLegs.map((l) => ({
+          venue: l.venue,
+          venueLabel: l.venueLabel,
+          shortLabel: l.shortLabel,
+          inputAsset: l.inputAsset,
+          outputAsset: l.outputAsset,
+          amountInAtomic: l.amountInAtomic.toString(),
+          amountOutAtomic: l.amountOutAtomic.toString(),
+          feeBps: l.feeBps,
+        })),
+      };
+    })());
+
+    const composed = await Promise.allSettled(pathJobs);
     for (const c of composed) {
       if (c.status === 'fulfilled' && c.value) candidates.push(c.value);
     }
@@ -1064,6 +1536,7 @@ module.exports = {
   venueSupportsPair,
   estimateVenueLegFeeBps,
   computeXahActivationBundle,
+  findTopVenuePaths,
   quoteDeterministicMatrix,
   quoteLiveMatrix,
 };

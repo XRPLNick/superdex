@@ -35,6 +35,8 @@ const {
 } = require('./superdex-client');
 const { computeXahActivationBundle } = require('./aggregator-browser');
 const { httpRequest } = require('../src/bridge/rpc-adapters');
+const { SUPPORTED_CHAINS } = require('../src/core/vaults');
+const SUPPORTED_CHAIN_SET = new Set(SUPPORTED_CHAINS);
 
 const BPS_DENOM = 10000n;
 const SLOW_FINALITY_CHAINS = new Set(['XMR', 'BTC', 'LTC', 'ZEC', 'DASH', 'ADA', 'ETH', 'DOGE', 'XDC', 'VET', 'KAS']);
@@ -57,11 +59,26 @@ const DEFAULT_QUOTE_FEE_BUFFER_BY_ASSET = {
   LTC: 10_000n,
   ZEC: 10_000n,
   DASH: 10_000n,
+  DOGE: 1_000_000n,
   SOL: 15_000n,
   ADA: 250_000n,
+  NIGHT: 0n,
   ALGO: 2_000n,
   NEAR: 100_000n,
   XLM: 10_000n,
+  ETH: 2_000_000_000_000_000n,
+  AVAX: 5_000_000_000_000_000n,
+  FLR: 50_000_000_000_000_000n,
+  XDC: 50_000_000_000_000_000n,
+  HBAR: 5_000_000n,
+  VET: 0n,
+  ATOM: 10_000n,
+  SUI: 10_000_000n,
+  IOTA: 10_000_000n,
+  DOT: 500_000_000n,
+  KAS: 100_000n,
+  XPR: 0n,
+  CC: 0n,
 };
 
 const ASSET_DEFAULT_CHAIN = {
@@ -385,7 +402,7 @@ function resolveMeshSolverWallets(wallets = {}) {
   for (const [k, v] of Object.entries(wallets || {})) {
     if (!v || typeof v !== 'object') continue;
     const up = String(k).toUpperCase();
-    if (['BTC', 'LTC', 'XMR', 'ZEC', 'DASH', 'SOL', 'ALGO', 'NEAR', 'ADA', 'XRP', 'XAH', 'XLM'].includes(up)) {
+    if (SUPPORTED_CHAIN_SET.has(up)) {
       out[up] = v;
     }
   }
@@ -2855,6 +2872,7 @@ class SolverQuoteResponder {
         inputAsset,
         outputAsset,
         amountInAtomic: amountInBig,
+        maxHops: Number(this.config?.maxSwapHops ?? 4),
       });
       if (!quoteRes?.ok || !quoteRes.best) return null;
       let netOut = BigInt(quoteRes.best.netSolverOutAtomic ?? quoteRes.best.amountOutAtomic ?? '0');
@@ -2889,12 +2907,15 @@ class SolverQuoteResponder {
         if (netOut <= 0n) return null;
       }
 
+      const resolvedRoute = Array.isArray(quoteRes.best.route) && quoteRes.best.route.length >= 2
+        ? quoteRes.best.route
+        : [inputAsset, outputAsset];
       bestQuoteData = {
         guaranteedOutAtomic: netOut.toString(),
         venue: String(quoteRes.best.venue || 'direct_l1_solver'),
-        route: Array.isArray(quoteRes.best.route) && quoteRes.best.route.length >= 2
-          ? quoteRes.best.route
-          : [inputAsset, outputAsset],
+        route: resolvedRoute,
+        hopCount: Math.max(1, resolvedRoute.length - 1),
+        legs: Array.isArray(quoteRes.best.legs) && quoteRes.best.legs.length > 0 ? quoteRes.best.legs : undefined,
       };
       if (this.routeCacheTtlMs > 0) {
         if (this._routeCache.size >= 128) {
@@ -2946,6 +2967,8 @@ class SolverQuoteResponder {
           activateXahAccount: wantActivateXah,
           venue: bestQuoteData.venue,
           route: bestQuoteData.route,
+          hopCount: bestQuoteData.hopCount,
+          ...(Array.isArray(bestQuoteData.legs) ? { legs: bestQuoteData.legs } : {}),
           issuedAtMs: nowMs,
           expiresAtMs: nowMs + this.quoteTtlMs,
           ttlMs: this.quoteTtlMs,
@@ -3156,6 +3179,7 @@ module.exports = {
   buildXahauDiscoveryBeaconTx,
   discoverClustersFromXahau,
   normalizePeerUrl,
+  resolveMeshSolverWallets,
   computeSolverWalletScopeKey,
   InMemoryReservationStore,
   AtomicFileReservationStore,

@@ -359,6 +359,62 @@ function signSingleKeyDashTx({
 }
 
 // ---------------------------------------------------------------------------
+// Dogecoin (DOGE) Codec & Legacy P2PKH Signer
+// ---------------------------------------------------------------------------
+
+const DOGE_P2PKH_PREFIXES = new Set([0x1e, 0x71]); // mainnet 'D...', testnet 'n...'
+const DOGE_P2SH_PREFIXES = new Set([0x16, 0xc4]);  // mainnet '9...'/'A...', testnet '2...'
+
+function isValidDogecoinAddress(address) {
+  try {
+    const body = decodeBase58Check(address);
+    if (body.length !== 21) return false;
+    return DOGE_P2PKH_PREFIXES.has(body[0]) || DOGE_P2SH_PREFIXES.has(body[0]);
+  } catch {
+    return false;
+  }
+}
+
+function dogecoinScriptPubKeyFromAddress(address) {
+  const body = decodeBase58Check(address);
+  if (body.length !== 21) throw new Error(`Invalid Dogecoin address length: ${address}`);
+  const ver = body[0];
+  const h20 = body.subarray(1, 21);
+  if (DOGE_P2PKH_PREFIXES.has(ver)) return buildP2pkhScriptPubKey(h20);
+  if (DOGE_P2SH_PREFIXES.has(ver)) return buildP2shScriptPubKey(h20);
+  throw new Error(`Unsupported Dogecoin address version 0x${ver.toString(16)}`);
+}
+
+function deriveDogecoinSingleKeyWallet(privKey32, { network = 'mainnet' } = {}) {
+  const priv = Buffer.isBuffer(privKey32) ? privKey32 : Buffer.from(privKey32, 'hex');
+  if (priv.length !== 32) throw new Error('Dogecoin private key must be 32 bytes');
+  const pub33 = Buffer.from(secp256k1.getPublicKey(Uint8Array.from(priv), true));
+  const h20 = hash160(pub33);
+  const ver = network === 'testnet' ? Buffer.from([0x71]) : Buffer.from([0x1e]);
+  const address = encodeBase58Check(ver, h20);
+  const spk = buildP2pkhScriptPubKey(h20);
+  return {
+    chain: 'DOGE',
+    network,
+    privKey32: priv,
+    pubKeyHex: pub33.toString('hex'),
+    hash160Hex: h20.toString('hex'),
+    address,
+    scriptPubKeyHex: spk.toString('hex'),
+  };
+}
+
+function signSingleKeyDogecoinTx({
+  utxos,
+  outputs,
+  privKey32,
+  version = 1,
+  locktime = 0,
+}) {
+  return signSingleKeyDashTx({ utxos, outputs, privKey32, version, locktime });
+}
+
+// ---------------------------------------------------------------------------
 // Zcash (ZEC) Transparent & Unified Address Codec + ZIP-243 v4 Sapling Signer
 // ---------------------------------------------------------------------------
 
@@ -622,6 +678,10 @@ module.exports = {
   dashScriptPubKeyFromAddress,
   deriveDashSingleKeyWallet,
   signSingleKeyDashTx,
+  isValidDogecoinAddress,
+  dogecoinScriptPubKeyFromAddress,
+  deriveDogecoinSingleKeyWallet,
+  signSingleKeyDogecoinTx,
   isValidZcashAddress,
   zcashScriptPubKeyFromAddress,
   deriveZcashTransparentWallet,
