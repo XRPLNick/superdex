@@ -9,14 +9,20 @@
     client,
     aggregator,
     txCodecs,
+    taproot,
     solana,
     algorand,
     cardano,
+    near,
     evm,
     cosmos,
     suiIota,
     zcashDash,
     monero,
+    kaspa,
+    polkadot,
+    proton,
+    canton,
     qr,
   } = window.SuperDexSDK;
   const Icons = window.SuperDexIcons;
@@ -2230,6 +2236,7 @@
     const hops = Number(sq?.hopCount || Math.max(1, (Array.isArray(sq?.route) ? sq.route.length : 2) - 1));
     if (mode === 'native_l1_dex') return `Atomic L1 DEX Quote · ${remSec}s`;
     if (mode === 'multihop_auto_relay') return `Auto ${hops}-Hop Relay · ${remSec}s`;
+    if (mode === 'rfq_bonded_inbound') return `Bonded Solver Quote · ${remSec}s`;
     if (mode === 'passthrough_upstream') {
       return sq?.chainedMultiHop || hops > 1
         ? `0-Float ${hops}-Hop Direct · ${remSec}s`
@@ -2243,7 +2250,9 @@
     const mode = ck.executionMode || ck.solverQuote?.executionMode || 'rfq_vault';
     const venue = String(ck.solverQuote?.venue || '');
     const chain = ck.fromMeta?.chain || '';
-    const hasContractExec = ((venue === 'lifi_crosschain' || venue.startsWith('lifi_crosschain+')) && Boolean(ck.solverQuote?.lifiTransactionRequest)) ||
+    const hasContractExec = ((venue === 'lifi_crosschain' || venue.startsWith('lifi_crosschain+') ||
+      venue === 'rubic_crosschain' || venue.startsWith('rubic_crosschain+') ||
+      venue === 'relay_intents' || venue.startsWith('relay_intents+')) && Boolean(ck.solverQuote?.lifiTransactionRequest)) ||
       ((venue === 'skip_go' || venue.startsWith('skip_go+')) && Boolean(ck.solverQuote?.skipRoute)) ||
       (venue.startsWith('evm_dex_aggregator+') && Boolean(ck.solverQuote?.dexQuote && ck.solverQuote?.chainedDestAddr));
     if (mode === 'passthrough_upstream' && !ck.passthroughAllocated && !hasContractExec) return false;
@@ -2265,9 +2274,11 @@
       ? 'ATOMIC L1 NATIVE DEX QUOTE'
       : (mode === 'multihop_auto_relay'
         ? `AUTO ${hops}-HOP RELAY QUOTE`
-        : (mode === 'passthrough_upstream'
-          ? (ck.solverQuote.chainedMultiHop || hops > 1 ? `0-FLOAT ${hops}-HOP CHAINED QUOTE` : '0-FLOAT DIRECT INTENT QUOTE')
-          : 'EXECUTABLE SOLVER QUOTE'));
+        : (mode === 'rfq_bonded_inbound'
+          ? 'BONDED SOLVER INBOUND QUOTE'
+          : (mode === 'passthrough_upstream'
+            ? (ck.solverQuote.chainedMultiHop || hops > 1 ? `0-FLOAT ${hops}-HOP CHAINED QUOTE` : '0-FLOAT DIRECT INTENT QUOTE')
+            : 'EXECUTABLE SOLVER QUOTE')));
 
     el.l1CheckoutQuoteLock.classList.toggle('is-expired', expired);
     if (el.l1QuoteTtlPill) {
@@ -6591,10 +6602,720 @@
         const w = zcashDash.deriveDashSingleKeyWallet(privBytes);
         return { address: w.address, privKeyHex: privHex, ephemeral: true };
       }
+      if ((c === 'BTC' || c === 'LTC') && taproot?.deriveSingleKeyTaprootWallet) {
+        const w = taproot.deriveSingleKeyTaprootWallet(privBytes, { network: c === 'LTC' ? 'litecoin' : 'mainnet' });
+        return { address: w.address, scriptPubKeyHex: w.scriptPubKeyHex, privKeyHex: privHex, ephemeral: true };
+      }
+      if (c === 'NEAR' && near?.nearImplicitAccountFromEd25519Pub) {
+        const pub = client.deriveTraderIdentity(privHex).publicKeyHex;
+        return { address: near.nearImplicitAccountFromEd25519Pub(client.hexToBytes(pub)), publicKeyHex: pub, privKeyHex: privHex, ephemeral: true };
+      }
+      if (c === 'KAS' && kaspa?.deriveKaspaWalletFromPrivKey) {
+        const w = kaspa.deriveKaspaWalletFromPrivKey(privBytes, 'kaspa');
+        return { address: w.address, scriptPubKeyHex: w.scriptPubKeyHex, privKeyHex: privHex, ephemeral: true };
+      }
+      if (c === 'DOT' && polkadot?.derivePolkadotWalletFromPrivKey) {
+        const w = polkadot.derivePolkadotWalletFromPrivKey(privBytes, 0);
+        return { address: w.address, publicKeyHex: w.pubKeyHex, privKeyHex: privHex, ephemeral: true };
+      }
+      if (c === 'XPR' && proton?.deriveProtonWalletFromPrivKey) {
+        const acct = loadedLocalSigner?.xpr?.account || loadedLocalSigner?.XPR?.account || null;
+        const w = proton.deriveProtonWalletFromPrivKey(privBytes, acct);
+        return { address: acct || w.publicKey, account: acct, publicKey: w.publicKey, privKeyHex: privHex, ephemeral: true };
+      }
+      if (c === 'XMR' && monero?.deriveMoneroPrimaryAddress) {
+        const viewHex = client.deriveDeterministicRelayKeyHex(traderIdentity.secretKeyHex, 'XMR_VIEW');
+        const addr = monero.deriveMoneroPrimaryAddress(privHex, viewHex, 'mainnet');
+        return { address: addr, spendPrivHex: privHex, viewPrivHex: viewHex, ephemeral: true };
+      }
     } catch {
       return null;
     }
     return null;
+  }
+
+  // Non-secret Multi-Hop Relay Checkpoints & Universal 27-Chain Non-Custodial Broadcaster
+  const ACTIVE_RELAYS_STORAGE_KEY = 'superdex_active_relays_v1';
+
+  function loadActiveRelays() {
+    try {
+      const raw = localStorage.getItem(ACTIVE_RELAYS_STORAGE_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function saveActiveRelayCheckpoint(cp) {
+    if (!cp || !cp.id) return;
+    try {
+      // Strictly non-secret metadata only (never persist private keys/seeds)
+      const safe = {
+        id: String(cp.id),
+        route: Array.isArray(cp.route) ? cp.route : [],
+        legs: Array.isArray(cp.legs) ? cp.legs.map((l) => ({
+          hopIndex: l.hopIndex,
+          venue: l.venue,
+          inputAsset: l.inputAsset,
+          outputAsset: l.outputAsset,
+          amountInAtomic: String(l.amountInAtomic || '0'),
+          guaranteedOutAtomic: String(l.guaranteedOutAtomic || '0'),
+        })) : [],
+        currentLegIdx: Number(cp.currentLegIdx || 0),
+        relayAddressesByChain: cp.relayAddressesByChain || {},
+        destAddr: cp.destAddr || '',
+        minFinalOutAtomic: String(cp.minFinalOutAtomic || '1'),
+        createdAtMs: Number(cp.createdAtMs || Date.now()),
+        updatedAtMs: Date.now(),
+        status: String(cp.status || 'in_progress'),
+        lastError: cp.lastError ? String(cp.lastError).slice(0, 240) : null,
+      };
+      const all = loadActiveRelays().filter((x) => x && x.id !== safe.id).slice(-14);
+      all.push(safe);
+      localStorage.setItem(ACTIVE_RELAYS_STORAGE_KEY, JSON.stringify(all));
+    } catch {
+      // ignore storage quota failures
+    }
+  }
+
+  function removeActiveRelayCheckpoint(id) {
+    try {
+      const all = loadActiveRelays().filter((x) => x && x.id !== id);
+      localStorage.setItem(ACTIVE_RELAYS_STORAGE_KEY, JSON.stringify(all));
+    } catch {
+      // ignore
+    }
+  }
+
+  function getSignerWalletForChain(chain, fallbackRelay = false) {
+    const c = String(chain || '').trim().toUpperCase();
+    const low = c.toLowerCase();
+    if (loadedLocalSigner) {
+      const direct = loadedLocalSigner[low] || loadedLocalSigner[c];
+      if (direct && (direct.address || direct.account || direct.privKeyHex || direct.secretKeyHex || direct.seed)) {
+        return { ...direct, address: direct.address || direct.account };
+      }
+      if (['AVAX', 'FLR', 'XDC', 'HBAR', 'VET'].includes(c) && (loadedLocalSigner.eth || loadedLocalSigner.ETH)) {
+        const ethW = loadedLocalSigner.eth || loadedLocalSigner.ETH;
+        return { ...ethW, address: c === 'XDC' && ethW.xdcAddress ? ethW.xdcAddress : ethW.address };
+      }
+      if (c === 'NIGHT' && (loadedLocalSigner.ada || loadedLocalSigner.ADA)) {
+        return loadedLocalSigner.ada || loadedLocalSigner.ADA;
+      }
+    }
+    return fallbackRelay ? deriveRelayWalletForChain(c) : null;
+  }
+
+  async function signAndBroadcastChainTransfer({
+    chain,
+    asset,
+    wallet,
+    toAddr,
+    amountAtomic,
+    memo = '',
+    isNumericTag = false,
+  }) {
+    const c = String(chain || '').trim().toUpperCase();
+    const sym = String(asset || c).trim().toUpperCase();
+    const meta = client.SUPERDEX_COMPLIANT_CATALOG[sym] || { chain: c, decimals: decOf(sym) };
+    const amtBig = BigInt(amountAtomic);
+    if (!wallet) throw new Error(`Missing local signer wallet for ${c}`);
+    const privHex = wallet.privKeyHex || wallet.secretKeyHex || wallet.privKey32 || null;
+
+    // 1. Xahau / XRPL
+    if (c === 'XAH' || c === 'XRP') {
+      const isXah = c === 'XAH';
+      if (!wallet.address || !wallet.seed) throw new Error(`Signer missing ${c.toLowerCase()}.address / seed`);
+      const acc = await (await fetch(`${isXah ? '/api/l1/xahau-account' : '/api/l1/xrpl-account'}?address=${encodeURIComponent(wallet.address)}`, { cache: 'no-store' })).json();
+      if (!acc.ok || !acc.exists) throw new Error(`${c} sender ${wallet.address} not funded`);
+      const amountObj = meta.issuer
+        ? {
+            currency: encodeXrplCurrencyCodeBrowser(meta.onChainCode || sym),
+            issuer: meta.issuer,
+            value: amounts.formatAtomicToDecimal(amtBig, decOf(sym)),
+          }
+        : amtBig.toString();
+      const txFields = txCodecs.buildXrplPayment({
+        account: wallet.address,
+        destination: toAddr,
+        amount: amountObj,
+        feeDrops: String(acc.recommendedFeeDrops || (isXah ? '1500' : '25')),
+        sequence: Number(acc.sequence),
+        ...(isXah ? { networkId: 21337 } : {}),
+        ...(isNumericTag && /^\d+$/.test(String(memo).trim()) ? { destinationTag: Number(memo) } : (memo ? { memoText: memo } : {})),
+      });
+      const signed = txCodecs.signXrplSingleSigAny(txFields, wallet.seed);
+      const bc = await (await fetch(isXah ? '/api/l1/xahau-broadcast' : '/api/l1/xrpl-broadcast', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ txBlobHex: signed.txBlobHex, txHash: signed.txHash }),
+      })).json();
+      if (!bc.ok) throw new Error(bc.error || bc.engineResult || `${c} broadcast failed`);
+      return { ok: true, txid: bc.txHash || signed.txHash, ledgerIndex: bc.ledgerIndex || 0 };
+    }
+
+    // 2. Stellar (XLM / USDC_XLM / SHX)
+    if (c === 'XLM') {
+      if (!wallet.address || !privHex) throw new Error('Signer missing xlm.address / privKeyHex');
+      const acc = await (await fetch(`/api/l1/stellar-account?address=${encodeURIComponent(wallet.address)}`, { cache: 'no-store' })).json();
+      if (!acc.ok || !acc.exists) throw new Error(`Stellar sender ${wallet.address} not funded`);
+      const txBody = txCodecs.buildStellarPaymentTx({
+        source: wallet.address,
+        destination: toAddr,
+        asset: meta.issuer ? { code: meta.onChainCode || sym, issuer: meta.issuer } : 'XLM',
+        amountStroops: amtBig,
+        feeStroops: 200,
+        sequence: BigInt(acc.nextSequence || (BigInt(acc.sequence || '0') + 1n)),
+        memoText: memo ? String(memo).slice(0, 28) : '',
+      });
+      const sig = txCodecs.signStellarTx(txBody, client.hexToBytes(privHex));
+      const env = txCodecs.attachStellarSignatures(txBody, [sig]);
+      const bc = await (await fetch('/api/l1/stellar-broadcast', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ envelopeBase64: env.toString('base64') }),
+      })).json();
+      if (!bc.ok) throw new Error(bc.error || 'Stellar broadcast failed');
+      return { ok: true, txid: bc.txHash };
+    }
+
+    // 3. Solana (SOL / USDC_SOL / EURC_SOL / ZBCN)
+    if (c === 'SOL') {
+      if (!wallet.address || !privHex) throw new Error('Signer missing sol.address / secretKeyHex');
+      const tp = await (await fetch(`/api/l1/tx-params?chain=SOL&address=${encodeURIComponent(wallet.address)}`, { cache: 'no-store' })).json();
+      if (!tp.ok || !tp.recentBlockhash) throw new Error(tp.error || 'Failed to fetch Solana blockhash');
+      const msgBytes = meta.mint
+        ? solana.buildSolanaSplTransferMessage({
+            fromOwnerPub32: solana.decodeSolanaBase58(wallet.address),
+            toOwnerPub32: solana.decodeSolanaBase58(toAddr),
+            mintPub32: solana.decodeSolanaBase58(meta.mint),
+            amountAtomic: amtBig,
+            decimals: decOf(sym),
+            recentBlockhash: tp.recentBlockhash,
+            memoText: memo || '',
+          })
+        : solana.buildSolanaSolTransferMessage({
+            fromPub32: solana.decodeSolanaBase58(wallet.address),
+            toPub32: solana.decodeSolanaBase58(toAddr),
+            lamports: amtBig,
+            recentBlockhash: tp.recentBlockhash,
+            memoText: memo || '',
+          });
+      // Wrap legacy message into unsigned 1-sig wire tx and sign cleanly
+      const rawWire = new Uint8Array(1 + 64 + msgBytes.length);
+      rawWire[0] = 1;
+      rawWire.set(msgBytes, 65);
+      let b64 = '';
+      for (let i = 0; i < rawWire.length; i++) b64 += String.fromCharCode(rawWire[i]);
+      const signed = txCodecs.signSolanaWireTransaction({
+        wireBase64: btoa(b64),
+        signerPriv32: client.hexToBytes(privHex),
+        requireFeePayer: true,
+      });
+      const bc = await (await fetch('/api/l1/solana-broadcast', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ signedTxBase64: signed.signedBase64 || signed.wireBase64 }),
+      })).json();
+      if (!bc.ok) throw new Error(bc.error || 'Solana broadcast failed');
+      return { ok: true, txid: bc.txHash };
+    }
+
+    // 4. EVM chains (ETH, QNT, LINK, ONDO, WLFI, AVAX, FLR, XDC, HBAR)
+    if (['ETH', 'AVAX', 'FLR', 'XDC', 'HBAR'].includes(c)) {
+      if (!wallet.address || !privHex) throw new Error(`Signer missing ${c.toLowerCase()}.address / privKeyHex`);
+      const cid = Number(evm.EVM_CHAIN_IDS[c] || 1);
+      const normFrom = String(wallet.address).replace(/^xdc/i, '0x');
+      const normTo = String(toAddr).replace(/^xdc/i, '0x');
+      const acc = await (await fetch(`/api/l1/evm-account?chainId=${cid}&address=${encodeURIComponent(normFrom)}`, { cache: 'no-store' })).json();
+      if (!acc.ok) throw new Error(acc.error || `Failed to read ${c} account`);
+      const useLegacy = cid === 50 || cid === 295;
+      const memoHex = memo ? Array.from(new TextEncoder().encode(memo)).map((b) => b.toString(16).padStart(2, '0')).join('') : '';
+      let txTo = normTo;
+      let txVal = amtBig;
+      let txData = memoHex ? `0x${memoHex}` : '0x';
+      let gasLimit = memoHex ? 35000n : 21000n;
+      if (meta.tokenContract) {
+        txTo = meta.tokenContract;
+        txVal = 0n;
+        const baseCalldata = evm.encodeErc20Transfer(normTo, amtBig);
+        txData = memoHex ? `${baseCalldata}${memoHex}` : baseCalldata;
+        gasLimit = 95000n;
+      }
+      const signed = evm.signEvmTransaction({
+        chainId: cid,
+        nonce: BigInt(acc.nonce || '0'),
+        to: txTo,
+        value: txVal,
+        data: txData,
+        gasLimit,
+        ...(useLegacy
+          ? { type: 0, gasPrice: BigInt(acc.gasPriceWei || '10000000000') }
+          : { type: 2, maxFeePerGas: BigInt(acc.maxFeePerGasWei || '30000000000'), maxPriorityFeePerGas: BigInt(acc.maxPriorityFeePerGasWei || '1500000000') }),
+        privKey32: privHex,
+      });
+      const bc = await (await fetch('/api/l1/evm-broadcast', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chainId: cid, rawTxHex: signed.rawHex }),
+      })).json();
+      if (!bc.ok) throw new Error(bc.error || `${c} broadcast failed`);
+      return { ok: true, txid: bc.txHash };
+    }
+
+    // 5. VeChain Thor (VET)
+    if (c === 'VET') {
+      if (!privHex) throw new Error('Signer missing vet.privKeyHex');
+      const tp = await (await fetch(`/api/l1/tx-params?chain=VET&address=${encodeURIComponent(wallet.address || '')}`, { cache: 'no-store' })).json();
+      if (!tp.ok) throw new Error(tp.error || 'Failed to read VeChain best block');
+      const memoHex = memo ? `0x${Array.from(new TextEncoder().encode(memo)).map((b) => b.toString(16).padStart(2, '0')).join('')}` : '0x';
+      const signed = evm.signVechainThorTransaction({
+        chainTag: Number(tp.chainTag ?? 0x4a),
+        blockRef: tp.blockRef || '0x0000000100000000',
+        clauses: [{ to: toAddr, value: amtBig, data: memoHex }],
+        gas: memo ? 45000 : 21000,
+        nonce: BigInt(Date.now()),
+        privKey32: privHex,
+      });
+      const bc = await (await fetch('/api/l1/broadcast', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chain: 'VET', rawHex: signed.rawHex }),
+      })).json();
+      if (!bc.ok) throw new Error(bc.error || 'VeChain broadcast failed');
+      return { ok: true, txid: bc.txid };
+    }
+
+    // 6. Bitcoin / Litecoin (Taproot single-key)
+    if (c === 'BTC' || c === 'LTC') {
+      if (!wallet.address || !privHex) throw new Error(`Signer missing ${c.toLowerCase()}.address / privKeyHex`);
+      const tp = await (await fetch(`/api/l1/tx-params?chain=${c}&address=${encodeURIComponent(wallet.address)}`, { cache: 'no-store' })).json();
+      if (!tp.ok || !Array.isArray(tp.utxos) || tp.utxos.length === 0) throw new Error(`No spendable ${c} UTXOs on ${wallet.address}`);
+      const ownW = taproot.deriveSingleKeyTaprootWallet(client.hexToBytes(privHex), { network: c === 'LTC' ? 'litecoin' : 'mainnet' });
+      const feeSats = BigInt(Math.max(400, Number(tp.feeRateSatVb || 5) * 180));
+      let totalIn = 0n;
+      const selected = [];
+      for (const u of tp.utxos) {
+        const val = BigInt(u.value || u.valueSats || 0);
+        if (val <= 0n) continue;
+        selected.push({ txid: u.txid, vout: Number(u.vout), valueSats: val, scriptPubKey: ownW.scriptPubKeyHex, sequence: 0xfffffffd });
+        totalIn += val;
+        if (totalIn >= amtBig + feeSats) break;
+      }
+      if (totalIn < amtBig + feeSats) throw new Error(`Insufficient ${c} UTXO balance (${totalIn} < ${amtBig + feeSats})`);
+      const outputs = [{ valueSats: amtBig, scriptPubKey: taproot.scriptPubKeyFromAddress(toAddr, c === 'LTC' ? 'litecoin' : 'mainnet') }];
+      if (memo) outputs.push({ valueSats: 0n, scriptPubKey: taproot.buildOpReturnScript(memo) });
+      const change = totalIn - amtBig - feeSats;
+      if (change >= 546n) outputs.push({ valueSats: change, scriptPubKey: ownW.scriptPubKeyHex });
+      const witnesses = selected.map((_, idx) => {
+        const sighash = taproot.computeTapSighash({ version: 2, locktime: 0, inputs: selected, outputs, inputIndex: idx });
+        const sig64 = taproot.signSingleKeyTaprootSighash(client.hexToBytes(privHex), sighash);
+        return [sig64];
+      });
+      const built = taproot.serializeSegWitTx({ version: 2, locktime: 0, inputs: selected, outputs, witnesses });
+      const bc = await (await fetch('/api/l1/broadcast', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chain: c, rawHex: built.rawHex }),
+      })).json();
+      if (!bc.ok) throw new Error(bc.error || `${c} broadcast failed`);
+      return { ok: true, txid: bc.txid || built.txid };
+    }
+
+    // 7. Dogecoin / Zcash / Dash
+    if (c === 'DOGE' || c === 'ZEC' || c === 'DASH') {
+      if (!wallet.address || !privHex) throw new Error(`Signer missing ${c.toLowerCase()}.address / privKeyHex`);
+      const tp = await (await fetch(`/api/l1/tx-params?chain=${c}&address=${encodeURIComponent(wallet.address)}`, { cache: 'no-store' })).json();
+      if (!tp.ok || !Array.isArray(tp.utxos) || tp.utxos.length === 0) throw new Error(`No spendable ${c} UTXOs on ${wallet.address}`);
+      const ownW = c === 'DOGE'
+        ? zcashDash.deriveDogecoinSingleKeyWallet(client.hexToBytes(privHex))
+        : (c === 'ZEC' ? zcashDash.deriveZcashTransparentWallet(client.hexToBytes(privHex)) : zcashDash.deriveDashSingleKeyWallet(client.hexToBytes(privHex)));
+      const feeSats = c === 'DOGE' ? 1_000_000n : 10_000n;
+      let totalIn = 0n;
+      const selected = [];
+      for (const u of tp.utxos) {
+        const val = BigInt(u.valueSats || u.value || 0);
+        if (val <= 0n) continue;
+        selected.push({ txid: u.txid, vout: Number(u.vout), valueSats: val });
+        totalIn += val;
+        if (totalIn >= amtBig + feeSats) break;
+      }
+      if (totalIn < amtBig + feeSats) throw new Error(`Insufficient ${c} balance`);
+      const destSpk = c === 'DOGE'
+        ? zcashDash.dogecoinScriptPubKeyFromAddress(toAddr)
+        : (c === 'ZEC'
+          ? zcashDash.zcashScriptPubKeyFromAddress(toAddr)
+          : zcashDash.dashScriptPubKeyFromAddress(toAddr));
+      const outputs = [{ valueSats: amtBig, scriptPubKey: destSpk }];
+      if (memo) outputs.push({ valueSats: 0n, scriptPubKey: taproot.buildOpReturnScript(memo) });
+      const change = totalIn - amtBig - feeSats;
+      if (change > 1000n) outputs.push({ valueSats: change, scriptPubKey: ownW.scriptPubKeyHex });
+      const signed = c === 'ZEC'
+        ? zcashDash.signSingleKeyZcashTransparentTx({ utxos: selected, outputs, privKey32: client.hexToBytes(privHex) })
+        : (c === 'DOGE'
+          ? zcashDash.signSingleKeyDogecoinTx({ utxos: selected, outputs, privKey32: client.hexToBytes(privHex) })
+          : zcashDash.signSingleKeyDashTx({ utxos: selected, outputs, privKey32: client.hexToBytes(privHex) }));
+      const bc = await (await fetch('/api/l1/broadcast', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chain: c, rawHex: signed.rawHex, txid: signed.txid }),
+      })).json();
+      if (!bc.ok) throw new Error(bc.error || `${c} broadcast failed`);
+      return { ok: true, txid: bc.txid || signed.txid };
+    }
+
+    // 8. Cardano (ADA / NIGHT)
+    if (c === 'ADA' || c === 'NIGHT') {
+      if (!wallet.address || !privHex) throw new Error('Signer missing ada.address / privKeyHex');
+      const tp = await (await fetch(`/api/l1/tx-params?chain=${c}&address=${encodeURIComponent(wallet.address)}`, { cache: 'no-store' })).json();
+      if (!tp.ok || !Array.isArray(tp.utxos) || tp.utxos.length === 0) throw new Error(`No spendable Cardano UTXOs on ${wallet.address}`);
+      const feeLov = 220_000n;
+      const inputs = [];
+      let totalLov = 0n;
+      for (const u of tp.utxos) {
+        inputs.push({ txid: u.tx_hash || u.txid, vout: Number(u.tx_index ?? u.vout ?? 0) });
+        totalLov += BigInt(u.value || 0);
+        if (sym === 'ADA' && totalLov >= amtBig + feeLov + 1_200_000n) break;
+      }
+      const outputs = sym === 'NIGHT'
+        ? [{ address: toAddr, valueLovelace: 1_500_000n, multiAssets: [{ policyIdHex: meta.policyId, assetNameHex: meta.assetNameHex || '4e49474854', amount: amtBig }] }]
+        : [{ address: toAddr, valueLovelace: amtBig }];
+      const spentLov = sym === 'NIGHT' ? 1_500_000n : amtBig;
+      if (totalLov > spentLov + feeLov + 1_000_000n) {
+        outputs.push({ address: wallet.address, valueLovelace: totalLov - spentLov - feeLov });
+      }
+      const aux = memo ? cardano.buildCardanoCip20AuxDataCbor(memo) : null;
+      const cBody = cardano.buildCardanoTxBodyCbor({
+        inputs,
+        outputs,
+        feeLovelace: feeLov,
+        ttl: tp.absSlot ? tp.absSlot + 7200 : null,
+        auxiliaryDataHashHex: aux ? aux.auxHashHex : null,
+      });
+      const unsigned = cardano.encodeCbor([new cardano.RawCbor(cBody.txBodyCbor), new Map(), true, aux ? new cardano.RawCbor(aux.auxCbor) : null]);
+      const signed = cardano.signUnsignedCardanoTxCbor({ unsignedTxHexOrBuf: unsigned, privKey32: client.hexToBytes(privHex) });
+      const bc = await (await fetch('/api/l1/cardano-broadcast', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ signedTxHex: signed.rawHex, txHash: signed.txid }),
+      })).json();
+      if (!bc.ok) throw new Error(bc.error || 'Cardano broadcast failed');
+      return { ok: true, txid: bc.txHash || signed.txid };
+    }
+
+    // 9. Algorand (ALGO / USDC_ALGO)
+    if (c === 'ALGO') {
+      if (!wallet.address || !privHex) throw new Error('Signer missing algo.address / privKeyHex');
+      const tp = await (await fetch(`/api/l1/tx-params?chain=ALGO&address=${encodeURIComponent(wallet.address)}`, { cache: 'no-store' })).json();
+      if (!tp.ok || !tp.params) throw new Error(tp.error || 'Failed to read Algorand params');
+      const p = tp.params;
+      const txObj = meta.assetId
+        ? algorand.buildAlgorandAssetTransferTx({
+            sender: wallet.address,
+            receiver: toAddr,
+            assetId: Number(meta.assetId),
+            amountAtomic: amtBig,
+            feeMicroAlgo: Math.max(1000, Number(p['min-fee'] || 1000)),
+            firstValid: Number(p['last-round']),
+            lastValid: Number(p['last-round']) + 1000,
+            genesisHashBase64: p['genesis-hash'],
+            genesisId: p['genesis-id'],
+            noteText: memo || '',
+          })
+        : algorand.buildAlgorandPayTx({
+            sender: wallet.address,
+            receiver: toAddr,
+            amountMicroAlgo: amtBig,
+            feeMicroAlgo: Math.max(1000, Number(p['min-fee'] || 1000)),
+            firstValid: Number(p['last-round']),
+            lastValid: Number(p['last-round']) + 1000,
+            genesisHashBase64: p['genesis-hash'],
+            genesisId: p['genesis-id'],
+            noteText: memo || '',
+          });
+      const signed = algorand.signAlgorandAtomicTxGroup({ txns: [txObj.unsignedBytesBase64 || txObj], privKey32: privHex, signerAddress: wallet.address });
+      const bc = await (await fetch('/api/l1/algorand-broadcast', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ signedGroupBase64: signed.signedGroupBase64 }),
+      })).json();
+      if (!bc.ok) throw new Error(bc.error || 'Algorand broadcast failed');
+      return { ok: true, txid: bc.txHash };
+    }
+
+    // 10. NEAR Protocol
+    if (c === 'NEAR') {
+      if (!wallet.address || !privHex) throw new Error('Signer missing near.address / privKeyHex');
+      const pubHex = wallet.publicKeyHex || client.deriveTraderIdentity(privHex).publicKeyHex;
+      const pubEd = `ed25519:${solana.encodeSolanaBase58(client.hexToBytes(pubHex))}`;
+      const tp = await (await fetch(`/api/l1/tx-params?chain=NEAR&address=${encodeURIComponent(wallet.address)}&publicKey=${encodeURIComponent(pubEd)}`, { cache: 'no-store' })).json();
+      if (!tp.ok || !tp.blockHash) throw new Error(tp.error || 'Failed to read NEAR block hash');
+      const yocto = amtBig * (10n ** 16n);
+      const signed = near.signNearTransferSingleKey({
+        signerPriv32: client.hexToBytes(privHex),
+        signerId: wallet.address,
+        receiverId: toAddr,
+        amountYocto: yocto,
+        nonce: BigInt(tp.nonce || 1),
+        blockHash: tp.blockHash,
+      });
+      const bc = await (await fetch('/api/l1/broadcast', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chain: 'NEAR', signedTxBase64: signed.signedBase64, txid: signed.txid }),
+      })).json();
+      if (!bc.ok) throw new Error(bc.error || 'NEAR broadcast failed');
+      return { ok: true, txid: bc.txid || signed.txid };
+    }
+
+    // 11. Cosmos Hub (ATOM)
+    if (c === 'ATOM') {
+      if (!wallet.address || !privHex) throw new Error('Signer missing atom.address / privKeyHex');
+      const tp = await (await fetch(`/api/l1/tx-params?chain=ATOM&address=${encodeURIComponent(wallet.address)}`, { cache: 'no-store' })).json();
+      if (!tp.ok) throw new Error(tp.error || 'Failed to read Cosmos account');
+      const msg = cosmos.encodeCosmosMsgSend({ fromAddress: wallet.address, toAddress: toAddr, amount: [{ denom: 'uatom', amount: amtBig.toString() }] });
+      const signed = cosmos.buildAndSignCosmosTx({
+        messages: [msg],
+        chainId: tp.chainId || 'cosmoshub-4',
+        accountNumber: BigInt(tp.accountNumber || '0'),
+        sequence: BigInt(tp.sequence || '0'),
+        gasLimit: 120000,
+        feeAmount: [{ denom: 'uatom', amount: '5000' }],
+        memo: memo || '',
+        privKey32: privHex,
+      });
+      const bc = await (await fetch('/api/l1/cosmos-broadcast', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ txBytesBase64: signed.txBytesBase64 }),
+      })).json();
+      if (!bc.ok) throw new Error(bc.error || 'Cosmos broadcast failed');
+      return { ok: true, txid: bc.txHash };
+    }
+
+    // 12. Sui / IOTA Rebased (Move BCS PTB)
+    if (c === 'SUI' || c === 'IOTA') {
+      if (!wallet.address || !privHex) throw new Error(`Signer missing ${c.toLowerCase()}.address / privKeyHex`);
+      const tp = await (await fetch(`/api/l1/tx-params?chain=${c}&address=${encodeURIComponent(wallet.address)}`, { cache: 'no-store' })).json();
+      if (!tp.ok || !Array.isArray(tp.coins) || tp.coins.length === 0) throw new Error(`No spendable ${c} coins on ${wallet.address}`);
+      const gasCoins = tp.coins.slice(0, 4).map((coin) => ({
+        objectId: coin.coinObjectId,
+        version: coin.version,
+        digest: coin.digest,
+      }));
+      const builtMove = suiIota.buildMoveNativeTransferTxBytes({
+        senderAddress: wallet.address,
+        recipientAddress: toAddr,
+        amountAtomic: amtBig,
+        gasCoins,
+        gasPrice: BigInt(tp.gasPrice || '1000'),
+        gasBudget: 10_000_000n,
+        memoText: memo || null,
+      });
+      const signed = suiIota.signMoveTransactionBytes({ txBytesBase64OrBuf: builtMove.txBytes, privKey32: privHex });
+      const bc = await (await fetch('/api/l1/broadcast', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chain: c, txBytesBase64: signed.txBytesBase64, serializedSignatureBase64: signed.serializedSignatureBase64, txid: signed.txDigest }),
+      })).json();
+      if (!bc.ok) throw new Error(bc.error || `${c} broadcast failed`);
+      return { ok: true, txid: bc.txid || signed.txDigest };
+    }
+
+    // 13. Kaspa (BIP-340 Schnorr)
+    if (c === 'KAS') {
+      if (!wallet.address || !privHex) throw new Error('Signer missing kas.address / privKeyHex');
+      const tp = await (await fetch(`/api/l1/tx-params?chain=KAS&address=${encodeURIComponent(wallet.address)}`, { cache: 'no-store' })).json();
+      if (!tp.ok || !Array.isArray(tp.utxos) || tp.utxos.length === 0) throw new Error(`No spendable KAS UTXOs on ${wallet.address}`);
+      const utxos = tp.utxos.map((u) => ({
+        txid: u.outpoint?.transactionId || u.txid,
+        vout: Number(u.outpoint?.index ?? u.vout ?? 0),
+        amountSompi: BigInt(u.utxoEntry?.amount ?? u.amountSompi ?? 0),
+        scriptPubKeyHex: u.utxoEntry?.scriptPublicKey?.scriptPublicKey || u.scriptPubKeyHex,
+      }));
+      const unsignedTx = kaspa.buildUnsignedKaspaTransfer({
+        utxos,
+        toAddress: toAddr,
+        amountSompi: amtBig,
+        changeAddress: wallet.address,
+        feeSompi: 5000n,
+        payloadText: memo || null,
+      });
+      const signed = kaspa.signKaspaTransferSingleKey({ unsignedTx, privKey32: client.hexToBytes(privHex) });
+      const bc = await (await fetch('/api/l1/broadcast', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chain: 'KAS', rpcBody: signed.rpcBody, txid: signed.txid }),
+      })).json();
+      if (!bc.ok) throw new Error(bc.error || 'Kaspa broadcast failed');
+      return { ok: true, txid: bc.txid || signed.txid };
+    }
+
+    // 14. Polkadot (SCALE Extrinsic Ed25519)
+    if (c === 'DOT') {
+      if (!wallet.address || !privHex) throw new Error('Signer missing dot.address / privKeyHex');
+      const tp = await (await fetch(`/api/l1/tx-params?chain=DOT&address=${encodeURIComponent(wallet.address)}`, { cache: 'no-store' })).json();
+      if (!tp.ok || !tp.genesisHash) throw new Error(tp.error || 'Failed to read Polkadot runtime params');
+      const indices = tp.metadataHex ? polkadot.resolvePolkadotMetadataV14(tp.metadataHex) : undefined;
+      const built = polkadot.buildPolkadotTransferExtrinsic({
+        signerPub32: client.hexToBytes(wallet.publicKeyHex || polkadot.derivePolkadotWalletFromPrivKey(client.hexToBytes(privHex)).pubKeyHex),
+        toAddress: toAddr,
+        amountPlanck: amtBig,
+        memoText: memo || null,
+        nonce: Number(tp.nonce || 0),
+        specVersion: Number(tp.specVersion || 1000000),
+        txVersion: Number(tp.transactionVersion || 1),
+        genesisHashHex: tp.genesisHash,
+        blockHashHex: tp.blockHash || tp.genesisHash,
+        ...(indices ? { callIndices: indices } : {}),
+      });
+      const signed = polkadot.signPolkadotExtrinsicSingleKey({ built, privKey32: client.hexToBytes(privHex) });
+      const bc = await (await fetch('/api/l1/broadcast', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chain: 'DOT', extrinsicHex: signed.extrinsicHex, txid: signed.txid }),
+      })).json();
+      if (!bc.ok) throw new Error(bc.error || 'Polkadot broadcast failed');
+      return { ok: true, txid: bc.txid || signed.txid };
+    }
+
+    // 15. XPR Network / Proton (Antelope EOSIO)
+    if (c === 'XPR') {
+      const acct = wallet.account || wallet.address;
+      if (!acct || !privHex) throw new Error('Signer missing xpr.account / privKeyHex');
+      const tp = await (await fetch(`/api/l1/tx-params?chain=XPR&address=${encodeURIComponent(acct)}`, { cache: 'no-store' })).json();
+      if (!tp.ok || !tp.chainId || !tp.headBlockId) throw new Error(tp.error || 'Failed to read Proton chain info');
+      const signed = proton.buildAndSignProtonTransfer({
+        fromAccount: acct,
+        toAccount: toAddr,
+        amountAtomic: amtBig,
+        memo: memo || '',
+        chainIdHex: tp.chainId,
+        headBlockIdHex: tp.headBlockId,
+        headBlockTimeIso: tp.headBlockTime,
+        privKey32: client.hexToBytes(privHex),
+      });
+      const bc = await (await fetch('/api/l1/broadcast', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chain: 'XPR', pushTransactionBody: signed.pushTransactionBody }),
+      })).json();
+      if (!bc.ok) throw new Error(bc.error || 'Proton broadcast failed');
+      return { ok: true, txid: bc.txid || signed.txid };
+    }
+
+    // 16. Monero (RingCT v2)
+    if (c === 'XMR') {
+      const enote = wallet.enote || (Array.isArray(wallet.enotes) ? wallet.enotes[0] : null);
+      if (!wallet.spendPrivHex || !wallet.viewPrivHex || !enote) {
+        throw new Error('Loaded signer JSON missing xmr spendPrivHex / viewPrivHex / enote');
+      }
+      const dec = await (await fetch('/api/l1/monero-decoys', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ globalIndex: enote.globalIndex, ringSize: 16 }),
+      })).json();
+      if (!dec.ok || !Array.isArray(dec.ring) || dec.ring.length !== 16) throw new Error(dec.error || 'Failed to gather 16 Monero decoys');
+      const feePico = monero.estimateMoneroFeePiconero(1, 2, {
+        feePerBytePiconero: BigInt(dec.feePerBytePiconero || '20000'),
+        quantizationMask: BigInt(dec.quantizationMask || '10000'),
+      });
+      const enoteAmt = BigInt(enote.amountPiconero);
+      const changeAmt = enoteAmt - amtBig - feePico;
+      if (changeAmt <= 0n) throw new Error(`Monero enote (${enoteAmt}) too small for deposit (${amtBig}) + fee (${feePico})`);
+      const signedXmr = monero.signSingleKeyMoneroRingCtTx({
+        inputs: [{ ...enote, amountPiconero: enoteAmt, ring: dec.ring }],
+        outputs: [
+          { address: toAddr, amountPiconero: amtBig, isChange: false },
+          { address: wallet.address, amountPiconero: changeAmt, isChange: true },
+        ],
+        feePiconero: feePico,
+        spendPrivKey: wallet.spendPrivHex,
+        viewPrivKey: wallet.viewPrivHex,
+        network: 'mainnet',
+      });
+      const bc = await (await fetch('/api/l1/monero-broadcast', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rawHex: signedXmr.rawHex, txid: signedXmr.txid }),
+      })).json();
+      if (!bc.ok) throw new Error(bc.reason || bc.status || bc.error || 'Monero broadcast rejected');
+      return { ok: true, txid: signedXmr.txid };
+    }
+
+    // 17. Canton Coin (CIP-0056 via configured participant)
+    if (c === 'CC') {
+      const senderParty = wallet.partyId || wallet.address;
+      if (!senderParty) throw new Error('Signer missing cc.partyId');
+      const commandPayload = canton.buildCantonTransferCommand({
+        senderParty,
+        receiverParty: toAddr,
+        amountAtomic: amtBig,
+        memoText: memo || '',
+      });
+      const bc = await (await fetch('/api/l1/broadcast', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chain: 'CC', commandPayload }),
+      })).json();
+      if (!bc.ok) throw new Error(bc.error || 'Canton participant not configured or rejected transfer');
+      return { ok: true, txid: bc.txid };
+    }
+
+    throw new Error(`Unsupported L1 transfer chain: ${c}`);
+  }
+
+  async function sweepRelayWalletToUser(relayCheckpoint, userRefundAddress = null) {
+    if (!relayCheckpoint || !Array.isArray(relayCheckpoint.legs)) throw new Error('Invalid relay checkpoint');
+    const stuckLeg = relayCheckpoint.legs[relayCheckpoint.currentLegIdx] || relayCheckpoint.legs[1] || relayCheckpoint.legs[0];
+    const stuckAsset = stuckLeg.inputAsset;
+    const stuckMeta = client.SUPERDEX_COMPLIANT_CATALOG[stuckAsset];
+    if (!stuckMeta) throw new Error(`Unknown relay asset: ${stuckAsset}`);
+    const relayW = deriveRelayWalletForChain(stuckMeta.chain);
+    if (!relayW?.address) throw new Error(`Cannot re-derive relay key for ${stuckMeta.chain}`);
+    const targetAddr = (userRefundAddress || signerAddressForChain(loadedLocalSigner, stuckMeta.chain) || '').trim();
+    if (!targetAddr || !client.isValidChainAddress(stuckMeta.chain, targetAddr)) {
+      throw new Error(`Provide a valid ${stuckMeta.chain} refund address to sweep funds from relay ${relayW.address}`);
+    }
+    const amt = BigInt(stuckLeg.amountInAtomic || '0');
+    if (amt <= 0n) throw new Error('Zero relay sweep amount');
+    const res = await signAndBroadcastChainTransfer({
+      chain: stuckMeta.chain,
+      asset: stuckAsset,
+      wallet: relayW,
+      toAddr: targetAddr,
+      amountAtomic: amt,
+      memo: `SDEX1:SWEEP:${relayCheckpoint.id}`,
+    });
+    removeActiveRelayCheckpoint(relayCheckpoint.id);
+    return { ...res, chain: stuckMeta.chain, asset: stuckAsset, from: relayW.address, to: targetAddr };
+  }
+
+  function renderRelayRecoveryAction(relayCheckpoint) {
+    if (!el.l1CheckoutReceipt || !el.l1CheckoutReceipt.parentElement) return;
+    let box = document.getElementById('l1-relay-recovery-box');
+    if (!box) {
+      box = document.createElement('div');
+      box.id = 'l1-relay-recovery-box';
+      box.style.cssText = 'margin-top:10px;padding:10px 12px;border-radius:10px;border:1px solid rgba(245,158,11,0.45);background:rgba(245,158,11,0.08);display:flex;flex-direction:column;gap:8px;';
+      el.l1CheckoutReceipt.insertAdjacentElement('afterend', box);
+    }
+    const stuckLeg = relayCheckpoint.legs?.[relayCheckpoint.currentLegIdx] || relayCheckpoint.legs?.[1] || relayCheckpoint.legs?.[0];
+    const stuckChain = client.SUPERDEX_COMPLIANT_CATALOG[stuckLeg?.inputAsset]?.chain || '';
+    const defaultRefund = signerAddressForChain(loadedLocalSigner, stuckChain) || '';
+    box.innerHTML = '';
+    const hdr = document.createElement('div');
+    hdr.style.cssText = 'font-size:12px;font-weight:600;color:#fbbf24;';
+    hdr.textContent = `Recovery Available: Sweep ${stuckLeg?.inputAsset || stuckChain} from intermediate relay wallet`;
+    const inp = document.createElement('input');
+    inp.type = 'text';
+    inp.placeholder = `Your ${stuckChain} receiving address...`;
+    inp.value = defaultRefund;
+    inp.style.cssText = 'width:100%;padding:7px 10px;border-radius:8px;border:1px solid rgba(255,255,255,0.16);background:rgba(0,0,0,0.28);color:inherit;font-family:monospace;font-size:12px;';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn btn-secondary';
+    btn.textContent = `Recover / Sweep ${stuckLeg?.inputAsset || stuckChain} Relay Funds`;
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      btn.textContent = 'Sweeping Relay Funds...';
+      try {
+        const sw = await sweepRelayWalletToUser(relayCheckpoint, inp.value.trim());
+        showToast(`Swept ${sw.asset} back to ${shortenAddr(sw.to, 8, 6)} (tx: ${String(sw.txid).slice(0, 14)}...)`);
+        el.l1CheckoutReceipt.textContent += `\nRecovery TX: ${sw.txid} -> ${sw.to}`;
+        box.remove();
+      } catch (err) {
+        showFeedback(el.swapFeedback, `Relay sweep failed: ${err.message}`, true);
+        btn.disabled = false;
+        btn.textContent = `Recover / Sweep ${stuckLeg?.inputAsset || stuckChain} Relay Funds`;
+      }
+    });
+    box.appendChild(hdr);
+    box.appendChild(inp);
+    box.appendChild(btn);
   }
 
   function startLivePassthroughPolling(checkout, inboundTxid = null) {
@@ -6603,7 +7324,11 @@
     const legs = Array.isArray(sq.legs) && sq.legs.length > 0 ? sq.legs : null;
     const isMultiLeg = Boolean(legs && legs.length >= 2);
     const pollableHops = isMultiLeg
-      ? legs.filter((l) => ['near_intents_1click', 'thorchain_maya', 'lifi_crosschain', 'skip_go', 'chainflip'].includes(l.venue))
+      ? legs.filter((l) => [
+          'near_intents_1click', 'thorchain_maya', 'maya_protocol',
+          'lifi_crosschain', 'relay_intents', 'rubic_crosschain',
+          'skip_go', 'chainflip', 'changenow_v2',
+        ].includes(l.venue))
       : [{
           hopIndex: 0,
           venue: sq.venue || '',
@@ -6613,6 +7338,8 @@
           fromChainId: sq.fromChainId || null,
           toChainId: sq.toChainId || null,
           bridgeTool: sq.bridgeTool || null,
+          relayRequestId: sq.relayRequestId || null,
+          rubicExchangeId: sq.rubicExchangeId || null,
         }];
     let currentHopCursor = 0;
     let currentTxid = inboundTxid;
@@ -6669,6 +7396,8 @@
         if (hop.toChainId || sq.toChainId) qs.set('toChain', String(hop.toChainId || sq.toChainId));
         if (hop.bridgeTool || sq.bridgeTool) qs.set('bridge', String(hop.bridgeTool || sq.bridgeTool));
         if (hop.venue === 'skip_go' && (hop.fromChainId || sq.fromChainId)) qs.set('chainId', String(hop.fromChainId || sq.fromChainId));
+        if (hop.venue === 'relay_intents' && (hop.relayRequestId || sq.relayRequestId)) qs.set('requestId', String(hop.relayRequestId || sq.relayRequestId));
+        if ((hop.venue === 'changenow_v2' || hop.venue === 'rubic_crosschain') && (hop.rubicExchangeId || sq.rubicExchangeId)) qs.set('exchangeId', String(hop.rubicExchangeId || sq.rubicExchangeId));
         const r = await fetch(`/api/federation/passthrough-status?${qs.toString()}`, { cache: 'no-store' });
         if (!r.ok) return;
         const st = await r.json();
@@ -7004,6 +7733,53 @@
       showFeedback(
         el.swapFeedback,
         `Automated ${legs.length}-hop route verified (${routeDisp}). Click Sign & Broadcast to execute all hops automatically to ${shortenAddr(destAddr, 8, 6)}.`
+      );
+      return;
+    }
+
+    // Branch B3: Validator-Verified Bonded Solver Inbound (`rfq_bonded_inbound`, e.g., HBAR/VET/XPR/XDC/NIGHT/CC)
+    if (executionMode === 'rfq_bonded_inbound') {
+      const depositAddr = String(quote.solverQuote.depositAddress || '').trim();
+      const inboundMemo = String(quote.solverQuote.depositMemo || `SDEX1:IN:${quote.solverQuote.quoteId}`).trim();
+      if (!depositAddr || !client.isValidChainAddress(fromMeta.chain, depositAddr)) {
+        el.l1CheckoutStatusPill.textContent = 'Invalid Bonded Inbound';
+        showFeedback(el.swapFeedback, `Bonded solver quote missing valid ${fromMeta.chain} inbound deposit address.`, true);
+        return;
+      }
+      el.l1CheckoutDestLabel.textContent = `${fromMeta.chain} BONDED SOLVER INBOUND ADDRESS (${quote.solverQuote.solverId})`;
+      el.l1CheckoutAddress.textContent = depositAddr;
+      el.l1CheckoutMemoBox.classList.remove('hidden');
+      if (el.l1CheckoutMemoLabel) el.l1CheckoutMemoLabel.textContent = 'BONDED INBOUND MEMO (REQUIRED)';
+      el.l1CheckoutMemo.textContent = inboundMemo;
+      el.l1CheckoutStatusPill.textContent = 'Ready (Bonded Solver Inbound)';
+      const uriInfo = client.buildL1DepositUri({
+        chain: fromMeta.chain,
+        vaultAddress: depositAddr,
+        amountDecimal: amountDecimal || '0',
+        memo: inboundMemo,
+        assetConfig: fromMeta,
+      });
+      el.l1CheckoutUriLink.href = uriInfo.uri;
+      activeLiveCheckout = {
+        quote,
+        solverQuote: quote.solverQuote,
+        executionMode: 'rfq_bonded_inbound',
+        minOutAtomic: minOutStr,
+        fromMeta,
+        toMeta,
+        destAddr,
+        depositAddr,
+        allocatedMinor: null,
+        memo: inboundMemo,
+        uri: uriInfo.uri,
+        wantActivateXah,
+        amountDecimal,
+      };
+      renderLiveCheckoutQr();
+      syncCheckoutQuoteLockUi(activeLiveCheckout);
+      showFeedback(
+        el.swapFeedback,
+        `Validator-bonded solver ${quote.solverQuote.solverId} quote verified. Click Sign & Broadcast to lock solver bond, transfer ${amountDecimal} ${tickerOf(quote.fromAsset)}, and settle on L1.`
       );
       return;
     }
@@ -7692,35 +8468,43 @@
         return;
       }
 
-      // A3. Cross-Chain Contract/IBC Execution (LI.FI EVM/SOL & Skip Go Cosmos IBC — 1-Hop OR Chained Multi-Hop)
-      if (execMode === 'passthrough_upstream' && String(ck.solverQuote?.venue || '').startsWith('lifi_crosschain') && ck.solverQuote?.lifiTransactionRequest) {
+      // A3. Cross-Chain Contract/IBC Execution (LI.FI / Rubic / Relay EVM/SOL & Skip Go Cosmos IBC — 1-Hop OR Chained Multi-Hop)
+      if (
+        execMode === 'passthrough_upstream' &&
+        (String(ck.solverQuote?.venue || '').startsWith('lifi_crosschain') ||
+          String(ck.solverQuote?.venue || '').startsWith('rubic_crosschain') ||
+          String(ck.solverQuote?.venue || '').startsWith('relay_intents')) &&
+        ck.solverQuote?.lifiTransactionRequest
+      ) {
         const tr = ck.solverQuote.lifiTransactionRequest;
-        if (['ETH', 'AVAX', 'FLR'].includes(ck.fromMeta.chain)) {
+        if (['ETH', 'AVAX', 'FLR', 'XDC', 'HBAR'].includes(ck.fromMeta.chain)) {
           const chainId = Number(tr.chainId || ck.solverQuote.fromChainId || evm.EVM_CHAIN_IDS[ck.fromMeta.chain] || 1);
           const isErc20 = Boolean(ck.fromMeta.tokenContract);
-          const evmLocal = loadedLocalSigner?.eth || loadedLocalSigner?.ETH || loadedLocalSigner?.[ck.fromMeta.chain.toLowerCase()];
+          const evmLocal = getSignerWalletForChain(ck.fromMeta.chain);
           const useMetaMask = Boolean(window.ethereum && typeof window.ethereum.request === 'function' && !evmLocal?.privKeyHex && !evmLocal?.secretKeyHex);
           const senderAddr = useMetaMask ? (await window.ethereum.request({ method: 'eth_requestAccounts' }))?.[0] : evmLocal?.address;
           if (!senderAddr) throw new Error(`Connect EVM wallet or load local signer JSON for ${ck.fromMeta.chain}`);
+          const normSender = String(senderAddr).replace(/^xdc/i, '0x');
           const accQs = new URLSearchParams({
             chainId: String(chainId),
-            address: senderAddr,
+            address: normSender,
             ...(isErc20 ? { token: ck.fromMeta.tokenContract } : {}),
             ...(isErc20 && ck.solverQuote.approvalAddress ? { spender: ck.solverQuote.approvalAddress } : {}),
           });
           const acc = await (await fetch(`/api/l1/evm-account?${accQs.toString()}`, { cache: 'no-store' })).json();
           if (!acc.ok) throw new Error(acc.error || 'Failed to read EVM account state');
+          const useLegacy = chainId === 50 || chainId === 295;
           let txHash;
           if (useMetaMask) {
             if (isErc20 && ck.solverQuote.approvalAddress && BigInt(acc.allowanceAtomic || '0') < ck.quote.amtIn) {
               await window.ethereum.request({
                 method: 'eth_sendTransaction',
-                params: [{ from: senderAddr, to: ck.fromMeta.tokenContract, data: evm.encodeErc20Approve(ck.solverQuote.approvalAddress, ck.quote.amtIn) }],
+                params: [{ from: normSender, to: ck.fromMeta.tokenContract, data: evm.encodeErc20Approve(ck.solverQuote.approvalAddress, ck.quote.amtIn) }],
               });
             }
             txHash = await window.ethereum.request({
               method: 'eth_sendTransaction',
-              params: [{ from: senderAddr, to: tr.to, data: tr.data, value: `0x${BigInt(tr.value || '0').toString(16)}` }],
+              params: [{ from: normSender, to: tr.to, data: tr.data, value: `0x${BigInt(tr.value || '0').toString(16)}` }],
             });
           } else {
             const privHex = evmLocal.privKeyHex || evmLocal.secretKeyHex || evmLocal.privKey32;
@@ -7729,28 +8513,31 @@
               const appr = evm.signEvmTransaction({
                 chainId, nonce, to: ck.fromMeta.tokenContract, value: 0n,
                 data: evm.encodeErc20Approve(ck.solverQuote.approvalAddress, ck.quote.amtIn), gasLimit: 75000n,
-                maxFeePerGas: BigInt(acc.maxFeePerGasWei), maxPriorityFeePerGas: BigInt(acc.maxPriorityFeePerGasWei), privKey32: privHex,
+                ...(useLegacy ? { type: 0, gasPrice: BigInt(acc.gasPriceWei) } : { type: 2, maxFeePerGas: BigInt(acc.maxFeePerGasWei), maxPriorityFeePerGas: BigInt(acc.maxPriorityFeePerGasWei) }),
+                privKey32: privHex,
               });
               await fetch('/api/l1/evm-broadcast', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chainId, rawTxHex: appr.rawHex }) });
               nonce += 1n;
             }
             const signed = evm.signEvmTransaction({
               chainId, nonce, to: tr.to, value: BigInt(tr.value || '0'), data: tr.data,
-              gasLimit: BigInt(tr.gasLimit || '450000'), maxFeePerGas: BigInt(acc.maxFeePerGasWei), maxPriorityFeePerGas: BigInt(acc.maxPriorityFeePerGasWei), privKey32: privHex,
+              gasLimit: BigInt(tr.gasLimit || '450000'),
+              ...(useLegacy ? { type: 0, gasPrice: BigInt(acc.gasPriceWei) } : { type: 2, maxFeePerGas: BigInt(acc.maxFeePerGasWei), maxPriorityFeePerGas: BigInt(acc.maxPriorityFeePerGasWei) }),
+              privKey32: privHex,
             });
             const bc = await (await fetch('/api/l1/evm-broadcast', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chainId, rawTxHex: signed.rawHex }) })).json();
-            if (!bc.ok) throw new Error(bc.error || 'LI.FI EVM broadcast failed');
+            if (!bc.ok) throw new Error(bc.error || `${ck.solverQuote.venue} EVM broadcast failed`);
             txHash = bc.txHash;
           }
-          el.l1CheckoutStatusPill.textContent = 'Bridging via LI.FI...';
-          showToast(`LI.FI cross-chain tx submitted: ${String(txHash).slice(0, 14)}...`);
+          el.l1CheckoutStatusPill.textContent = `Bridging via ${ck.solverQuote.venue}...`;
+          showToast(`Cross-chain EVM tx submitted: ${String(txHash).slice(0, 14)}...`);
           startLivePassthroughPolling(ck, txHash);
           return;
         }
         if (ck.fromMeta.chain === 'SOL' && tr.data) {
-          const solW = loadedLocalSigner?.sol || loadedLocalSigner?.SOL;
+          const solW = getSignerWalletForChain('SOL');
           if (!solW?.address || !(solW.privKeyHex || solW.secretKeyHex || solW.privKey32)) {
-            throw new Error('Load local signer JSON with sol.address & sol.secretKeyHex for LI.FI Solana swaps');
+            throw new Error('Load local signer JSON with sol.address & sol.secretKeyHex for Solana bridge swaps');
           }
           const signed = txCodecs.signSolanaWireTransaction({
             wireBase64: tr.data,
@@ -7762,9 +8549,9 @@
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ signedTxBase64: signed.signedBase64 }),
           })).json();
-          if (!bc.ok) throw new Error(bc.error || 'LI.FI Solana broadcast failed');
-          el.l1CheckoutStatusPill.textContent = 'Bridging via LI.FI...';
-          showToast(`LI.FI Solana cross-chain tx broadcast: ${bc.txHash.slice(0, 14)}...`);
+          if (!bc.ok) throw new Error(bc.error || 'Solana cross-chain broadcast failed');
+          el.l1CheckoutStatusPill.textContent = `Bridging via ${ck.solverQuote.venue}...`;
+          showToast(`Solana cross-chain tx broadcast: ${bc.txHash.slice(0, 14)}...`);
           startLivePassthroughPolling(ck, bc.txHash);
           return;
         }
@@ -7811,7 +8598,7 @@
         return;
       }
 
-      // A4. Automated Multi-Step Relay Execution (Active Multi-Hop & Composite Passthrough + Federated Solver)
+      // A4. Automated Multi-Step Relay Execution (Forward Composite, Reverse Composite, Solver-to-Solver & Active Multi-Hop)
       if (execMode === 'multihop_auto_relay') {
         const legs = Array.isArray(ck.solverQuote?.legs) ? ck.solverQuote.legs : [];
         if (legs.length < 2) throw new Error('Invalid multi-hop relay legs; refresh quote');
@@ -7821,9 +8608,29 @@
         if (!relayW?.address) {
           throw new Error(`Unable to derive non-custodial relay wallet for intermediate chain ${hop0OutMeta?.chain}`);
         }
+        const relayAddressesByChain = {};
+        for (const [k, w] of Object.entries(ck.relayWallets || {})) {
+          if (w?.address) relayAddressesByChain[k] = w.address;
+        }
+        relayAddressesByChain[hop0OutMeta.chain] = relayW.address;
+        const relayCheckpoint = {
+          id: `rel_${Date.now().toString(36)}_${Math.random().toString(16).slice(2, 8)}`,
+          route: ck.solverQuote.route || [],
+          legs,
+          currentLegIdx: 0,
+          relayAddressesByChain,
+          destAddr: ck.destAddr,
+          minFinalOutAtomic: ck.minOutAtomic || ck.solverQuote.guaranteedOutAtomic || '1',
+          createdAtMs: Date.now(),
+          status: 'hop_0_pending',
+          lastError: null,
+        };
+        saveActiveRelayCheckpoint(relayCheckpoint);
+
         el.l1CheckoutStatusPill.textContent = `Executing Hop 1/${legs.length}...`;
         const logLines = [
           `Mode       : Automated ${legs.length}-Hop Non-Custodial Relay`,
+          `Relay ID   : ${relayCheckpoint.id}`,
           `Route      : ${(ck.solverQuote.route || []).join(' -> ')}`,
           `Relay Addr : ${hop0OutMeta.chain} ${relayW.address}${relayW.ephemeral ? ' (deterministic in-RAM key)' : ''}`,
           `Final Dest : ${ck.destAddr}`,
@@ -7837,6 +8644,10 @@
         const executeRelayDownstream = async (legIdx, arrivedAmtAtomic) => {
           const curLeg = legs[legIdx];
           if (!curLeg) return;
+          relayCheckpoint.currentLegIdx = legIdx;
+          relayCheckpoint.status = `hop_${legIdx}_executing`;
+          saveActiveRelayCheckpoint(relayCheckpoint);
+
           const isFinal = legIdx === legs.length - 1;
           const curInMeta = client.SUPERDEX_COMPLIANT_CATALOG[curLeg.inputAsset];
           const curOutMeta = client.SUPERDEX_COMPLIANT_CATALOG[curLeg.outputAsset];
@@ -7849,152 +8660,350 @@
           logLines.push(`Hop ${legIdx + 1}/${legs.length}    : Signing ${curLeg.inputAsset} -> ${curLeg.outputAsset} (${curLeg.venue})...`);
           flushLog();
 
-          if (curLeg.venue === 'rfq_vault') {
-            const vaultAddr = engineState.vaultAddresses[curInMeta.chain];
-            if (!vaultAddr) throw new Error(`No ${curInMeta.chain} threshold vault configured for final solver hop`);
-            const subSq = curLeg.solverQuote;
-            const minOutFinal = (BigInt(subSq?.guaranteedOutAtomic || curLeg.guaranteedOutAtomic || '1') * BigInt(10000 - slippageBps)) / 10000n;
-            const rfqMemo = client.buildSwapMemo({
-              outputAsset: curLeg.outputAsset,
-              destChain: curOutMeta.chain,
-              destAddr: ck.destAddr,
-              minOutAtomic: (minOutFinal > 0n ? minOutFinal : 1n).toString(),
-              activateXahAccount: Boolean(ck.wantActivateXah && curLeg.outputAsset === 'EVR'),
-            });
-            if (curInMeta.chain === 'XRP' || curInMeta.chain === 'XAH') {
-              const isXah = curInMeta.chain === 'XAH';
-              const acc = await (await fetch(`${isXah ? '/api/l1/xahau-account' : '/api/l1/xrpl-account'}?address=${encodeURIComponent(curWallet.address)}`, { cache: 'no-store' })).json();
-              if (!acc.ok || !acc.exists) throw new Error(`Intermediate ${curInMeta.chain} relay account not funded`);
-              const payTx = txCodecs.buildXrplPayment({
-                account: curWallet.address,
-                destination: vaultAddr,
-                amount: legAmt.toString(),
-                feeDrops: String(acc.recommendedFeeDrops || (isXah ? '1500' : '25')),
-                sequence: Number(acc.sequence),
-                memoText: rfqMemo,
-                ...(isXah ? { networkId: 21337 } : {}),
+          try {
+            // Downstream Federated Solver Leg (BOTH rfq_vault AND rfq_bonded_inbound across ALL 27 pivot chains!)
+            if (curLeg.venue === 'rfq_vault' || curLeg.venue === 'rfq_bonded_inbound') {
+              const isBonded = curLeg.venue === 'rfq_bonded_inbound';
+              let subSq = curLeg.solverQuote || null;
+              // Auto-requote if sub-quote expired while waiting for Hop 1 confirmation
+              if (!subSq || Number(subSq.expiresAtMs || 0) <= Date.now() + 5000) {
+                logLines.push(`Hop ${legIdx + 1} Note : Sub-quote expired after Hop 1; auto-requoting solver...`);
+                flushLog();
+                for (let attempt = 1; attempt <= 3; attempt++) {
+                  const rq = await (await fetch('/api/federation/quote', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      inputAsset: curLeg.inputAsset,
+                      outputAsset: curLeg.outputAsset,
+                      amountInAtomic: legAmt.toString(),
+                      activateXahAccount: Boolean(ck.wantActivateXah && curLeg.outputAsset === 'EVR'),
+                      slippageBps,
+                      timeoutMs: 4500,
+                    }),
+                  })).json().catch(() => null);
+                  if (rq?.ok && rq.bestSolverQuote) {
+                    const reqMin = (BigInt(curLeg.guaranteedOutAtomic || '1') * BigInt(10000 - slippageBps)) / 10000n;
+                    if (BigInt(rq.bestSolverQuote.guaranteedOutAtomic) >= reqMin) {
+                      subSq = rq.bestSolverQuote;
+                      break;
+                    }
+                  }
+                }
+              }
+              const minOutFinal = (BigInt(subSq?.guaranteedOutAtomic || curLeg.guaranteedOutAtomic || '1') * BigInt(10000 - slippageBps)) / 10000n;
+              let targetAddr;
+              let txMemo;
+              let openedIntentId = null;
+
+              if (isBonded || subSq?.executionMode === 'rfq_bonded_inbound') {
+                if (!liveClient) throw new Error('Live BFT cluster connection required for bonded solver leg');
+                if (!subSq?.depositAddress) throw new Error('Bonded solver sub-quote missing inbound depositAddress');
+                traderNonce += 1;
+                const openRes = await liveClient.submitSignedAction({
+                  action: 'open_bonded_inbound_rfq',
+                  trader: traderIdentity.traderId,
+                  nonce: traderNonce,
+                  inputAsset: curLeg.inputAsset,
+                  outputAsset: curLeg.outputAsset,
+                  amountIn: legAmt.toString(),
+                  minAmountOut: (minOutFinal > 0n ? minOutFinal : 1n).toString(),
+                  solverQuote: subSq,
+                  destAddr: nextDest,
+                  refundAddr: curWallet.address,
+                }, traderIdentity.secretKeyHex);
+                const openEv = (openRes?.accepted?.[0]?.response?.outputs || []).find((o) => o && o.type === 'rfq_bonded_inbound_opened');
+                openedIntentId = openEv?.intentId || null;
+                targetAddr = subSq.depositAddress;
+                txMemo = subSq.depositMemo || `SDEX1:IN:${subSq.quoteId}`;
+              } else {
+                targetAddr = engineState.vaultAddresses[curInMeta.chain];
+                if (!targetAddr) throw new Error(`No ${curInMeta.chain} threshold vault configured for solver hop`);
+                txMemo = client.buildSwapMemo({
+                  outputAsset: curLeg.outputAsset,
+                  destChain: curOutMeta.chain,
+                  destAddr: nextDest,
+                  minOutAtomic: (minOutFinal > 0n ? minOutFinal : 1n).toString(),
+                  activateXahAccount: Boolean(ck.wantActivateXah && curLeg.outputAsset === 'EVR'),
+                });
+              }
+
+              const sent = await signAndBroadcastChainTransfer({
+                chain: curInMeta.chain,
+                asset: curLeg.inputAsset,
+                wallet: curWallet,
+                toAddr: targetAddr,
+                amountAtomic: legAmt,
+                memo: txMemo,
               });
-              const signed = txCodecs.signXrplSingleSigAny(payTx, curWallet.seed);
-              const bc = await (await fetch(isXah ? '/api/l1/xahau-broadcast' : '/api/l1/xrpl-broadcast', {
-                method: 'POST', headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ txBlobHex: signed.txBlobHex, txHash: signed.txHash }),
-              })).json();
-              if (!bc.ok) throw new Error(bc.error || 'Relay RFQ vault deposit failed');
-              logLines.push(`Hop ${legIdx + 1} TX   : ${bc.txHash} -> Vault ${shortenAddr(vaultAddr, 8, 6)}`);
+              if (openedIntentId && liveClient) {
+                traderNonce += 1;
+                await liveClient.submitSignedAction({
+                  action: 'claim_rfq_inbound',
+                  trader: traderIdentity.traderId,
+                  nonce: traderNonce,
+                  intentId: openedIntentId,
+                  txid: sent.txid,
+                }, traderIdentity.secretKeyHex).catch(() => {});
+              }
+              logLines.push(`Hop ${legIdx + 1} TX   : ${sent.txid} -> ${shortenAddr(targetAddr, 8, 6)} (${curInMeta.chain})`);
               flushLog();
-              startLiveRfqPolling(ck, bc.txHash);
+              relayCheckpoint.status = 'settled_submitted';
+              removeActiveRelayCheckpoint(relayCheckpoint.id);
+              startLiveRfqPolling(ck, sent.txid);
               return;
             }
-            if (curInMeta.chain === 'XLM') {
-              const acc = await (await fetch(`/api/l1/stellar-account?address=${encodeURIComponent(curWallet.address)}`, { cache: 'no-store' })).json();
-              if (!acc.ok || !acc.exists) throw new Error('Intermediate Stellar relay account not funded');
-              const txBody = txCodecs.buildStellarPaymentTx({
-                source: curWallet.address,
-                destination: vaultAddr,
-                amountStroops: legAmt,
-                feeStroops: 200,
-                sequence: BigInt(acc.nextSequence || (BigInt(acc.sequence || '0') + 1n)),
-                memoText: rfqMemo.slice(0, 28),
-              });
-              const sig = txCodecs.signStellarTx(txBody, client.hexToBytes(curWallet.privKeyHex));
-              const env = txCodecs.attachStellarSignatures(txBody, [sig]);
-              const bc = await (await fetch('/api/l1/stellar-broadcast', {
-                method: 'POST', headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ envelopeBase64: env.toString('base64') }),
-              })).json();
-              if (!bc.ok) throw new Error(bc.error || 'Relay Stellar vault deposit failed');
-              logLines.push(`Hop ${legIdx + 1} TX   : ${bc.txHash} -> Vault ${shortenAddr(vaultAddr, 8, 6)}`);
-              flushLog();
-              startLiveRfqPolling(ck, bc.txHash);
-              return;
+
+            // Fresh live quote for downstream DEX / cross-chain bridge leg (auto-requote up to 3 attempts within slippage)
+            let sq = null;
+            let lastReason = 'downstream_quote_failed';
+            const expectedFloor = (BigInt(curLeg.guaranteedOutAtomic || '1') * BigInt(10000 - slippageBps * 2)) / 10000n;
+            for (let attempt = 1; attempt <= 3; attempt++) {
+              const qRes = await (await fetch('/api/federation/quote', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  inputAsset: curLeg.inputAsset,
+                  outputAsset: curLeg.outputAsset,
+                  amountInAtomic: legAmt.toString(),
+                  slippageBps,
+                  dry: false,
+                  destAddr: nextDest,
+                  refundAddr: curWallet.address,
+                  preferredExecutionMode: 'passthrough_upstream',
+                  timeoutMs: 7500,
+                }),
+              })).json().catch(() => null);
+              if (qRes?.ok && qRes.bestSolverQuote) {
+                const gotOut = BigInt(qRes.bestSolverQuote.guaranteedOutAtomic || '0');
+                if (gotOut >= expectedFloor || attempt === 3) {
+                  sq = qRes.bestSolverQuote;
+                  break;
+                }
+                lastReason = `slippage_exceeded:${gotOut}<${expectedFloor}`;
+              } else {
+                lastReason = qRes?.reason || lastReason;
+              }
             }
-            logLines.push(`Hop ${legIdx + 1} Info : Vault deposit ready (${curInMeta.chain} ${legAmt} -> ${vaultAddr} | memo=${rfqMemo})`);
-            flushLog();
-            return;
-          }
+            if (!sq) throw new Error(`Downstream hop ${legIdx + 1} quote failed (${lastReason})`);
 
-          // Fresh live quote for downstream DEX/bridge leg
-          const qRes = await (await fetch('/api/federation/quote', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              inputAsset: curLeg.inputAsset,
-              outputAsset: curLeg.outputAsset,
-              amountInAtomic: legAmt.toString(),
-              slippageBps,
-              dry: false,
-              destAddr: nextDest,
-              refundAddr: curWallet.address,
-              preferredExecutionMode: 'passthrough_upstream',
-              timeoutMs: 7000,
-            }),
-          })).json();
-          const sq = qRes?.bestSolverQuote;
-          if (!qRes?.ok || !sq) throw new Error(qRes?.reason || `Downstream hop ${legIdx + 1} quote failed`);
+            let hopTxid = null;
+            if (curLeg.venue === 'evm_dex_aggregator' && sq.dexQuote) {
+              const chainId = Number(sq.chainId || 1);
+              const built = await (await fetch('/api/l1/evm-build-dex-tx', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  provider: sq.dexQuote.provider,
+                  chainId,
+                  senderAddress: curWallet.address,
+                  recipientAddress: nextDest,
+                  slippageBps,
+                  amountInAtomic: legAmt.toString(),
+                  nativeValueWei: curInMeta.tokenContract ? '0' : legAmt.toString(),
+                  dexQuote: sq.dexQuote,
+                }),
+              })).json();
+              if (!built.ok) throw new Error(built.error || 'Downstream EVM DEX build failed');
+              const acc = await (await fetch(`/api/l1/evm-account?chainId=${chainId}&address=${encodeURIComponent(curWallet.address)}`, { cache: 'no-store' })).json();
+              if (!acc.ok) throw new Error('Downstream EVM account read failed');
+              const signed = evm.signEvmTransaction({
+                chainId, nonce: BigInt(acc.nonce || '0'), to: built.to, value: BigInt(built.value || '0'),
+                data: built.data, gasLimit: BigInt(built.gasLimit || '350000'),
+                maxFeePerGas: BigInt(acc.maxFeePerGasWei), maxPriorityFeePerGas: BigInt(acc.maxPriorityFeePerGasWei),
+                privKey32: curWallet.privKeyHex,
+              });
+              const bc = await (await fetch('/api/l1/evm-broadcast', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ chainId, rawTxHex: signed.rawHex }),
+              })).json();
+              if (!bc.ok) throw new Error(bc.error || 'Downstream EVM DEX broadcast failed');
+              hopTxid = bc.txHash;
+            } else if (curLeg.venue === 'solana_jupiter' && sq.jupiterQuote) {
+              const txJson = await (await fetch('/api/l1/jupiter-swap-tx', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ quoteResponse: sq.jupiterQuote, userPublicKey: curWallet.address }),
+              })).json();
+              if (!txJson.ok || !txJson.swapTransaction) throw new Error(txJson.error || 'Downstream Jupiter tx failed');
+              const signedSol = txCodecs.signSolanaWireTransaction({
+                wireBase64: txJson.swapTransaction,
+                signerPriv32: client.hexToBytes(curWallet.secretKeyHex || curWallet.privKeyHex),
+                requireFeePayer: true,
+              });
+              const bc = await (await fetch('/api/l1/solana-broadcast', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ signedTxBase64: signedSol.signedBase64 || signedSol.wireBase64 }),
+              })).json();
+              if (!bc.ok) throw new Error(bc.error || 'Downstream Solana broadcast failed');
+              hopTxid = bc.txHash;
+            } else if (curLeg.venue === 'cardano_minswap' && sq.minswapEstimate) {
+              const built = await (await fetch('/api/l1/cardano-swap-tx', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ estimate: sq.minswapEstimate, senderAddress: curWallet.address, slippageBps }),
+              })).json();
+              if (!built.ok || !built.cbor) throw new Error(built.error || 'Downstream Minswap build failed');
+              const signed = cardano.signUnsignedCardanoTxCbor({ unsignedTxHexOrBuf: built.cbor, privKey32: curWallet.privKeyHex });
+              const bc = await (await fetch('/api/l1/cardano-broadcast', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ signedTxHex: signed.rawHex, txHash: signed.txid }),
+              })).json();
+              if (!bc.ok) throw new Error(bc.error || 'Downstream Cardano broadcast failed');
+              hopTxid = bc.txHash || signed.txid;
+            } else if (curLeg.venue === 'algorand_vestige' && sq.vestigeQuote) {
+              const built = await (await fetch('/api/l1/algorand-swap-tx', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ vestigeQuote: sq.vestigeQuote, senderAddress: curWallet.address, slippageBps }),
+              })).json();
+              if (!built.ok || !Array.isArray(built.txns)) throw new Error(built.error || 'Downstream Vestige build failed');
+              const signed = algorand.signAlgorandAtomicTxGroup({ txns: built.txns, privKey32: curWallet.privKeyHex, signerAddress: curWallet.address });
+              const bc = await (await fetch('/api/l1/algorand-broadcast', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ signedGroupBase64: signed.signedGroupBase64 }),
+              })).json();
+              if (!bc.ok) throw new Error(bc.error || 'Downstream Algorand broadcast failed');
+              hopTxid = bc.txHash;
+            } else if (sq.lifiTransactionRequest && ['ETH', 'AVAX', 'FLR', 'XDC', 'HBAR'].includes(curInMeta.chain)) {
+              const tr = sq.lifiTransactionRequest;
+              const cid = Number(tr.chainId || evm.EVM_CHAIN_IDS[curInMeta.chain] || 1);
+              const acc = await (await fetch(`/api/l1/evm-account?chainId=${cid}&address=${encodeURIComponent(curWallet.address.replace(/^xdc/i, '0x'))}`, { cache: 'no-store' })).json();
+              const useLegacy = cid === 50 || cid === 295;
+              const signed = evm.signEvmTransaction({
+                chainId: cid, nonce: BigInt(acc.nonce || '0'), to: tr.to, value: BigInt(tr.value || '0'),
+                data: tr.data, gasLimit: BigInt(tr.gasLimit || '450000'),
+                ...(useLegacy ? { type: 0, gasPrice: BigInt(acc.gasPriceWei) } : { type: 2, maxFeePerGas: BigInt(acc.maxFeePerGasWei), maxPriorityFeePerGas: BigInt(acc.maxPriorityFeePerGasWei) }),
+                privKey32: curWallet.privKeyHex,
+              });
+              const bc = await (await fetch('/api/l1/evm-broadcast', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ chainId: cid, rawTxHex: signed.rawHex }),
+              })).json();
+              if (!bc.ok) throw new Error(bc.error || 'Downstream bridge EVM broadcast failed');
+              hopTxid = bc.txHash;
+            } else if (sq.depositAddress) {
+              const isNumTag = /^\d+$/.test(String(sq.depositMemo || '').trim());
+              const sent = await signAndBroadcastChainTransfer({
+                chain: curInMeta.chain,
+                asset: curLeg.inputAsset,
+                wallet: curWallet,
+                toAddr: sq.depositAddress,
+                amountAtomic: legAmt,
+                memo: sq.depositMemo || '',
+                isNumericTag: isNumTag,
+              });
+              hopTxid = sent.txid;
+              if (sq.venue === 'near_intents_1click') {
+                await fetch('/api/federation/passthrough-notify', {
+                  method: 'POST', headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ venue: 'near_intents_1click', txHash: hopTxid, depositAddress: sq.depositAddress }),
+                }).catch(() => {});
+              }
+            } else {
+              throw new Error(`No executable payload returned for downstream venue ${sq.venue}`);
+            }
 
-          if (curLeg.venue === 'evm_dex_aggregator' && sq.dexQuote) {
-            const chainId = Number(sq.chainId || 1);
-            const built = await (await fetch('/api/l1/evm-build-dex-tx', {
-              method: 'POST', headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                provider: sq.dexQuote.provider,
-                chainId,
-                senderAddress: curWallet.address,
-                recipientAddress: nextDest,
-                slippageBps,
-                amountInAtomic: legAmt.toString(),
-                nativeValueWei: curInMeta.tokenContract ? '0' : legAmt.toString(),
-                dexQuote: sq.dexQuote,
-              }),
-            })).json();
-            if (!built.ok) throw new Error(built.error || 'Downstream EVM DEX build failed');
-            const acc = await (await fetch(`/api/l1/evm-account?chainId=${chainId}&address=${encodeURIComponent(curWallet.address)}`, { cache: 'no-store' })).json();
-            if (!acc.ok) throw new Error('Downstream EVM account read failed');
-            const signed = evm.signEvmTransaction({
-              chainId, nonce: BigInt(acc.nonce || '0'), to: built.to, value: BigInt(built.value || '0'),
-              data: built.data, gasLimit: BigInt(built.gasLimit || '350000'),
-              maxFeePerGas: BigInt(acc.maxFeePerGasWei), maxPriorityFeePerGas: BigInt(acc.maxPriorityFeePerGasWei),
-              privKey32: curWallet.privKeyHex,
-            });
-            const bc = await (await fetch('/api/l1/evm-broadcast', {
-              method: 'POST', headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ chainId, rawTxHex: signed.rawHex }),
-            })).json();
-            if (!bc.ok) throw new Error(bc.error || 'Downstream EVM DEX broadcast failed');
-            logLines.push(`Hop ${legIdx + 1} TX   : ${bc.txHash} (Settled -> ${shortenAddr(nextDest, 8, 6)})`);
+            logLines.push(`Hop ${legIdx + 1} TX   : ${hopTxid} (${sq.venue} -> ${shortenAddr(nextDest, 8, 6)})`);
             el.l1CheckoutStatusPill.textContent = isFinal ? 'Settled Multi-Hop' : `Hop ${legIdx + 1} Submitted`;
             flushLog();
-            if (isFinal) showToast(`Auto ${legs.length}-hop swap SETTLED to ${shortenAddr(ck.destAddr, 8, 6)}!`);
-            return;
-          }
-
-          if (curLeg.venue === 'solana_jupiter' && sq.jupiterQuote) {
-            const txJson = await (await fetch('/api/l1/jupiter-swap-tx', {
-              method: 'POST', headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ quoteResponse: sq.jupiterQuote, userPublicKey: curWallet.address }),
-            })).json();
-            if (!txJson.ok || !txJson.swapTransaction) throw new Error(txJson.error || 'Downstream Jupiter tx failed');
-            const signedSol = txCodecs.signSolanaWireTransaction({
-              wireBase64: txJson.swapTransaction,
-              signerPriv32: client.hexToBytes(curWallet.secretKeyHex || curWallet.privKeyHex),
-              requireFeePayer: true,
-            });
-            const bc = await (await fetch('/api/l1/solana-broadcast', {
-              method: 'POST', headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ signedTxBase64: signedSol.signedBase64 || signedSol.wireBase64 }),
-            })).json();
-            if (!bc.ok) throw new Error(bc.error || 'Downstream Solana broadcast failed');
-            logLines.push(`Hop ${legIdx + 1} TX   : ${bc.txHash}`);
-            el.l1CheckoutStatusPill.textContent = isFinal ? 'Settled Multi-Hop' : `Hop ${legIdx + 1} Submitted`;
+            if (isFinal) {
+              removeActiveRelayCheckpoint(relayCheckpoint.id);
+              showToast(`Auto ${legs.length}-hop swap SETTLED to ${shortenAddr(ck.destAddr, 8, 6)}!`);
+            } else {
+              await executeRelayDownstream(legIdx + 1, legs[legIdx + 1]?.amountInAtomic);
+            }
+          } catch (downErr) {
+            relayCheckpoint.status = 'failed_recoverable';
+            relayCheckpoint.lastError = downErr?.message || String(downErr);
+            saveActiveRelayCheckpoint(relayCheckpoint);
+            logLines.push(`Hop ${legIdx + 1} ERR  : ${relayCheckpoint.lastError}`);
+            logLines.push(`Recovery   : Funds remain in your deterministic ${curInMeta.chain} relay wallet (${curWallet?.address}). Use Recover / Sweep below.`);
             flushLog();
-            return;
+            el.l1CheckoutStatusPill.textContent = 'Hop Failed — Sweep Available';
+            renderRelayRecoveryAction(relayCheckpoint);
+            throw downErr;
           }
-
-          logLines.push(`Hop ${legIdx + 1} Info : Ready (${curLeg.venue}, out=${sq.guaranteedOutAtomic})`);
-          flushLog();
         };
 
-        // Allocate Leg 0 targeting intermediate non-custodial relay address
+        // Reverse Composite / Solver-to-Solver: Hop 0 is a Federated Solver Leg (rfq_vault | rfq_bonded_inbound)
+        if (hop0.venue === 'rfq_vault' || hop0.venue === 'rfq_bonded_inbound') {
+          const originWallet = getSignerWalletForChain(ck.fromMeta.chain);
+          if (!originWallet) throw new Error(`Load local signer JSON for ${ck.fromMeta.chain} to execute Hop 1`);
+          const subSq = hop0.solverQuote;
+          const minOut0 = (BigInt(subSq?.guaranteedOutAtomic || hop0.guaranteedOutAtomic || '1') * BigInt(10000 - slippageBps)) / 10000n;
+          let target0;
+          let memo0;
+          let openedIntentId = null;
+          if (hop0.venue === 'rfq_bonded_inbound' || subSq?.executionMode === 'rfq_bonded_inbound') {
+            if (!liveClient) throw new Error('Live BFT cluster connection required for bonded Hop 1');
+            traderNonce += 1;
+            const openRes = await liveClient.submitSignedAction({
+              action: 'open_bonded_inbound_rfq',
+              trader: traderIdentity.traderId,
+              nonce: traderNonce,
+              inputAsset: hop0.inputAsset,
+              outputAsset: hop0.outputAsset,
+              amountIn: ck.quote.amtIn.toString(),
+              minAmountOut: (minOut0 > 0n ? minOut0 : 1n).toString(),
+              solverQuote: subSq,
+              destAddr: relayW.address,
+              refundAddr: originWallet.address,
+            }, traderIdentity.secretKeyHex);
+            const openEv = (openRes?.accepted?.[0]?.response?.outputs || []).find((o) => o && o.type === 'rfq_bonded_inbound_opened');
+            openedIntentId = openEv?.intentId || null;
+            target0 = subSq.depositAddress;
+            memo0 = subSq.depositMemo || `SDEX1:IN:${subSq.quoteId}`;
+          } else {
+            target0 = engineState.vaultAddresses[ck.fromMeta.chain];
+            if (!target0) throw new Error(`No ${ck.fromMeta.chain} threshold vault configured for Hop 1`);
+            memo0 = client.buildSwapMemo({
+              outputAsset: hop0.outputAsset,
+              destChain: hop0OutMeta.chain,
+              destAddr: relayW.address,
+              minOutAtomic: (minOut0 > 0n ? minOut0 : 1n).toString(),
+            });
+          }
+          const sent0 = await signAndBroadcastChainTransfer({
+            chain: ck.fromMeta.chain,
+            asset: hop0.inputAsset,
+            wallet: originWallet,
+            toAddr: target0,
+            amountAtomic: ck.quote.amtIn,
+            memo: memo0,
+          });
+          if (openedIntentId && liveClient) {
+            traderNonce += 1;
+            await liveClient.submitSignedAction({
+              action: 'claim_rfq_inbound',
+              trader: traderIdentity.traderId,
+              nonce: traderNonce,
+              intentId: openedIntentId,
+              txid: sent0.txid,
+            }, traderIdentity.secretKeyHex).catch(() => {});
+          }
+          logLines.push(`Hop 1 TX   : ${sent0.txid} (${hop0.venue} -> relay ${shortenAddr(relayW.address, 8, 6)})`);
+          flushLog();
+          el.l1CheckoutStatusPill.textContent = `Hop 1/${legs.length} Confirming (BFT)...`;
+          stopLiveRfqPolling();
+          liveRfqPollTimer = setInterval(async () => {
+            if (!liveClient) return;
+            try {
+              const res = await liveClient.getRfqIntents({});
+              const match = (res?.value?.intents || []).find((it) =>
+                (openedIntentId && it.id === openedIntentId) ||
+                (it.inputAsset === hop0.inputAsset && it.outputAsset === hop0.outputAsset && it.destAddr === relayW.address)
+              );
+              if (match && match.status === 'settled') {
+                stopLiveRfqPolling();
+                logLines.push(`Hop 1/${legs.length}    : SETTLED on BFT -> triggering Hop 2/${legs.length} automatically...`);
+                flushLog();
+                await executeRelayDownstream(1, legs[1]?.amountInAtomic);
+              }
+            } catch {
+              // keep polling
+            }
+          }, 6000);
+          showToast(`Hop 1 (${hop0.inputAsset} -> ${hop0.outputAsset}) broadcast! Hop 2 will auto-execute on BFT settlement.`);
+          return;
+        }
+
+        // Standard Forward Composite / Multi-Hop: Allocate Leg 0 targeting intermediate non-custodial relay address
         const refund0 = signerAddressForChain(loadedLocalSigner, ck.fromMeta.chain) || deriveRelayWalletForChain(ck.fromMeta.chain)?.address || null;
         const leg0Res = await (await fetch('/api/federation/quote', {
           method: 'POST',
@@ -8016,29 +9025,56 @@
         }
         const leg0Quote = leg0Res.bestSolverQuote;
         logLines.push(`Hop 1/${legs.length}    : Allocated ${leg0Quote.venue} -> ${shortenAddr(relayW.address, 8, 6)}`);
+        let hop0Txid = null;
+        const originWallet = getSignerWalletForChain(ck.fromMeta.chain);
         if (leg0Quote.depositAddress) {
           ck.depositAddr = leg0Quote.depositAddress;
           ck.memo = leg0Quote.depositMemo || '';
           logLines.push(`Hop 1 Dep  : ${leg0Quote.depositAddress}${leg0Quote.depositMemo ? ` (memo: ${leg0Quote.depositMemo})` : ''}`);
-          const uriInfo = client.buildL1DepositUri({
-            chain: ck.fromMeta.chain,
-            vaultAddress: ck.depositAddr,
-            amountDecimal: ck.amountDecimal || '0',
-            memo: ck.memo || '',
-            assetConfig: ck.fromMeta,
-          });
-          ck.uri = uriInfo.uri;
-          el.l1CheckoutUriLink.href = uriInfo.uri;
-          if (el.l1CheckoutQrBox) el.l1CheckoutQrBox.classList.remove('hidden');
-          renderLiveCheckoutQr();
+          if (originWallet) {
+            const isNumTag = /^\d+$/.test(String(ck.memo || '').trim());
+            const sent0 = await signAndBroadcastChainTransfer({
+              chain: ck.fromMeta.chain,
+              asset: hop0.inputAsset,
+              wallet: originWallet,
+              toAddr: leg0Quote.depositAddress,
+              amountAtomic: ck.quote.amtIn,
+              memo: ck.memo || '',
+              isNumericTag: isNumTag,
+            });
+            hop0Txid = sent0.txid;
+            logLines.push(`Hop 1 TX   : ${hop0Txid} (auto-broadcast from loaded signer)`);
+            if (leg0Quote.venue === 'near_intents_1click') {
+              await fetch('/api/federation/passthrough-notify', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ venue: 'near_intents_1click', txHash: hop0Txid, depositAddress: leg0Quote.depositAddress }),
+              }).catch(() => {});
+            }
+          } else {
+            const uriInfo = client.buildL1DepositUri({
+              chain: ck.fromMeta.chain,
+              vaultAddress: ck.depositAddr,
+              amountDecimal: ck.amountDecimal || '0',
+              memo: ck.memo || '',
+              assetConfig: ck.fromMeta,
+            });
+            ck.uri = uriInfo.uri;
+            el.l1CheckoutUriLink.href = uriInfo.uri;
+            if (el.l1CheckoutQrBox) el.l1CheckoutQrBox.classList.remove('hidden');
+            renderLiveCheckoutQr();
+          }
         }
         flushLog();
-        el.l1CheckoutStatusPill.textContent = `Hop 1/${legs.length} Armed (Auto-Relay)`;
+        el.l1CheckoutStatusPill.textContent = hop0Txid ? `Hop 1/${legs.length} Settling (Auto-Relay)` : `Hop 1/${legs.length} Armed (Auto-Relay)`;
         stopLiveRfqPolling();
-        if (leg0Quote.depositAddress && ['near_intents_1click', 'thorchain_maya', 'lifi_crosschain', 'skip_go'].includes(leg0Quote.venue)) {
+        if (leg0Quote.depositAddress || hop0Txid) {
           liveRfqPollTimer = setInterval(async () => {
             try {
-              const qs = new URLSearchParams({ venue: leg0Quote.venue, depositAddress: leg0Quote.depositAddress });
+              const qs = new URLSearchParams({ venue: leg0Quote.venue });
+              if (leg0Quote.depositAddress) qs.set('depositAddress', leg0Quote.depositAddress);
+              if (hop0Txid) qs.set('txid', hop0Txid);
+              if (leg0Quote.relayRequestId) qs.set('requestId', leg0Quote.relayRequestId);
+              if (leg0Quote.rubicExchangeId) qs.set('exchangeId', leg0Quote.rubicExchangeId);
               const st = await (await fetch(`/api/federation/passthrough-status?${qs.toString()}`, { cache: 'no-store' })).json();
               if (st?.ok && st.status === 'SUCCESS') {
                 stopLiveRfqPolling();
@@ -8051,7 +9087,56 @@
             }
           }, 6000);
         }
-        showToast(`Auto ${legs.length}-hop relay armed: send Hop 1 deposit and SuperDex executes Hop 2 automatically.`);
+        showToast(hop0Txid
+          ? `Hop 1 broadcast (${String(hop0Txid).slice(0, 12)}...). SuperDex will auto-execute Hop 2 on settlement.`
+          : `Auto ${legs.length}-hop relay armed: send Hop 1 deposit and SuperDex executes Hop 2 automatically.`);
+        return;
+      }
+
+      // B0. Validator-Verified Bonded Solver Inbound (`rfq_bonded_inbound`)
+      if (execMode === 'rfq_bonded_inbound') {
+        const originWallet = getSignerWalletForChain(ck.fromMeta.chain);
+        if (!originWallet) throw new Error(`Load local signer JSON for ${ck.fromMeta.chain} to execute bonded solver swap`);
+        if (!liveClient) throw new Error('Connect to live Evernode cluster before executing bonded solver swap');
+        el.l1CheckoutStatusPill.textContent = 'Locking Solver Bond...';
+        traderNonce += 1;
+        const openRes = await liveClient.submitSignedAction({
+          action: 'open_bonded_inbound_rfq',
+          trader: traderIdentity.traderId,
+          nonce: traderNonce,
+          inputAsset: ck.quote.fromAsset,
+          outputAsset: ck.quote.toAsset,
+          amountIn: ck.quote.amtIn.toString(),
+          minAmountOut: (ck.minOutAtomic || ck.solverQuote.guaranteedOutAtomic).toString(),
+          solverQuote: ck.solverQuote,
+          destAddr: ck.destAddr,
+          refundAddr: originWallet.address,
+        }, traderIdentity.secretKeyHex);
+        const openEv = (openRes?.accepted?.[0]?.response?.outputs || []).find((o) => o && o.type === 'rfq_bonded_inbound_opened');
+        if (!openRes.ok || !openEv?.intentId) {
+          throw new Error(`Cluster rejected open_bonded_inbound_rfq (${JSON.stringify(openRes?.accepted?.[0]?.response || openRes?.errors)})`);
+        }
+        el.l1CheckoutStatusPill.textContent = `Broadcasting ${ck.fromMeta.chain}...`;
+        const sent = await signAndBroadcastChainTransfer({
+          chain: ck.fromMeta.chain,
+          asset: ck.quote.fromAsset,
+          wallet: originWallet,
+          toAddr: ck.depositAddr,
+          amountAtomic: ck.quote.amtIn,
+          memo: ck.memo,
+        });
+        el.l1CheckoutStatusPill.textContent = 'Submitting BFT Inbound Proof...';
+        traderNonce += 1;
+        await liveClient.submitSignedAction({
+          action: 'claim_rfq_inbound',
+          trader: traderIdentity.traderId,
+          nonce: traderNonce,
+          intentId: openEv.intentId,
+          txid: sent.txid,
+        }, traderIdentity.secretKeyHex);
+        el.l1CheckoutStatusPill.textContent = `Bonded Inbound Sent (${ck.fromMeta.chain})`;
+        showToast(`${ck.fromMeta.chain} bonded inbound tx broadcast (${String(sent.txid).slice(0, 14)}...). Validators verifying...`);
+        startLiveRfqPolling(ck, sent.txid);
         return;
       }
 
@@ -8163,7 +9248,37 @@
         return;
       }
 
-      throw new Error(`Browser direct L1 signer currently enabled for XAH & XMR; use Wallet URI for ${ck.fromMeta.chain}`);
+      // C. Universal Non-Custodial L1 Origin Transfer for ALL remaining 25 chains (BTC, LTC, DOGE, ZEC, DASH, SOL, ADA, NIGHT, ALGO, NEAR, ATOM, SUI, IOTA, KAS, DOT, ETH, AVAX, FLR, XDC, HBAR, VET, XLM, XPR, CC)
+      const originWallet = getSignerWalletForChain(ck.fromMeta.chain);
+      if (!originWallet) {
+        throw new Error(`Load local signer JSON with ${ck.fromMeta.chain.toLowerCase()} credentials or scan Wallet URI to deposit ${ck.quote.fromAsset}`);
+      }
+      el.l1CheckoutStatusPill.textContent = `Broadcasting ${ck.fromMeta.chain}...`;
+      const isNumTag = execMode === 'passthrough_upstream' && /^\d+$/.test(String(ck.memo || '').trim());
+      const sent = await signAndBroadcastChainTransfer({
+        chain: ck.fromMeta.chain,
+        asset: ck.quote.fromAsset,
+        wallet: originWallet,
+        toAddr: ck.depositAddr,
+        amountAtomic: ck.quote.amtIn,
+        memo: ck.memo || '',
+        isNumericTag: isNumTag,
+      });
+      el.l1CheckoutStatusPill.textContent = `${ck.fromMeta.chain} Broadcast`;
+      showToast(`${ck.fromMeta.chain} Mainnet deposit broadcast: ${String(sent.txid).slice(0, 14)}...`);
+      if (execMode === 'passthrough_upstream') {
+        if (ck.solverQuote?.venue === 'near_intents_1click') {
+          await fetch('/api/federation/passthrough-notify', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ venue: 'near_intents_1click', txHash: sent.txid, depositAddress: ck.depositAddr }),
+          }).catch(() => {});
+        }
+        startLivePassthroughPolling(ck, sent.txid);
+      } else {
+        startLiveRfqPolling(ck, sent.txid);
+      }
+      return;
     } catch (err) {
       el.l1CheckoutStatusPill.textContent = 'Broadcast Error';
       el.l1CheckoutReceipt.textContent = `Error: ${err.message}`;

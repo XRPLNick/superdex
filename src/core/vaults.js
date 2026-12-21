@@ -22,6 +22,8 @@ const { isValidSolanaAddress } = require('../chains/solana');
 const { isValidAlgorandAddress } = require('../chains/algorand');
 const { isValidNearAccountId } = require('../chains/near');
 const { decodeClassicAddress, decodeStellarPublicKey } = require('../chains/tx-codecs');
+const { isValidKaspaAddress, kaspaScriptPubKeyFromAddress } = require('../chains/kaspa');
+const { isValidPolkadotAddress } = require('../chains/polkadot');
 
 const ONE_HOUR_MS = 3600 * 1000;
 const SUPPORTED_CHAINS = [
@@ -154,7 +156,7 @@ function isValidChainAddress(chain, address) {
       return true;
     }
     if (normChain === 'KAS') {
-      return /^kaspa:[qp][ac-hj-np-z02-9]{58,64}$/.test(addr);
+      return isValidKaspaAddress(addr);
     }
     if (normChain === 'IOTA') {
       return /^0x[0-9a-fA-F]{64}$/.test(addr) || /^iota1[ac-hj-np-z02-9]{58,64}$/.test(addr);
@@ -165,7 +167,7 @@ function isValidChainAddress(chain, address) {
   }
 }
 
-const CASE_SENSITIVE_TXID_CHAINS = new Set(['SOL', 'ALGO', 'NEAR', 'SUI']);
+const CASE_SENSITIVE_TXID_CHAINS = new Set(['SOL', 'ALGO', 'NEAR', 'SUI', 'IOTA']);
 
 function normalizeChainTxid(chain, txid) {
   const normChain = String(chain || '').toUpperCase();
@@ -335,8 +337,8 @@ function computeTotalLiabilities(state, asset) {
     if (d.asset === asset) sum += BigInt(d.amount || '0');
   }
   for (const rfq of Object.values(state.rfqIntents || {})) {
-    if (!rfq || (rfq.status !== 'open' && rfq.status !== 'locked' && rfq.status !== 'delivery_submitted')) continue;
-    if (rfq.inputAsset === asset) sum += BigInt(rfq.amountIn || '0');
+    if (!rfq || (rfq.status !== 'open' && rfq.status !== 'locked' && rfq.status !== 'delivery_submitted' && rfq.status !== 'awaiting_inbound')) continue;
+    if (!rfq.fundedFromSolverInbound && rfq.inputAsset === asset) sum += BigInt(rfq.amountIn || '0');
     if (rfq.solverBondAsset === asset && rfq.solverBondAmount) sum += BigInt(rfq.solverBondAmount);
   }
   if (state.treasuryBalances?.[asset]) {
@@ -1145,6 +1147,133 @@ function buildXmrSweepSelection(state, config, { destinationAddress }) {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Multi-Shard Kaspa Schnorr UTXO Management (7-of-10 schnorr_FROST)
+// ---------------------------------------------------------------------------
+function recordConfirmedKasUtxo(state, { txid, vout, valueSompi, scriptPubKeyHex, blockHeight = 0 }) {
+  if (!state.kasUtxos) state.kasUtxos = {};
+  const cleanTxid = String(txid).toLowerCase();
+  const key = `${cleanTxid}:${Number(vout)}`;
+  if (state.kasUtxos[key]) return false;
+  state.kasUtxos[key] = {
+    key,
+    txid: cleanTxid,
+    vout: Number(vout),
+    valueSompi: toBigInt(valueSompi, 'valueSompi').toString(),
+    scriptPubKeyHex: String(scriptPubKeyHex || '').toLowerCase(),
+    blockHeight: Number(blockHeight || 0),
+    status: 'available',
+  };
+  return true;
+}
+
+function selectKasUtxosForPayout(state, config, {
+  recipientAddress,
+  amountSompi,
+  vaultScriptPubKeyHex = null,
+}) {
+  const targetAmt = toBigInt(amountSompi, 'amountSompi');
+  const dustLimit = BigInt(config?.kasDustLimitSompi ?? 10000);
+  const feeSompi = BigInt(config?.kasFeeSompi ?? 10000);
+  if (targetAmt < dustLimit) return { ok: false, error: 'kas_amount_below_dust' };
+  let recipSpkHex;
+  try {
+    recipSpkHex = kaspaScriptPubKeyFromAddress(recipientAddress).toString('hex');
+  } catch {
+    return { ok: false, error: 'invalid_kas_recipient_address' };
+  }
+  const vaultSpkHex = (vaultScriptPubKeyHex || state.vaultKasScriptPubKeyHex || '').toLowerCase();
+  const available = Object.values(state.kasUtxos || {})
+    .filter((u) => u && u.status === 'available')
+    .sort((a, b) => {
+      const va = BigInt(a.valueSompi);
+      const vb = BigInt(b.valueSompi);
+      if (va !== vb) return va > vb ? -1 : 1;
+      return a.key < b.key ? -1 : 1;
+    });
+  const selected = [];
+  let sumIn = 0n;
+  for (const u of available) {
+    selected.push(u);
+    sumIn += BigInt(u.valueSompi);
+    if (sumIn >= targetAmt + feeSompi) break;
+  }
+  if (selected.length === 0 || sumIn < targetAmt + feeSompi) {
+    return { ok: false, error: 'insufficient_kas_utxos', availableSompi: sumIn.toString() };
+  }
+  const outputs = [{
+    address: recipientAddress,
+    scriptPubKeyHex: recipSpkHex,
+    valueSompi: targetAmt.toString(),
+    isChange: false,
+  }];
+  const change = sumIn - targetAmt - feeSompi;
+  let actualFee = feeSompi;
+  if (vaultSpkHex && change >= dustLimit) {
+    outputs.push({
+      address: state.vaultAddresses?.KAS || null,
+      scriptPubKeyHex: vaultSpkHex,
+      valueSompi: change.toString(),
+      isChange: true,
+    });
+  } else {
+    actualFee = sumIn - targetAmt;
+  }
+  for (const u of selected) u.status = 'spent_pending';
+  return {
+    ok: true,
+    inputs: selected.map((u) => ({
+      key: u.key,
+      txid: u.txid,
+      vout: u.vout,
+      valueSompi: u.valueSompi,
+      scriptPubKeyHex: u.scriptPubKeyHex,
+    })),
+    outputs,
+    feeSompi: actualFee.toString(),
+    totalInSompi: sumIn.toString(),
+  };
+}
+
+function buildKasSweepSelection(state, config, { destinationAddress }) {
+  const dustLimit = BigInt(config?.kasDustLimitSompi ?? 10000);
+  const feeSompi = BigInt(config?.kasFeeSompi ?? 10000);
+  let destSpkHex;
+  try {
+    destSpkHex = kaspaScriptPubKeyFromAddress(destinationAddress).toString('hex');
+  } catch {
+    return { ok: false, error: 'invalid_kas_destination_address' };
+  }
+  const available = Object.values(state.kasUtxos || {})
+    .filter((u) => u && u.status === 'available')
+    .sort((a, b) => (a.key < b.key ? -1 : 1));
+  if (available.length === 0) return { ok: false, error: 'no_kas_utxos_to_sweep' };
+  let totalIn = 0n;
+  for (const u of available) totalIn += BigInt(u.valueSompi);
+  const sweepSompi = totalIn - feeSompi;
+  if (sweepSompi < dustLimit) return { ok: false, error: 'sweep_below_dust' };
+  for (const u of available) u.status = 'spent_pending';
+  return {
+    ok: true,
+    inputs: available.map((u) => ({
+      key: u.key,
+      txid: u.txid,
+      vout: u.vout,
+      valueSompi: u.valueSompi,
+      scriptPubKeyHex: u.scriptPubKeyHex,
+    })),
+    outputs: [{
+      address: destinationAddress,
+      scriptPubKeyHex: destSpkHex,
+      valueSompi: sweepSompi.toString(),
+      isChange: false,
+    }],
+    feeSompi: feeSompi.toString(),
+    totalInSompi: totalIn.toString(),
+    sweepSompi: sweepSompi.toString(),
+  };
+}
+
 module.exports = {
   ONE_HOUR_MS,
   SUPPORTED_CHAINS,
@@ -1173,4 +1302,7 @@ module.exports = {
   matureXmrChangeOutput,
   selectXmrOutputsForPayout,
   buildXmrSweepSelection,
+  recordConfirmedKasUtxo,
+  selectKasUtxosForPayout,
+  buildKasSweepSelection,
 };

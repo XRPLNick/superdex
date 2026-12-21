@@ -201,6 +201,25 @@ function assembleSignedNearTx({ borshTx, signature64, signerPub32 = null }) {
   };
 }
 
+function signNearTransferSingleKey({ signerPriv32, signerId = null, receiverId, amountYocto, nonce, blockHash }) {
+  const priv = Buffer.isBuffer(signerPriv32)
+    ? signerPriv32
+    : (signerPriv32 instanceof Uint8Array ? Buffer.from(signerPriv32) : Buffer.from(String(signerPriv32).trim().replace(/^0x/i, ''), 'hex'));
+  if (priv.length !== 32) throw new Error(`NEAR private key must be 32 bytes (got ${priv.length})`);
+  const pub32 = Buffer.from(ed25519.getPublicKey(Uint8Array.from(priv)));
+  const resolvedSignerId = signerId || nearImplicitAccountFromEd25519Pub(pub32);
+  const built = buildNearTransferTx({
+    signerPub32: pub32,
+    signerId: resolvedSignerId,
+    receiverId,
+    amountYocto,
+    nonce,
+    blockHash,
+  });
+  const sig64 = Buffer.from(ed25519.sign(Uint8Array.from(built.txHash), Uint8Array.from(priv)));
+  return assembleSignedNearTx({ borshTx: built.borshTx, signature64: sig64, signerPub32: pub32 });
+}
+
 module.exports = {
   nearImplicitAccountFromEd25519Pub,
   isValidNearAccountId,
@@ -212,4 +231,5 @@ module.exports = {
   buildNearTransferTx,
   buildNearFtTransferTx,
   assembleSignedNearTx,
+  signNearTransferSingleKey,
 };

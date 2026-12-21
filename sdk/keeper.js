@@ -141,12 +141,34 @@ const {
 } = require('../src/chains/cosmos');
 const {
   deriveMoveWalletFromPrivKey,
+  buildMoveNativeTransferTxBytes,
   signMoveTransactionBytes,
 } = require('../src/chains/sui-iota');
+const {
+  deriveKaspaWalletFromPrivKey,
+  buildUnsignedKaspaTransfer,
+  signKaspaTransferSingleKey,
+} = require('../src/chains/kaspa');
+const {
+  derivePolkadotWalletFromPrivKey,
+  resolvePolkadotMetadataV14,
+  buildPolkadotTransferExtrinsic,
+  signPolkadotExtrinsicSingleKey,
+} = require('../src/chains/polkadot');
+const {
+  buildAndSignProtonTransfer,
+} = require('../src/chains/proton');
+const {
+  buildCantonTransferCommand,
+  parseCantonDecimalToAtomic,
+} = require('../src/chains/canton');
 const {
   httpRequest,
   BitcoinEsploraBinaryAdapter,
   ZcashDashRpcAdapter,
+  KaspaRestAdapter,
+  PolkadotRpcAdapter,
+  ProtonAntelopeAdapter,
   XrplRpcAdapter,
   StellarHorizonAdapter,
   CardanoKoiosBinaryAdapter,
@@ -1600,6 +1622,7 @@ class ThorchainMayaVenue {
   constructor({
     name = 'thorchain_maya',
     baseUrl = 'https://gateway.liquify.com/chain/thorchain_api',
+    fallbackBaseUrls = ['https://thornode.ninerealms.com'],
     quotePath = '/thorchain/quote/swap',
     assetMap = {},
     config = {},
@@ -1608,6 +1631,9 @@ class ThorchainMayaVenue {
   } = {}) {
     this.name = name;
     this.baseUrl = String(baseUrl).replace(/\/+$/, '');
+    this.fallbackBaseUrls = Array.isArray(fallbackBaseUrls)
+      ? fallbackBaseUrls.map((u) => String(u || '').replace(/\/+$/, '')).filter(Boolean)
+      : [];
     this.quotePath = quotePath;
     this.assetMap = { ...DEFAULT_THOR_ASSETS, ...assetMap };
     this.config = config;
@@ -1638,10 +1664,27 @@ class ThorchainMayaVenue {
     });
     if (destination) qs.set('destination', destination);
 
-    const resp = await this.httpTransport(`${this.baseUrl}${this.quotePath}?${qs.toString()}`, {
-      method: 'GET',
-      timeoutMs: this.timeoutMs,
-    });
+    const bases = [...new Set([this.baseUrl, ...(this.fallbackBaseUrls || [])])];
+    let resp = null;
+    let lastErr = null;
+    for (const base of bases) {
+      try {
+        const candidate = await this.httpTransport(`${base}${this.quotePath}?${qs.toString()}`, {
+          method: 'GET',
+          timeoutMs: this.timeoutMs,
+        });
+        if (candidate && !candidate.error && candidate.expected_amount_out) {
+          resp = candidate;
+          break;
+        }
+        resp = candidate;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    if (!resp) {
+      return { ok: false, venue: this.name, reason: lastErr?.message || 'thornode_unreachable' };
+    }
     if (resp?.error || !resp?.expected_amount_out) {
       return { ok: false, venue: this.name, reason: resp?.error || 'no_expected_amount_out' };
     }
@@ -2752,6 +2795,7 @@ const DEFAULT_LIFI_ASSETS = {
   WLFI: { chainId: '1', chain: 'ETH', token: '0xdA5e1988097297dCdc1f90D4dFE7909e847CBeF6', kind: 'evm', isNative: false },
   AVAX: { chainId: '43114', chain: 'AVAX', token: '0x0000000000000000000000000000000000000000', kind: 'evm', isNative: true },
   FLR: { chainId: '14', chain: 'FLR', token: '0x0000000000000000000000000000000000000000', kind: 'evm', isNative: true },
+  XDC: { chainId: '50', chain: 'XDC', token: '0x0000000000000000000000000000000000000000', kind: 'evm', isNative: true },
   SOL: { chainId: '1151111081099710', chain: 'SOL', token: '11111111111111111111111111111111', kind: 'svm', isNative: true },
   USDC_SOL: { chainId: '1151111081099710', chain: 'SOL', token: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', kind: 'svm', isNative: false },
   EURC_SOL: { chainId: '1151111081099710', chain: 'SOL', token: 'HzwqbKZw8HxMN6bF2yFZNrht3c2iXXzpKcFu7uBEDKtr', kind: 'svm', isNative: false },
@@ -2810,8 +2854,10 @@ class LifiCrossChainVenue {
 
     const src = this.assetMap[inputAsset];
     const dst = this.assetMap[outputAsset];
-    const resolvedFrom = fromAddress || DEFAULT_CHAIN_PROBE_ADDRESSES[src.chain] || DEFAULT_CHAIN_PROBE_ADDRESSES.ETH;
-    const resolvedTo = toAddress || DEFAULT_CHAIN_PROBE_ADDRESSES[dst.chain] || DEFAULT_CHAIN_PROBE_ADDRESSES.ETH;
+    const rawFrom = fromAddress || DEFAULT_CHAIN_PROBE_ADDRESSES[src.chain] || DEFAULT_CHAIN_PROBE_ADDRESSES.ETH;
+    const rawTo = toAddress || DEFAULT_CHAIN_PROBE_ADDRESSES[dst.chain] || DEFAULT_CHAIN_PROBE_ADDRESSES.ETH;
+    const resolvedFrom = src.chain === 'XDC' ? String(rawFrom).replace(/^xdc/i, '0x') : rawFrom;
+    const resolvedTo = dst.chain === 'XDC' ? String(rawTo).replace(/^xdc/i, '0x') : rawTo;
     const slippageStr = (Math.max(10, Number(slippageBps)) / 10000).toFixed(4);
 
     const qs = new URLSearchParams({
@@ -3959,6 +4005,335 @@ class ChainflipVenue {
 }
 
 /**
+ * Maya Protocol Decentralized Cross-Chain AMM Venue (`BTC, ETH, ADA, ZEC`).
+ */
+class MayaProtocolVenue extends ThorchainMayaVenue {
+  constructor(opts = {}) {
+    super({
+      name: 'maya_protocol',
+      baseUrl: opts.baseUrl || 'https://mayanode.mayachain.info',
+      fallbackBaseUrls: [],
+      quotePath: '/mayachain/quote/swap',
+      assetMap: {
+        BTC: 'BTC.BTC',
+        ETH: 'ETH.ETH',
+        ADA: 'ADA.ADA',
+        ZEC: 'ZEC.ZEC',
+        ...(opts.assetMap || {}),
+      },
+      ...opts,
+    });
+  }
+}
+
+const DEFAULT_RELAY_ASSETS = {
+  XRP: { chainId: 537724, currency: 'xrp', chain: 'XRP', kind: 'xrpl' },
+  BTC: { chainId: 8253038, currency: 'bc1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqmql8k8', chain: 'BTC', kind: 'utxo' },
+  SOL: { chainId: 792703809, currency: '11111111111111111111111111111111', chain: 'SOL', kind: 'svm' },
+  USDC_SOL: { chainId: 792703809, currency: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', chain: 'SOL', kind: 'svm' },
+  ETH: { chainId: 1, currency: '0x0000000000000000000000000000000000000000', chain: 'ETH', kind: 'evm' },
+  QNT: { chainId: 1, currency: '0x4a220e6096b25eadb88358cb44068a3248254675', chain: 'ETH', kind: 'evm' },
+  LINK: { chainId: 1, currency: '0x514910771af9ca656af840dff83e8264ecf986ca', chain: 'ETH', kind: 'evm' },
+  ONDO: { chainId: 1, currency: '0xfAbA6f8e4a5E8Ab82F62fe7C39859FA577269BE3', chain: 'ETH', kind: 'evm' },
+  WLFI: { chainId: 1, currency: '0xdA5e1988097297dCdc1f90D4dFE7909e847CBeF6', chain: 'ETH', kind: 'evm' },
+  AVAX: { chainId: 43114, currency: '0x0000000000000000000000000000000000000000', chain: 'AVAX', kind: 'evm' },
+};
+
+/**
+ * Relay Protocol Zero-Key Cross-Chain Intents Venue (`XRP, BTC, SOL, USDC_SOL, ETH, ERC-20s, AVAX`).
+ */
+class RelayIntentsVenue {
+  constructor({
+    baseUrl = 'https://api.relay.link',
+    assetMap = {},
+    config = {},
+    timeoutMs = 8000,
+    httpTransport = null,
+  } = {}) {
+    this.name = 'relay_intents';
+    this.baseUrl = String(baseUrl).replace(/\/+$/, '');
+    this.assetMap = { ...DEFAULT_RELAY_ASSETS, ...assetMap };
+    this.config = config;
+    this.timeoutMs = timeoutMs;
+    this.httpTransport = httpTransport || defaultHttpJson;
+  }
+
+  supportsPair(inputAsset, outputAsset) {
+    if (inputAsset === outputAsset) return false;
+    const a = this.assetMap[inputAsset];
+    const b = this.assetMap[outputAsset];
+    return Boolean(a && b && a.chainId !== b.chainId);
+  }
+
+  async quoteAssetPair({ inputAsset, outputAsset, amountInAtomic, user = null, recipient = null }) {
+    if (!this.supportsPair(inputAsset, outputAsset)) {
+      return { ok: false, venue: this.name, reason: 'unsupported_pair' };
+    }
+    const amtIn = toBigInt(amountInAtomic, 'amountInAtomic');
+    if (amtIn <= 0n) return { ok: false, venue: this.name, reason: 'zero_amount' };
+    const src = this.assetMap[inputAsset];
+    const dst = this.assetMap[outputAsset];
+    const resp = await this.httpTransport(`${this.baseUrl}/quote`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: {
+        user: user || DEFAULT_CHAIN_PROBE_ADDRESSES[src.chain] || DEFAULT_CHAIN_PROBE_ADDRESSES.ETH,
+        originChainId: src.chainId,
+        destinationChainId: dst.chainId,
+        originCurrency: src.currency,
+        destinationCurrency: dst.currency,
+        recipient: recipient || DEFAULT_CHAIN_PROBE_ADDRESSES[dst.chain] || DEFAULT_CHAIN_PROBE_ADDRESSES.ETH,
+        amount: amtIn.toString(),
+        tradeType: 'EXACT_INPUT',
+      },
+      timeoutMs: this.timeoutMs,
+    });
+    const rawOut = resp?.details?.currencyOut?.minimumAmount ?? resp?.details?.currencyOut?.amount;
+    if (!rawOut || !/^\d+$/.test(String(rawOut))) {
+      return { ok: false, venue: this.name, reason: resp?.message || 'no_relay_quote_out' };
+    }
+    const outAtomic = BigInt(rawOut);
+    if (outAtomic <= 0n) return { ok: false, venue: this.name, reason: 'zero_output' };
+    const stepData = resp?.steps?.[0]?.items?.[0]?.data || null;
+    const isEvmTx = Boolean(src.kind === 'evm' && stepData?.to && stepData?.data);
+    return {
+      ok: true,
+      venue: this.name,
+      requestId: resp?.requestId || resp?.steps?.[0]?.requestId || null,
+      inputAsset,
+      outputAsset,
+      amountInAtomic: amtIn,
+      amountOutAtomic: outAtomic,
+      depositAddress: !isEvmTx ? (stepData?.to || null) : null,
+      depositMemo: !isEvmTx ? (stepData?.memo || null) : null,
+      transactionRequest: isEvmTx ? stepData : null,
+      route: [inputAsset, outputAsset],
+      legs: [{
+        venue: this.name,
+        inputAsset,
+        outputAsset,
+        amountInAtomic: amtIn.toString(),
+        amountOutAtomic: outAtomic.toString(),
+      }],
+      rawQuote: resp,
+    };
+  }
+}
+
+const DEFAULT_RUBIC_ASSETS = {
+  ETH: { network: 'ETH', address: '0x0000000000000000000000000000000000000000', chain: 'ETH' },
+  QNT: { network: 'ETH', address: '0x4a220e6096b25eadb88358cb44068a3248254675', chain: 'ETH' },
+  LINK: { network: 'ETH', address: '0x514910771af9ca656af840dff83e8264ecf986ca', chain: 'ETH' },
+  ONDO: { network: 'ETH', address: '0xfAbA6f8e4a5E8Ab82F62fe7C39859FA577269BE3', chain: 'ETH' },
+  WLFI: { network: 'ETH', address: '0xdA5e1988097297dCdc1f90D4dFE7909e847CBeF6', chain: 'ETH' },
+  AVAX: { network: 'AVALANCHE', address: '0x0000000000000000000000000000000000000000', chain: 'AVAX' },
+  FLR: { network: 'FLARE', address: '0x0000000000000000000000000000000000000000', chain: 'FLR' },
+  XDC: { network: 'XDC', address: '0x0000000000000000000000000000000000000000', chain: 'XDC' },
+  HBAR: { network: 'HEDERA', address: '0x0000000000000000000000000000000000000000', chain: 'HBAR' },
+  XMR: { network: 'MONERO', address: '0x0000000000000000000000000000000000000000', chain: 'XMR' },
+  DOT: { network: 'POLKADOT', address: '0x0000000000000000000000000000000000000000', chain: 'DOT' },
+  ALGO: { network: 'ALGORAND', address: '0x0000000000000000000000000000000000000000', chain: 'ALGO' },
+  USDC_ALGO: { network: 'ALGORAND', address: '31566704', chain: 'ALGO' },
+  BTC: { network: 'BITCOIN', address: '0x0000000000000000000000000000000000000000', chain: 'BTC' },
+  LTC: { network: 'LITECOIN', address: '0x0000000000000000000000000000000000000000', chain: 'LTC' },
+  DOGE: { network: 'DOGECOIN', address: '0x0000000000000000000000000000000000000000', chain: 'DOGE' },
+  ZEC: { network: 'ZCASH', address: '0x0000000000000000000000000000000000000000', chain: 'ZEC' },
+  DASH: { network: 'DASH', address: '0x0000000000000000000000000000000000000000', chain: 'DASH' },
+  ADA: { network: 'CARDANO', address: '0x0000000000000000000000000000000000000000', chain: 'ADA' },
+  ATOM: { network: 'COSMOS', address: '0x0000000000000000000000000000000000000000', chain: 'ATOM' },
+  NEAR: { network: 'NEAR', address: 'near', chain: 'NEAR' },
+  XRP: { network: 'RIPPLE', address: '0x0000000000000000000000000000000000000000', chain: 'XRP' },
+  XLM: { network: 'STELLAR', address: '0x0000000000000000000000000000000000000000', chain: 'XLM' },
+  SOL: { network: 'SOLANA', address: 'So11111111111111111111111111111111111111111', chain: 'SOL' },
+  USDC_SOL: { network: 'SOLANA', address: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', chain: 'SOL' },
+  SUI: { network: 'SUI', address: '0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI', chain: 'SUI' },
+};
+
+/**
+ * Rubic Cross-Chain v2 Aggregator Venue (zero API key, covers XMR, DOT, XDC, FLR, HBAR, ALGO + 20 more assets).
+ */
+class RubicCrossChainVenue {
+  constructor({
+    baseUrl = 'https://api-v2.rubic.exchange',
+    assetMap = {},
+    config = {},
+    timeoutMs = 8000,
+    httpTransport = null,
+  } = {}) {
+    this.name = 'rubic_crosschain';
+    this.baseUrl = String(baseUrl).replace(/\/+$/, '');
+    this.assetMap = { ...DEFAULT_RUBIC_ASSETS, ...assetMap };
+    this.config = config;
+    this.timeoutMs = timeoutMs;
+    this.httpTransport = httpTransport || defaultHttpJson;
+  }
+
+  supportsPair(inputAsset, outputAsset) {
+    if (inputAsset === outputAsset) return false;
+    const a = this.assetMap[inputAsset];
+    const b = this.assetMap[outputAsset];
+    return Boolean(a && b && a.network !== b.network);
+  }
+
+  async quoteAssetPair({ inputAsset, outputAsset, amountInAtomic, dry = true, receiver = null, fromAddress = null }) {
+    if (!this.supportsPair(inputAsset, outputAsset)) {
+      return { ok: false, venue: this.name, reason: 'unsupported_pair' };
+    }
+    const amtIn = toBigInt(amountInAtomic, 'amountInAtomic');
+    if (amtIn <= 0n) return { ok: false, venue: this.name, reason: 'zero_amount' };
+    const src = this.assetMap[inputAsset];
+    const dst = this.assetMap[outputAsset];
+    const inDec = getAssetDecimals(this.config, inputAsset);
+    const outDec = getAssetDecimals(this.config, outputAsset);
+    const srcAmountStr = (Number(amtIn) / (10 ** inDec)).toString();
+    const qBody = {
+      srcTokenBlockchain: src.network,
+      srcTokenAddress: src.address,
+      srcTokenAmount: srcAmountStr,
+      dstTokenBlockchain: dst.network,
+      dstTokenAddress: dst.address,
+      referrer: 'rubic.exchange',
+    };
+    const resp = await this.httpTransport(`${this.baseUrl}/api/routes/quoteBest`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: qBody,
+      timeoutMs: this.timeoutMs,
+    });
+    if (resp?.error || !resp?.id || !resp?.estimate?.destinationTokenAmount) {
+      return { ok: false, venue: this.name, reason: resp?.error?.reason || 'no_rubic_quote' };
+    }
+    const outStr = String(resp.estimate.destinationTokenMinAmount || resp.estimate.destinationTokenAmount);
+    const outAtomic = parseDecimalToAtomic(outStr, outDec, { truncate: true });
+    if (outAtomic <= 0n) return { ok: false, venue: this.name, reason: 'zero_output' };
+
+    let depositAddress = null;
+    let depositMemo = null;
+    let exchangeId = resp.id;
+    let transactionRequest = null;
+    if (!dry) {
+      const cleanRecv = receiver ? (dst.chain === 'XDC' ? String(receiver).replace(/^xdc/i, '0x') : String(receiver).trim()) : null;
+      if (!cleanRecv) return { ok: false, venue: this.name, reason: 'receiver_required' };
+      const cleanFrom = fromAddress
+        ? (src.chain === 'XDC' ? String(fromAddress).replace(/^xdc/i, '0x') : String(fromAddress).trim())
+        : (src.chain === 'XDC' ? DEFAULT_CHAIN_PROBE_ADDRESSES.ETH : DEFAULT_CHAIN_PROBE_ADDRESSES[src.chain]);
+      const swapResp = await this.httpTransport(`${this.baseUrl}/api/routes/swap`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: { ...qBody, id: resp.id, receiver: cleanRecv, fromAddress: cleanFrom, enableChecks: false },
+        timeoutMs: this.timeoutMs,
+      });
+      if (swapResp?.error || !swapResp?.transaction) {
+        return { ok: false, venue: this.name, reason: swapResp?.error?.reason || 'rubic_swap_failed' };
+      }
+      const tx = swapResp.transaction;
+      exchangeId = tx.exchangeId || swapResp.id || resp.id;
+      if (tx.depositAddress) {
+        depositAddress = String(tx.depositAddress).trim();
+        if (tx.extraFields?.value) depositMemo = String(tx.extraFields.value).trim();
+      } else if (tx.to && tx.data) {
+        transactionRequest = tx;
+      }
+    }
+    return {
+      ok: true,
+      venue: this.name,
+      providerType: resp.providerType || 'rubic',
+      exchangeId,
+      inputAsset,
+      outputAsset,
+      amountInAtomic: amtIn,
+      amountOutAtomic: outAtomic,
+      depositAddress,
+      depositMemo,
+      transactionRequest,
+      route: [inputAsset, outputAsset],
+      legs: [{
+        venue: this.name,
+        providerType: resp.providerType || 'rubic',
+        inputAsset,
+        outputAsset,
+        amountInAtomic: amtIn.toString(),
+        amountOutAtomic: outAtomic.toString(),
+      }],
+      rawQuote: resp,
+    };
+  }
+}
+
+/**
+ * Proton Swaps (`proton.swaps`) Native Antelope Constant-Product AMM Venue on XPR Network.
+ */
+class ProtonSwapsDexVenue {
+  constructor({
+    rpcUrl = 'https://proton.greymass.com',
+    timeoutMs = 8000,
+    httpTransport = null,
+  } = {}) {
+    this.name = 'proton_swaps';
+    this.rpcUrl = String(rpcUrl).replace(/\/+$/, '');
+    this.timeoutMs = timeoutMs;
+    this.httpTransport = httpTransport || defaultHttpJson;
+  }
+
+  async fetchPools(limit = 50) {
+    const resp = await this.httpTransport(`${this.rpcUrl}/v1/chain/get_table_rows`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: { json: true, code: 'proton.swaps', scope: 'proton.swaps', table: 'pools', limit },
+      timeoutMs: this.timeoutMs,
+    });
+    return Array.isArray(resp?.rows) ? resp.rows : [];
+  }
+
+  async quotePoolSwap({ poolSymbol = 'XPRUSDC', inputSymbol = 'XPR', amountInFloat }) {
+    const amtIn = Number(amountInFloat);
+    if (!Number.isFinite(amtIn) || amtIn <= 0) return { ok: false, venue: this.name, reason: 'invalid_amount' };
+    const pools = await this.fetchPools(50);
+    const pool = pools.find((p) => String(p.lt_symbol || '').endsWith(`,${poolSymbol}`) || String(p.lt_symbol || '') === poolSymbol);
+    if (!pool || !pool.pool1?.quantity || !pool.pool2?.quantity) {
+      return { ok: false, venue: this.name, reason: `pool_not_found:${poolSymbol}` };
+    }
+    const [p1AmtStr, p1Sym] = String(pool.pool1.quantity).trim().split(/\s+/);
+    const [p2AmtStr, p2Sym] = String(pool.pool2.quantity).trim().split(/\s+/);
+    const inUp = String(inputSymbol || '').trim().toUpperCase();
+    const isPool1In = p1Sym.toUpperCase() === inUp;
+    const isPool2In = p2Sym.toUpperCase() === inUp;
+    if (!isPool1In && !isPool2In) {
+      return { ok: false, venue: this.name, reason: `symbol_not_in_pool:${inUp}` };
+    }
+    const rIn = Number(isPool1In ? p1AmtStr : p2AmtStr);
+    const rOut = Number(isPool1In ? p2AmtStr : p1AmtStr);
+    const outSym = isPool1In ? p2Sym : p1Sym;
+    const inContract = isPool1In ? pool.pool1.contract : pool.pool2.contract;
+    const outContract = isPool1In ? pool.pool2.contract : pool.pool1.contract;
+    const feeBps = Number(pool.fee?.exchange_fee || 20) + Number(pool.fee?.add_liquidity_fee || 0);
+    const effIn = amtIn * (1 - feeBps / 10000);
+    const amountOutFloat = (effIn * rOut) / (rIn + effIn);
+    if (!Number.isFinite(amountOutFloat) || amountOutFloat <= 0) {
+      return { ok: false, venue: this.name, reason: 'zero_output' };
+    }
+    const minOutStr = (amountOutFloat * 0.99).toFixed(outSym === 'XPR' ? 4 : 6);
+    const swapMemo = `swap,${minOutStr.replace('.', '')},${poolSymbol}`;
+    return {
+      ok: true,
+      venue: this.name,
+      poolSymbol,
+      inputSymbol: inUp,
+      outputSymbol: outSym,
+      inContract,
+      outContract,
+      reserveIn: rIn,
+      reserveOut: rOut,
+      amountInFloat: amtIn,
+      amountOutFloat,
+      swapContract: 'proton.swaps',
+      swapMemo,
+    };
+  }
+}
+
+/**
  * Live Public Native-DEX & Ecosystem RPC Registry for all single-asset / emerging L1 ecosystems
  * (`HBAR`, `XDC`, `VET`, `SUI`, `NEAR`, `XPR`, `FLR`, `AVAX`, `IOTA`, `KAS`, `DOT`, `CC`).
  */
@@ -3970,18 +4345,18 @@ class EcosystemNativeDexRegistry {
 
   getDescriptors() {
     return {
-      HBAR: { chain: 'HBAR', nativeDex: 'SaucerSwap V2', rpcUrl: 'https://mainnet.hashio.io/api', dexApi: 'https://api.saucerswap.finance/v2/pools', crossChainBridge: 'Requires Funded Federated Solver (no decentralized cross-chain bridge)' },
-      XDC: { chain: 'XDC', nativeDex: 'XSwap V3', rpcUrl: 'https://erpc.xinfin.network', dexApi: 'https://api.geckoterminal.com/api/v2/networks/xdc/dexes/xswap-v3/pools?page=1', crossChainBridge: 'Requires Funded Federated Solver (LI.FI chain 50 disabled upstream)' },
-      VET: { chain: 'VET', nativeDex: 'Vexchange V2 / BetterSwap', rpcUrl: 'https://mainnet.vechain.org/blocks/best', dexApi: 'https://mainnet.vechain.org/blocks/best', crossChainBridge: 'Requires Funded Federated Solver (Thor Clause RLP wired; no decentralized bridge)' },
-      SUI: { chain: 'SUI', nativeDex: 'Cetus / Aftermath', rpcUrl: 'https://fullnode.mainnet.sui.io:443', dexApi: 'https://api-sui.cetus.zone/router_v2/find_routes', crossChainBridge: 'NEAR Intents 1Click + LI.FI Mayan CCTP ($0-float)' },
-      NEAR: { chain: 'NEAR', nativeDex: 'Ref Finance', rpcUrl: 'https://rpc.mainnet.near.org', dexApi: 'https://smartrouter.ref.finance/findPath', crossChainBridge: 'NEAR Intents 1Click ($0-float)' },
-      XPR: { chain: 'XPR', nativeDex: 'Proton Swaps / Alcor', rpcUrl: 'https://proton.greymass.com', dexApi: 'https://proton.alcor.exchange/api/v2/tickers', crossChainBridge: 'Requires Funded Federated Solver (Antelope L1 not on 1Click/THOR/LI.FI)' },
-      FLR: { chain: 'FLR', nativeDex: 'SparkDEX / OpenOcean v4', rpcUrl: 'https://flare-api.flare.network/ext/C/rpc', dexApi: 'https://open-api.openocean.finance/v4/14/tokenList', crossChainBridge: 'LI.FI StargateV2 ($0-float)' },
-      AVAX: { chain: 'AVAX', nativeDex: 'LFJ / KyberSwap / OpenOcean', rpcUrl: 'https://api.avax.network/ext/bc/C/rpc', dexApi: 'https://open-api.openocean.finance/v4/43114/tokenList', crossChainBridge: 'NEAR 1Click + THORChain + LI.FI + Skip Go ($0-float)' },
-      IOTA: { chain: 'IOTA', nativeDex: 'IOTA Rebased Move', rpcUrl: 'https://api.mainnet.iota.cafe', dexApi: 'https://api.mainnet.iota.cafe', crossChainBridge: 'Requires Funded Federated Solver (Move Ed25519 signer wired; no cross-chain bridge)' },
-      KAS: { chain: 'KAS', nativeDex: 'Kaspa BlockDAG L1', rpcUrl: 'https://api.kaspa.org/info/virtual-chain-blue-score', dexApi: 'https://api.kaspa.org/info/virtual-chain-blue-score', crossChainBridge: 'Requires Funded Federated Solver (PoW BlockDAG without smart-contract AMM)' },
-      DOT: { chain: 'DOT', nativeDex: 'Hydration / AssetHub', rpcUrl: 'https://polkadot-rpc.publicnode.com', dexApi: 'https://chainflip-broker.io/mcp', crossChainBridge: 'Chainflip dot.hub (currently halted upstream) -> Funded Federated Solver' },
-      CC: { chain: 'CC', nativeDex: 'Canton Global Synchronizer (Daml CIP-0056)', rpcUrl: null, dexApi: null, crossChainBridge: 'Requires Funded Canton Splice Participant Solver (permissioned L1)' },
+      HBAR: { chain: 'HBAR', nativeDex: 'SaucerSwap V2', rpcUrl: 'https://mainnet.hashio.io/api', dexApi: 'https://api.saucerswap.finance/v2/pools', crossChainBridge: 'Rubic v2 (when upstream active) + Bonded Federated Solver (rfq_bonded_inbound)' },
+      XDC: { chain: 'XDC', nativeDex: 'XSwap V3', rpcUrl: 'https://erpc.xinfin.network', dexApi: 'https://api.geckoterminal.com/api/v2/networks/xdc/dexes/xswap-v3/pools?page=1', crossChainBridge: 'LI.FI Chain 50 + Rubic Cross-Chain v2 ($0-float) + Bonded Solver fallback' },
+      VET: { chain: 'VET', nativeDex: 'Vexchange V2 / BetterSwap', rpcUrl: 'https://mainnet.vechain.org/blocks/best', dexApi: 'https://mainnet.vechain.org/blocks/best', crossChainBridge: 'Bonded Federated Solver (rfq_bonded_inbound) + optional ChangeNOW v2' },
+      SUI: { chain: 'SUI', nativeDex: 'Cetus / Aftermath', rpcUrl: 'https://fullnode.mainnet.sui.io:443', dexApi: 'https://api-sui.cetus.zone/router_v2/find_routes', crossChainBridge: 'NEAR Intents 1Click + LI.FI Mayan CCTP + Rubic v2 ($0-float) + 7-of-10 FROST Vault' },
+      NEAR: { chain: 'NEAR', nativeDex: 'Ref Finance', rpcUrl: 'https://rpc.mainnet.near.org', dexApi: 'https://smartrouter.ref.finance/findPath', crossChainBridge: 'NEAR Intents 1Click + Rubic v2 ($0-float) + 7-of-10 FROST Vault' },
+      XPR: { chain: 'XPR', nativeDex: 'Proton Swaps (proton.swaps) / Alcor', rpcUrl: 'https://proton.greymass.com', dexApi: 'https://proton.alcor.exchange/api/v2/tickers', crossChainBridge: 'Proton Swaps AMM + Bonded Federated Solver (rfq_bonded_inbound)' },
+      FLR: { chain: 'FLR', nativeDex: 'SparkDEX / OpenOcean v4', rpcUrl: 'https://flare-api.flare.network/ext/C/rpc', dexApi: 'https://open-api.openocean.finance/v4/14/tokenList', crossChainBridge: 'LI.FI StargateV2 + Rubic v2 ($0-float)' },
+      AVAX: { chain: 'AVAX', nativeDex: 'LFJ / KyberSwap / OpenOcean', rpcUrl: 'https://api.avax.network/ext/bc/C/rpc', dexApi: 'https://open-api.openocean.finance/v4/43114/tokenList', crossChainBridge: 'NEAR 1Click + THORChain + LI.FI + Relay + Skip Go + Rubic v2 ($0-float)' },
+      IOTA: { chain: 'IOTA', nativeDex: 'IOTA Rebased Move', rpcUrl: 'https://api.mainnet.iota.cafe', dexApi: 'https://api.mainnet.iota.cafe', crossChainBridge: '7-of-10 FROST Vault + Federated Solver + optional ChangeNOW v2' },
+      KAS: { chain: 'KAS', nativeDex: 'Kaspa BlockDAG L1', rpcUrl: 'https://api.kaspa.org/info/virtual-chain-blue-score', dexApi: 'https://api.kaspa.org/info/virtual-chain-blue-score', crossChainBridge: '7-of-10 Schnorr FROST Vault + Federated Solver + optional ChangeNOW v2' },
+      DOT: { chain: 'DOT', nativeDex: 'Hydration / AssetHub', rpcUrl: 'https://polkadot-rpc.publicnode.com', dexApi: 'https://api-v2.rubic.exchange', crossChainBridge: 'Rubic Cross-Chain v2 ($0-float) + Chainflip + 7-of-10 Ed25519 FROST Vault' },
+      CC: { chain: 'CC', nativeDex: 'Canton Global Synchronizer (Daml CIP-0056)', rpcUrl: null, dexApi: null, crossChainBridge: 'Requires Licensed Canton Splice Participant Solver (permissioned L1)' },
     };
   }
 
@@ -5108,6 +5483,42 @@ class SolverChainStateProvider {
       return parseDecimalToAtomic(numPart, 4, { truncate: true });
     }
 
+    if (chain === 'DOT') {
+      const subscan = String(this.rpcUrls.DOT_SUBSCAN || 'https://polkadot.api.subscan.io').replace(/\/+$/, '');
+      try {
+        const resp = await this._httpJson(`${subscan}/api/v2/scan/search`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: { key: address },
+        });
+        const balStr = resp?.data?.account?.balance;
+        if (balStr !== undefined && balStr !== null) {
+          return parseDecimalToAtomic(String(balStr), 10, { truncate: true });
+        }
+      } catch {
+        // non-fatal subscan fallback miss
+      }
+      return 0n;
+    }
+
+    if (chain === 'CC') {
+      const base = String(this.rpcUrls.CC || process.env.CANTON_LEDGER_API_URL || '').replace(/\/+$/, '');
+      if (!base) return 0n;
+      const auth = process.env.CANTON_LEDGER_JWT ? { Authorization: `Bearer ${process.env.CANTON_LEDGER_JWT}` } : {};
+      const resp = await this._httpJson(`${base}/v2/state/active-contracts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...auth },
+        body: { filter: { filtersByParty: { [address]: {} } } },
+      }).catch(() => null);
+      let total = 0n;
+      for (const item of Array.isArray(resp) ? resp : (resp?.activeContracts || [])) {
+        const amt = item?.createdEvent?.createArgument?.amount?.initialAmount ?? item?.payload?.amount?.initialAmount;
+        const parsed = amt !== undefined ? parseCantonDecimalToAtomic(String(amt), 10) : null;
+        if (parsed !== null && parsed > 0n) total += parsed;
+      }
+      return total;
+    }
+
     if (chain === 'ADA') {
       const base = String(this.rpcUrls.ADA).replace(/\/+$/, '');
       const rows = await this._httpJson(`${base}/address_utxos`, {
@@ -5327,6 +5738,70 @@ class SolverChainStateProvider {
         sequence: BigInt(acc.sequence || 0),
       };
     }
+    if (c === 'KAS') {
+      const base = String(this.rpcUrls.KAS || 'https://api.kaspa.org').replace(/\/+$/, '');
+      const rows = await this._httpJson(`${base}/addresses/${encodeURIComponent(address)}/utxos`);
+      const utxos = (Array.isArray(rows) ? rows : []).map((u) => ({
+        txid: u?.outpoint?.transactionId || u?.transactionId,
+        index: Number(u?.outpoint?.index ?? u?.index ?? 0),
+        amountSompi: BigInt(u?.utxoEntry?.amount ?? u?.amount ?? 0),
+        scriptPubKeyHex: u?.utxoEntry?.scriptPublicKey?.scriptPublicKey || u?.scriptPublicKeyHex || '',
+        scriptPubKeyVersion: Number(u?.utxoEntry?.scriptPublicKey?.version ?? 0),
+      }));
+      return { utxos, feeSompi: 10000n };
+    }
+    if (c === 'DOT') {
+      const url = this.rpcUrls.DOT || 'https://polkadot-rpc.publicnode.com';
+      const [nonceRes, rtRes, genRes] = await Promise.all([
+        this._httpJson(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: { jsonrpc: '2.0', id: 1, method: 'system_accountNextIndex', params: [address] } }),
+        this._httpJson(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: { jsonrpc: '2.0', id: 2, method: 'state_getRuntimeVersion', params: [] } }),
+        this._httpJson(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: { jsonrpc: '2.0', id: 3, method: 'chain_getBlockHash', params: [0] } }),
+      ]);
+      let hasCheckMetadataHash = true;
+      try {
+        const metaRes = await this._httpJson(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: { jsonrpc: '2.0', id: 4, method: 'state_getMetadata', params: [] } });
+        hasCheckMetadataHash = resolvePolkadotMetadataV14(metaRes?.result || '').hasCheckMetadataHash;
+      } catch {
+        hasCheckMetadataHash = true;
+      }
+      return {
+        nonce: Number(nonceRes?.result || 0),
+        specVersion: Number(rtRes?.result?.specVersion || 2007002),
+        txVersion: Number(rtRes?.result?.transactionVersion || 26),
+        genesisHashHex: String(genRes?.result || '').replace(/^0x/i, ''),
+        hasCheckMetadataHash,
+      };
+    }
+    if (c === 'XPR') {
+      const base = String(this.rpcUrls.XPR || 'https://proton.greymass.com').replace(/\/+$/, '');
+      const info = await this._httpJson(`${base}/v1/chain/get_info`);
+      return {
+        chainIdHex: info.chain_id,
+        headBlockTimeIso: info.head_block_time,
+        headBlockIdHex: info.head_block_id,
+      };
+    }
+    if (c === 'SUI' || c === 'IOTA') {
+      const url = this.rpcUrls[c] || (c === 'IOTA' ? 'https://api.mainnet.iota.cafe' : 'https://fullnode.mainnet.sui.io:443');
+      const xPfx = c === 'IOTA' ? 'iotax' : 'suix';
+      const coinType = c === 'IOTA' ? '0x2::iota::IOTA' : '0x2::sui::SUI';
+      const [coinsRes, priceRes] = await Promise.all([
+        this._httpJson(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: { jsonrpc: '2.0', id: 1, method: `${xPfx}_getCoins`, params: [address, coinType, null, 20] } }),
+        this._httpJson(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: { jsonrpc: '2.0', id: 2, method: `${xPfx}_getReferenceGasPrice`, params: [] } }),
+      ]);
+      const gasCoins = (coinsRes?.result?.data || []).map((x) => ({
+        objectId: x.coinObjectId,
+        version: x.version,
+        digest: x.digest,
+        balance: x.balance,
+      }));
+      return { gasCoins, gasPrice: BigInt(priceRes?.result || 1000) };
+    }
+    if (c === 'CC') {
+      return {
+        ledgerApiUrl: this.rpcUrls.CC || process.env.CANTON_LEDGER_API_URL || null,
+      };
+    }
     if (c === 'NIGHT') {
       const base = String(this.rpcUrls.ADA).replace(/\/+$/, '');
       const [rows, tips] = await Promise.all([
@@ -5516,6 +5991,10 @@ function createDefaultBroadcasters({ config = {}, rpcUrls = {}, httpReq = httpRe
     ATOM: 'https://cosmos-rest.publicnode.com',
     SUI: 'https://fullnode.mainnet.sui.io:443',
     IOTA: 'https://api.mainnet.iota.cafe',
+    KAS: 'https://api.kaspa.org',
+    DOT: 'https://polkadot-rpc.publicnode.com',
+    XPR: 'https://proton.greymass.com',
+    CC: process.env.CANTON_LEDGER_API_URL || '',
     ...(config.rpcUrls || {}),
     ...rpcUrls,
   };
@@ -5633,6 +6112,29 @@ function createDefaultBroadcasters({ config = {}, rpcUrls = {}, httpReq = httpRe
     },
     SUI: makeMoveBroadcaster(urls.SUI, 'sui_executeTransactionBlock'),
     IOTA: makeMoveBroadcaster(urls.IOTA, 'iota_executeTransactionBlock'),
+    KAS: new KaspaRestAdapter({ apiUrl: urls.KAS }),
+    DOT: new PolkadotRpcAdapter({ rpcUrl: urls.DOT }),
+    XPR: new ProtonAntelopeAdapter({ rpcUrl: urls.XPR }),
+    ...(urls.CC
+      ? {
+          CC: {
+            async broadcastTx(commandPayload, txid) {
+              const auth = process.env.CANTON_LEDGER_JWT ? { Authorization: `Bearer ${process.env.CANTON_LEDGER_JWT}` } : {};
+              const res = await httpReq(`${String(urls.CC).replace(/\/+$/, '')}/v2/commands/submit-and-wait`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', ...auth },
+                body: JSON.stringify(commandPayload),
+                timeoutMs: 12000,
+              });
+              if (res.statusCode < 200 || res.statusCode >= 300) {
+                return { ok: false, error: `Canton HTTP ${res.statusCode}: ${String(res.text || '').slice(0, 140)}` };
+              }
+              const parsed = JSON.parse(res.text || '{}');
+              return { ok: true, txid: parsed?.updateId || parsed?.transactionId || txid };
+            },
+          },
+        }
+      : {}),
   };
 }
 
@@ -5806,7 +6308,7 @@ class DirectL1DeliveryExecutor {
       const to = isToken ? assetCfg.tokenContract : destAddr;
       const value = isToken ? 0n : (resolvedChain === 'HBAR' ? amt * (10n ** 10n) : amt);
       const data = isToken
-        ? encodeErc20Transfer(destAddr, amt)
+        ? `${encodeErc20Transfer(destAddr, amt)}${cleanMemo ? Buffer.from(cleanMemo, 'utf8').toString('hex') : ''}`
         : (cleanMemo ? `0x${Buffer.from(cleanMemo, 'utf8').toString('hex')}` : '0x');
       const signed = signEvmTransaction({
         chainId: cid,
@@ -5944,14 +6446,135 @@ class DirectL1DeliveryExecutor {
     if (resolvedChain === 'SUI' || resolvedChain === 'IOTA') {
       const rawPriv = w.privKey32 || w.secretKeyHex || w.privKeyHex;
       if (!rawPriv) throw new Error(`Missing privKey32/privKeyHex for ${resolvedChain} L1 transfer`);
-      if (!txParams.txBytesBase64) throw new Error(`Missing pre-built Move txBytesBase64 for ${resolvedChain} L1 transfer`);
-      const signed = signMoveTransactionBytes({ txBytesBase64OrBuf: txParams.txBytesBase64, privKey32: rawPriv });
+      const moveWallet = deriveMoveWalletFromPrivKey(rawPriv, resolvedChain);
+      let txBytesToSign = txParams.txBytesBase64 || null;
+      if (!txBytesToSign) {
+        const gasCoins = Array.isArray(txParams.gasCoins) ? txParams.gasCoins : [];
+        if (gasCoins.length === 0) {
+          throw new Error(`Missing Move txBytesBase64 or gasCoins for ${resolvedChain} L1 transfer`);
+        }
+        const builtMove = buildMoveNativeTransferTxBytes({
+          senderAddress: w.address || moveWallet.address,
+          recipientAddress: destAddr,
+          amountAtomic: amt,
+          gasCoins,
+          gasPrice: BigInt(txParams.gasPrice ?? 1000n),
+          gasBudget: BigInt(txParams.gasBudget ?? 10_000_000n),
+          memoText: cleanMemo,
+        });
+        txBytesToSign = builtMove.txBytes;
+      }
+      const signed = signMoveTransactionBytes({ txBytesBase64OrBuf: txBytesToSign, privKey32: rawPriv });
       return {
         chain: resolvedChain,
         txid: normalizeChainTxid(resolvedChain, signed.txDigest),
         vout: 0,
         rawBase64: signed.txBytesBase64,
         serializedSignatureBase64: signed.serializedSignatureBase64,
+        movePayload: {
+          txBytesBase64: signed.txBytesBase64,
+          serializedSignatureBase64: signed.serializedSignatureBase64,
+        },
+        fillMemo: cleanMemo,
+      };
+    }
+
+    if (resolvedChain === 'KAS') {
+      const rawPriv = w.privKey32 || w.secretKeyHex || w.privKeyHex;
+      if (!rawPriv) throw new Error('Missing privKey32/privKeyHex for KAS L1 transfer');
+      const kw = deriveKaspaWalletFromPrivKey(rawPriv, txParams.prefix || 'kaspa');
+      const utxos = Array.isArray(txParams.utxos) ? txParams.utxos : [];
+      if (utxos.length === 0) throw new Error('Missing solver UTXOs for KAS L1 transfer');
+      const unsignedTx = buildUnsignedKaspaTransfer({
+        utxos,
+        toAddress: destAddr,
+        amountSompi: amt,
+        changeAddress: w.address || kw.address,
+        feeSompi: BigInt(txParams.feeSompi ?? 10000n),
+        payloadText: cleanMemo,
+      });
+      const signed = signKaspaTransferSingleKey({ unsignedTx, privKey32: rawPriv });
+      return {
+        chain: 'KAS',
+        txid: normalizeChainTxid('KAS', signed.txid),
+        vout: 0,
+        rpcBody: signed.rpcBody,
+        rawJson: signed.rawJson,
+        fillMemo: cleanMemo,
+      };
+    }
+
+    if (resolvedChain === 'DOT') {
+      const rawPriv = w.privKey32 || w.secretKeyHex || w.privKeyHex;
+      if (!rawPriv) throw new Error('Missing privKey32/privKeyHex for DOT L1 transfer');
+      const dw = derivePolkadotWalletFromPrivKey(rawPriv, 0);
+      const built = buildPolkadotTransferExtrinsic({
+        signerPub32: dw.pubKey32,
+        toAddress: destAddr,
+        amountPlanck: amt,
+        nonce: Number(txParams.nonce ?? 0),
+        specVersion: Number(txParams.specVersion ?? 2007002),
+        txVersion: Number(txParams.txVersion ?? 26),
+        genesisHashHex: txParams.genesisHashHex || '91b171bb158e2d3848fa23a9f1c25182fb8e20313b2c1eb49219da7a70ce90c3',
+        blockHashHex: txParams.blockHashHex || null,
+        hasCheckMetadataHash: txParams.hasCheckMetadataHash !== false,
+        memoText: cleanMemo,
+      });
+      const signed = signPolkadotExtrinsicSingleKey({ built, privKey32: rawPriv });
+      return {
+        chain: 'DOT',
+        txid: normalizeChainTxid('DOT', signed.txid),
+        vout: 0,
+        rawHex: signed.extrinsicHex,
+        fillMemo: cleanMemo,
+      };
+    }
+
+    if (resolvedChain === 'XPR') {
+      const rawPriv = w.privKey32 || w.secretKeyHex || w.privKeyHex;
+      if (!rawPriv) throw new Error('Missing privKey32/privKeyHex for XPR L1 transfer');
+      const fromAccount = w.account || w.address;
+      if (!fromAccount) throw new Error('Missing Proton account name for XPR L1 transfer');
+      const signed = buildAndSignProtonTransfer({
+        fromAccount,
+        permission: w.permission || 'active',
+        toAccount: destAddr,
+        amountAtomic: amt,
+        memo: cleanMemo || '',
+        chainIdHex: txParams.chainIdHex || '384da888112027f0321850a169f737c33e53b388aad48b5adace4bab97f437e0',
+        headBlockTimeIso: txParams.headBlockTimeIso || new Date().toISOString().replace('Z', ''),
+        headBlockIdHex: txParams.headBlockIdHex || null,
+        refBlockNum: txParams.refBlockNum ?? null,
+        refBlockPrefix: txParams.refBlockPrefix ?? null,
+        privKey32: rawPriv,
+      });
+      return {
+        chain: 'XPR',
+        txid: normalizeChainTxid('XPR', signed.txid),
+        vout: 0,
+        pushTransactionBody: signed.pushTransactionBody,
+        rawHex: signed.packedTrxHex,
+        fillMemo: cleanMemo,
+      };
+    }
+
+    if (resolvedChain === 'CC') {
+      const senderParty = w.partyId || w.address || w.account;
+      if (!senderParty) throw new Error('Missing Canton PartyId for CC L1 transfer');
+      const commandPayload = buildCantonTransferCommand({
+        senderParty,
+        receiverParty: destAddr,
+        amountAtomic: amt,
+        decimals: Number(assetCfg.decimals ?? 10),
+        amuletContractIds: txParams.amuletContractIds || [],
+        amuletRulesContractId: txParams.amuletRulesContractId || null,
+        memoText: cleanMemo || '',
+      });
+      return {
+        chain: 'CC',
+        txid: commandPayload.commandId,
+        vout: 0,
+        commandPayload,
         fillMemo: cleanMemo,
       };
     }
@@ -6240,10 +6863,12 @@ class DirectL1DeliveryExecutor {
     if (!this.chainStateProvider) return txParams || {};
     const c = String(chain || '').toUpperCase();
     const needsHydrate =
-      ((c === 'BTC' || c === 'LTC' || c === 'ADA' || c === 'NIGHT' || c === 'DOGE' || c === 'DASH' || c === 'ZEC') && (!Array.isArray(txParams.utxos) || txParams.utxos.length === 0)) ||
+      ((c === 'BTC' || c === 'LTC' || c === 'ADA' || c === 'NIGHT' || c === 'DOGE' || c === 'DASH' || c === 'ZEC' || c === 'KAS') && (!Array.isArray(txParams.utxos) || txParams.utxos.length === 0)) ||
       (c === 'XMR' && (!Array.isArray(txParams.inputs) || txParams.inputs.length === 0)) ||
       ((c === 'XRP' || c === 'XAH' || c === 'XLM' || c === 'ATOM') && txParams.sequence === undefined) ||
-      ((c === 'ETH' || c === 'AVAX' || c === 'FLR' || c === 'XDC' || c === 'HBAR') && txParams.nonce === undefined) ||
+      ((c === 'ETH' || c === 'AVAX' || c === 'FLR' || c === 'XDC' || c === 'HBAR' || c === 'DOT') && txParams.nonce === undefined) ||
+      ((c === 'SUI' || c === 'IOTA') && !txParams.txBytesBase64 && (!Array.isArray(txParams.gasCoins) || txParams.gasCoins.length === 0)) ||
+      (c === 'XPR' && !txParams.headBlockIdHex && txParams.refBlockNum === undefined) ||
       (c === 'VET' && !txParams.blockRef) ||
       (c === 'SOL' && !txParams.recentBlockhash) ||
       (c === 'ALGO' && (!txParams.firstValid || !txParams.genesisHashBase64)) ||
@@ -6263,7 +6888,7 @@ class DirectL1DeliveryExecutor {
       return { ...built, broadcastRes };
     }
     if (broadcaster && typeof broadcaster.broadcastTx === 'function') {
-      const payload = built.rawHex || built.signedBytes || built.rawBase64;
+      const payload = built.movePayload || built.rpcBody || built.pushTransactionBody || built.commandPayload || built.rawHex || built.signedBytes || built.rawBase64;
       const broadcastRes = await broadcaster.broadcastTx(payload, built.txid);
       if (broadcastRes && broadcastRes.ok === false) {
         throw new Error(`${built.chain} L1 broadcast failed: ${broadcastRes.error || broadcastRes.reason || broadcastRes.engineResult || 'rejected'}`);
@@ -7290,6 +7915,10 @@ module.exports = {
   AlgorandVestigeDexVenue,
   CardanoMinswapDexVenue,
   ChainflipVenue,
+  MayaProtocolVenue,
+  RelayIntentsVenue,
+  RubicCrossChainVenue,
+  ProtonSwapsDexVenue,
   EcosystemNativeDexRegistry,
   NearIntents1ClickVenue,
   ThorchainMayaVenue,

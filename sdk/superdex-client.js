@@ -20,7 +20,7 @@ const SUPPORTED_CHAINS = [
   'BTC', 'LTC', 'XMR', 'ZEC', 'DASH', 'SOL', 'ALGO', 'NEAR', 'ADA', 'XRP', 'XAH', 'XLM',
   'ETH', 'HBAR', 'XDC', 'XPR', 'DOGE', 'AVAX', 'CC', 'SUI', 'ATOM', 'DOT', 'FLR', 'NIGHT', 'VET', 'KAS', 'IOTA',
 ];
-const VALID_EXECUTION_MODES = new Set(['rfq_vault', 'native_l1_dex', 'passthrough_upstream', 'multihop_auto_relay']);
+const VALID_EXECUTION_MODES = new Set(['rfq_vault', 'rfq_bonded_inbound', 'native_l1_dex', 'passthrough_upstream', 'multihop_auto_relay']);
 
 /**
  * Derives a deterministic 32-byte hex private key for non-custodial in-RAM multi-hop

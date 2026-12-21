@@ -40,7 +40,7 @@ const SUPPORTED_CHAIN_SET = new Set(SUPPORTED_CHAINS);
 
 const BPS_DENOM = 10000n;
 const SLOW_FINALITY_CHAINS = new Set(['XMR', 'BTC', 'LTC', 'ZEC', 'DASH', 'ADA', 'ETH', 'DOGE', 'XDC', 'VET', 'KAS']);
-const DEFAULT_VAULT_INPUT_CHAINS = new Set(['BTC', 'LTC', 'XMR', 'ADA', 'SOL', 'ALGO', 'NEAR', 'XAH', 'XRP', 'XLM']);
+const DEFAULT_VAULT_INPUT_CHAINS = new Set(['BTC', 'LTC', 'XMR', 'ADA', 'SOL', 'ALGO', 'NEAR', 'XAH', 'XRP', 'XLM', 'KAS', 'SUI', 'IOTA', 'DOT']);
 const TERMINAL_INTENT_STATUSES = new Set(['settled', 'cancelled', 'expired', 'refunded', 'failed']);
 const RESERVATION_STORE_CORRUPTED = 'RESERVATION_STORE_CORRUPTED';
 
@@ -1751,6 +1751,14 @@ class FederatedSolverMesh {
       if (i.status === 'open') return true;
       if (
         i.status === 'locked' &&
+        i.winningSolver === this.trader &&
+        i.fundedFromSolverInbound === true &&
+        !i.deliveryClaim?.txid
+      ) {
+        return true;
+      }
+      if (
+        i.status === 'locked' &&
         i.winningSolver !== this.trader &&
         Number(i.auctionEndsAtRound || 0) >= currentRound &&
         Number(i.auctionEndsAtRound || 0) > 0
@@ -1819,14 +1827,19 @@ class FederatedSolverMesh {
         }
       }
 
-      const isOutbid = intent.status === 'locked';
+      const isPreLockedBondedInbound = Boolean(
+        intent.status === 'locked' &&
+        intent.winningSolver === this.trader &&
+        intent.fundedFromSolverInbound === true
+      );
+      const isOutbid = intent.status === 'locked' && !isPreLockedBondedInbound;
       let requiredFloor = minOut;
       if (isOutbid) {
         const prevPromised = BigInt(intent.promisedAmountOut || intent.minAmountOut);
         const bpsDelta = (prevPromised * this.minOutbidBps) / BPS_DENOM;
         requiredFloor = prevPromised + (bpsDelta > 0n ? bpsDelta : 1n);
       }
-      if (netOut < requiredFloor) {
+      if (!isPreLockedBondedInbound && netOut < requiredFloor) {
         actions.push({
           clusterId: clusterKey,
           intentId: intent.id,
@@ -1836,17 +1849,19 @@ class FederatedSolverMesh {
         continue;
       }
 
-      const surplus = netOut - minOut;
+      const surplus = netOut > minOut ? netOut - minOut : 0n;
       const edgeBps = minOut > 0n ? (surplus * BPS_DENOM) / minOut : 0n;
-      if (edgeBps < this.minEdgeBps) {
+      if (!isPreLockedBondedInbound && edgeBps < this.minEdgeBps) {
         actions.push({ clusterId: clusterKey, intentId: intent.id, status: 'skipped', reason: 'edge_below_min_threshold' });
         continue;
       }
 
-      const promisedAmountOut = this.deliverBestNetOut ? netOut : requiredFloor;
-      const wantL1Payout = !cluster.isLocal || this.localSolverPayoutMode === 'l1';
+      const promisedAmountOut = isPreLockedBondedInbound
+        ? BigInt(intent.promisedAmountOut || intent.minAmountOut)
+        : (this.deliverBestNetOut ? netOut : requiredFloor);
+      const wantL1Payout = !intent.fundedFromSolverInbound && (!cluster.isLocal || this.localSolverPayoutMode === 'l1');
       const solverPayoutAddr = wantL1Payout ? (solverAddrs[intent.inputChain] || null) : null;
-      if (!cluster.isLocal && !solverPayoutAddr) {
+      if (!cluster.isLocal && !intent.fundedFromSolverInbound && !solverPayoutAddr) {
         actions.push({ clusterId: clusterKey, intentId: intent.id, status: 'skipped', reason: `missing_solver_l1_payout_addr:${intent.inputChain}` });
         continue;
       }
@@ -1858,20 +1873,23 @@ class FederatedSolverMesh {
           status: isOutbid ? 'planned_outbid' : 'planned',
           venue: best.venue,
           promisedAmountOut: promisedAmountOut.toString(),
-          solverPayoutMode: solverPayoutAddr ? 'l1' : 'balance',
+          solverPayoutMode: intent.fundedFromSolverInbound ? 'direct_inbound' : (solverPayoutAddr ? 'l1' : 'balance'),
         });
         continue;
       }
 
       const solverSourceAddr = solverAddrs[intent.destChain] || null;
-      const lockRes = await this._submitCluster(client, clusterKey, {
-        action: isOutbid ? 'bid_rfq_intent' : 'lock_rfq_intent',
-        intentId: intent.id,
-        promisedAmountOut: promisedAmountOut.toString(),
-        solverPayoutMode: solverPayoutAddr ? 'l1' : 'balance',
-        ...(solverPayoutAddr ? { solverPayoutAddr } : {}),
-        ...(solverSourceAddr ? { solverSourceAddr } : {}),
-      });
+      let lockRes = { ok: true, preLockedBondedInbound: true };
+      if (!isPreLockedBondedInbound) {
+        lockRes = await this._submitCluster(client, clusterKey, {
+          action: isOutbid ? 'bid_rfq_intent' : 'lock_rfq_intent',
+          intentId: intent.id,
+          promisedAmountOut: promisedAmountOut.toString(),
+          solverPayoutMode: solverPayoutAddr ? 'l1' : 'balance',
+          ...(solverPayoutAddr ? { solverPayoutAddr } : {}),
+          ...(solverSourceAddr ? { solverSourceAddr } : {}),
+        });
+      }
 
       // Zero-trust BFT quorum ownership verification before sending native L1 funds
       const verifyRes = await this._queryCluster(client, { type: 'rfq_intent', intentId: intent.id }).catch(() => null);
@@ -2050,6 +2068,9 @@ class SolverQuoteResponder {
     scopeKey = null,
     lockedSwapHoldMs = 15 * 60 * 1000,
     slowChainLockedHoldMs = 30 * 60 * 1000,
+    allowBondedInbound = true,
+    allowJitSourcingQuote = false,
+    jitFundingAssets = ['USDC_SOL', 'SOL', 'XRP', 'ETH', 'BTC', 'XAH'],
     nowFn = () => Date.now(),
     logger = () => {},
   } = {}) {
@@ -2081,6 +2102,11 @@ class SolverQuoteResponder {
     this.routeCacheTtlMs = Math.max(0, Number(routeCacheTtlMs ?? 2000));
     this.lockedSwapHoldMs = Math.max(60_000, Number(lockedSwapHoldMs || 15 * 60 * 1000));
     this.slowChainLockedHoldMs = Math.max(this.lockedSwapHoldMs, Number(slowChainLockedHoldMs || 30 * 60 * 1000));
+    this.allowBondedInbound = allowBondedInbound !== false;
+    this.allowJitSourcingQuote = Boolean(allowJitSourcingQuote);
+    this.jitFundingAssets = Array.isArray(jitFundingAssets) && jitFundingAssets.length > 0
+      ? jitFundingAssets.map((a) => String(a || '').trim().toUpperCase()).filter(Boolean)
+      : ['USDC_SOL', 'SOL', 'XRP', 'ETH', 'BTC', 'XAH'];
     this.nowFn = typeof nowFn === 'function' ? nowFn : () => Date.now();
     this.logger = logger;
 
@@ -2844,7 +2870,14 @@ class SolverQuoteResponder {
       Boolean(this.config?.vaultAccounts?.[inChain]) ||
       Boolean(reqObj.vaultAddresses?.[inChain]) ||
       reqObj.allowNonVaultInput === true;
-    if (reqObj.executionMode !== 'passthrough_upstream' && !hasInputVault) {
+    const solverInboundAddr = this._sourceAddressForChain(inChain);
+    const useBondedInbound = Boolean(
+      reqObj.executionMode !== 'passthrough_upstream' &&
+      !hasInputVault &&
+      this.allowBondedInbound &&
+      solverInboundAddr
+    );
+    if (reqObj.executionMode !== 'passthrough_upstream' && !hasInputVault && !useBondedInbound) {
       return null;
     }
 
@@ -2934,6 +2967,7 @@ class SolverQuoteResponder {
 
       let requiredByAsset = null;
       const spendableByAsset = {};
+      let jitSourcedFrom = null;
       if (this.requireSpendableInventory) {
         if (!this.inventoryProvider && !this.chainStateProvider) {
           this.logger('[quote-responder] Refusing to sign quote: requireSpendableInventory=true without inventory/chainStateProvider');
@@ -2955,17 +2989,61 @@ class SolverQuoteResponder {
           const liveSpendable = await this._fetchLiveSpendableAtomic(asset, nowMs);
           spendableByAsset[asset] = liveSpendable.toString();
         }
+        // If direct outputAsset spendable balance is insufficient AND JIT sourcing from solver
+        // funding assets is enabled, check whether a liquid funding asset can source outputAsset!
+        const directOutLive = BigInt(spendableByAsset[outputAsset] || '0');
+        const directOutReserved = this.getReservedAtomic(outputAsset, nowMs);
+        const directOutFree = directOutLive > directOutReserved ? (directOutLive - directOutReserved) : 0n;
+        if (directOutFree < requiredByAsset[outputAsset] && this.allowJitSourcingQuote) {
+          const outNeeded = requiredByAsset[outputAsset];
+          for (const fundAsset of this.jitFundingAssets) {
+            if (fundAsset === outputAsset) continue;
+            const fundLive = await this._fetchLiveSpendableAtomic(fundAsset, nowMs);
+            const fundReserved = this.getReservedAtomic(fundAsset, nowMs);
+            const fundFree = fundLive > fundReserved ? (fundLive - fundReserved) : 0n;
+            if (fundFree <= 0n) continue;
+            // Quote how much outputAsset we get per unit of fundAsset, then compute required fundAsset + 3% buffer
+            const fundDec = Number(this.config?.assets?.[fundAsset]?.decimals ?? 6);
+            const probeIn = 10n ** BigInt(Math.max(0, Math.min(18, fundDec)));
+            const probeQ = await this.router.quoteBestRoute({
+              inputAsset: fundAsset,
+              outputAsset,
+              amountInAtomic: probeIn,
+            }).catch(() => null);
+            const probeOut = BigInt(probeQ?.best?.amountOutAtomic || '0');
+            if (probeOut <= 0n) continue;
+            const estFundNeeded = ((outNeeded * probeIn + probeOut - 1n) / probeOut) * 10300n / 10000n;
+            if (estFundNeeded > 0n && fundFree >= estFundNeeded) {
+              const nextReq = { ...requiredByAsset };
+              delete nextReq[outputAsset];
+              nextReq[fundAsset] = (nextReq[fundAsset] || 0n) + estFundNeeded;
+              requiredByAsset = nextReq;
+              spendableByAsset[fundAsset] = fundLive.toString();
+              jitSourcedFrom = fundAsset;
+              break;
+            }
+          }
+        }
       }
 
+      const preQuoteId = `sq_${crypto.randomBytes(8).toString('hex')}`;
       const signed = signExecutableSolverQuote(
         {
+          quoteId: preQuoteId,
           clusterId: clusterId || reqObj.clusterId || this.clusterId || null,
+          executionMode: useBondedInbound ? 'rfq_bonded_inbound' : 'rfq_vault',
+          ...(useBondedInbound
+            ? {
+                depositAddress: solverInboundAddr,
+                depositMemo: `SDEX1:IN:${preQuoteId}`,
+              }
+            : {}),
           inputAsset,
           outputAsset,
           amountInAtomic: amountInBig.toString(),
           guaranteedOutAtomic: bestQuoteData.guaranteedOutAtomic,
           activateXahAccount: wantActivateXah,
-          venue: bestQuoteData.venue,
+          venue: jitSourcedFrom ? `${bestQuoteData.venue}+jit(${jitSourcedFrom})` : bestQuoteData.venue,
           route: bestQuoteData.route,
           hopCount: bestQuoteData.hopCount,
           ...(Array.isArray(bestQuoteData.legs) ? { legs: bestQuoteData.legs } : {}),

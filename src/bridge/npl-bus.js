@@ -31,6 +31,9 @@ const {
 const { solanaAddressFromEd25519Pub } = require('../chains/solana');
 const { encodeAlgorandAddress } = require('../chains/algorand');
 const { nearImplicitAccountFromEd25519Pub } = require('../chains/near');
+const { kaspaAddressFromSchnorrPub32, kaspaScriptPubKeyFromAddress } = require('../chains/kaspa');
+const { moveAddressFromEd25519Pub } = require('../chains/sui-iota');
+const { encodePolkadotSs58 } = require('../chains/polkadot');
 const {
   encodeMoneroAddress,
   deriveMoneroSubaddress,
@@ -627,6 +630,12 @@ async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, sealedVault
         ? masterlessXrplAddr
         : deriveClassicAddressFromEd25519Pub(crypto.createHash('sha256').update(edPkg.groupPubKey).digest()));
     const xlmVaultAddress = meta.vaultAddresses?.XLM || config.vaultAccounts?.XLM || encodeStellarPublicKey(edPkg.groupPubKey);
+    const kasPrefix = config.kasNetwork && config.kasNetwork !== 'mainnet' ? 'kaspatest' : 'kaspa';
+    const kasVaultAddress = meta.vaultAddresses?.KAS || config.vaultAccounts?.KAS || kaspaAddressFromSchnorrPub32(btcPkg.taproot.outputPubX, kasPrefix);
+    const kasScriptPubKeyHex = meta.kasScriptPubKeyHex || kaspaScriptPubKeyFromAddress(kasVaultAddress).toString('hex');
+    const suiVaultAddress = meta.vaultAddresses?.SUI || config.vaultAccounts?.SUI || moveAddressFromEd25519Pub(edPkg.groupPubKey);
+    const iotaVaultAddress = meta.vaultAddresses?.IOTA || config.vaultAccounts?.IOTA || moveAddressFromEd25519Pub(edPkg.groupPubKey);
+    const dotVaultAddress = meta.vaultAddresses?.DOT || config.vaultAccounts?.DOT || encodePolkadotSs58(edPkg.groupPubKey, 0);
     const vaultAddresses = {
       ...meta.vaultAddresses,
       LTC: ltcVaultAddress,
@@ -638,6 +647,10 @@ async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, sealedVault
       XRP: xrpVaultAccount,
       XLM: xlmVaultAddress,
       ADA: adaVaultAddress,
+      KAS: kasVaultAddress,
+      SUI: suiVaultAddress,
+      IOTA: iotaVaultAddress,
+      DOT: dotVaultAddress,
     };
     return {
       ready: true,
@@ -650,6 +663,7 @@ async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, sealedVault
       vaultAddresses,
       btcScriptPubKeyHex: meta.btcScriptPubKeyHex,
       ltcScriptPubKeyHex,
+      kasScriptPubKeyHex,
       adaAddressHex,
       xmrViewPrivHex: xmrView.viewPrivHex,
       xmrViewPubHex: xmrView.viewPubHex,
@@ -751,6 +765,12 @@ async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, sealedVault
   const solVaultAddress = config.vaultAccounts?.SOL || solanaAddressFromEd25519Pub(edPkg.groupPubKey);
   const algoVaultAddress = config.vaultAccounts?.ALGO || encodeAlgorandAddress(edPkg.groupPubKey);
   const nearVaultAddress = config.vaultAccounts?.NEAR || nearImplicitAccountFromEd25519Pub(edPkg.groupPubKey);
+  const kasPrefix = config.kasNetwork && config.kasNetwork !== 'mainnet' ? 'kaspatest' : 'kaspa';
+  const kasVaultAddress = config.vaultAccounts?.KAS || kaspaAddressFromSchnorrPub32(btcPkg.taproot.outputPubX, kasPrefix);
+  const kasScriptPubKeyHex = kaspaScriptPubKeyFromAddress(kasVaultAddress).toString('hex');
+  const suiVaultAddress = config.vaultAccounts?.SUI || moveAddressFromEd25519Pub(edPkg.groupPubKey);
+  const iotaVaultAddress = config.vaultAccounts?.IOTA || moveAddressFromEd25519Pub(edPkg.groupPubKey);
+  const dotVaultAddress = config.vaultAccounts?.DOT || encodePolkadotSs58(edPkg.groupPubKey, 0);
 
   const vaultAddresses = {
     BTC: btcVaultAddress,
@@ -763,6 +783,10 @@ async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, sealedVault
     XRP: xrpVaultAccount,
     XLM: xlmVaultAddress,
     ADA: adaVaultAddress,
+    KAS: kasVaultAddress,
+    SUI: suiVaultAddress,
+    IOTA: iotaVaultAddress,
+    DOT: dotVaultAddress,
   };
 
   saveKeyShareAtomic(keyDir, 'btc-schnorr.json', btcPkg, enclaveOpts);
@@ -773,6 +797,7 @@ async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, sealedVault
     vaultAddresses,
     btcScriptPubKeyHex,
     ltcScriptPubKeyHex,
+    kasScriptPubKeyHex,
     adaAddressHex,
     xmrViewPubHex: xmrView.viewPubHex,
     peerL1Signers,
@@ -790,6 +815,7 @@ async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, sealedVault
     vaultAddresses,
     btcScriptPubKeyHex,
     ltcScriptPubKeyHex,
+    kasScriptPubKeyHex,
     adaAddressHex,
     xmrViewPrivHex: xmrView.viewPrivHex,
     xmrViewPubHex: xmrView.viewPubHex,

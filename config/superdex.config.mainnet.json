@@ -356,6 +356,127 @@
       ],
       "startHeight": null,
       "maxBlocksPerRound": 3
+    },
+    "ltc": {
+      "esploraUrls": [
+        "https://litecoinspace.org/api"
+      ],
+      "startHeight": null
+    },
+    "zec": {
+      "blockchairUrls": [
+        "https://api.blockchair.com/zcash"
+      ]
+    },
+    "dash": {
+      "blockcypherUrls": [
+        "https://api.blockcypher.com/v1/dash/main"
+      ],
+      "insightUrls": [
+        "https://insight.dash.org/insight-api"
+      ]
+    },
+    "doge": {
+      "blockcypherUrls": [
+        "https://api.blockcypher.com/v1/doge/main"
+      ]
+    },
+    "sol": {
+      "rpcUrls": [
+        "https://api.mainnet-beta.solana.com",
+        "https://solana-rpc.publicnode.com"
+      ]
+    },
+    "algo": {
+      "algodUrls": [
+        "https://mainnet-api.algonode.cloud"
+      ],
+      "indexerUrls": [
+        "https://mainnet-idx.algonode.cloud"
+      ]
+    },
+    "near": {
+      "rpcUrls": [
+        "https://rpc.mainnet.near.org",
+        "https://near-rpc.publicnode.com"
+      ]
+    },
+    "eth": {
+      "rpcUrls": [
+        "https://ethereum-rpc.publicnode.com",
+        "https://eth.llamarpc.com"
+      ]
+    },
+    "avax": {
+      "rpcUrls": [
+        "https://avalanche-c-chain-rpc.publicnode.com",
+        "https://api.avax.network/ext/bc/C/rpc"
+      ]
+    },
+    "flr": {
+      "rpcUrls": [
+        "https://flare-api.flare.network/ext/C/rpc"
+      ]
+    },
+    "xdc": {
+      "rpcUrls": [
+        "https://erpc.xinfin.network",
+        "https://rpc.ankr.com/xdc"
+      ]
+    },
+    "hbar": {
+      "rpcUrls": [
+        "https://mainnet.hashio.io/api"
+      ],
+      "mirrorUrls": [
+        "https://mainnet-public.mirrornode.hedera.com"
+      ]
+    },
+    "vet": {
+      "thorUrls": [
+        "https://mainnet.vechain.org"
+      ]
+    },
+    "sui": {
+      "rpcUrls": [
+        "https://fullnode.mainnet.sui.io:443",
+        "https://sui-rpc.publicnode.com"
+      ]
+    },
+    "iota": {
+      "rpcUrls": [
+        "https://api.mainnet.iota.cafe"
+      ]
+    },
+    "atom": {
+      "lcdUrls": [
+        "https://cosmos-rest.publicnode.com",
+        "https://rest.cosmos.directory/cosmoshub"
+      ]
+    },
+    "dot": {
+      "rpcUrls": [
+        "https://polkadot-rpc.publicnode.com",
+        "https://rpc.ibp.network/polkadot"
+      ],
+      "subscanUrls": [
+        "https://polkadot.api.subscan.io"
+      ]
+    },
+    "kas": {
+      "apiUrls": [
+        "https://api.kaspa.org"
+      ]
+    },
+    "xpr": {
+      "rpcUrls": [
+        "https://proton.greymass.com",
+        "https://proton.eosusa.io",
+        "https://proton.cryptolions.io"
+      ]
+    },
+    "cc": {
+      "ledgerApiUrl": null
     }
   },
   "expectedCodeHash": null

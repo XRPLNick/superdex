@@ -47,6 +47,9 @@ const {
   matureXmrChangeOutput,
   selectXmrOutputsForPayout,
   buildXmrSweepSelection,
+  recordConfirmedKasUtxo,
+  selectKasUtxosForPayout,
+  buildKasSweepSelection,
 } = require('./vaults');
 const { decodeMoneroAddress, isCanonicalScalar, estimateMoneroFeePiconero } = require('../chains/monero');
 const { verifyPayChannelClaim, verifyEverlinkChannelBind } = require('../chains/tx-codecs');
@@ -85,6 +88,7 @@ function createInitialState(config = {}, {
   vaultAddresses = {},
   vaultScriptPubKeyHex = null,
   vaultLtcScriptPubKeyHex = null,
+  vaultKasScriptPubKeyHex = null,
   vaultAdaAddressHex = null,
   xmrSubaddressPool = {},
   signerList = null,
@@ -101,6 +105,7 @@ function createInitialState(config = {}, {
     vaultAddresses: { ...vaultAddresses },
     vaultScriptPubKeyHex: vaultScriptPubKeyHex ? vaultScriptPubKeyHex.toLowerCase() : null,
     vaultLtcScriptPubKeyHex: vaultLtcScriptPubKeyHex ? vaultLtcScriptPubKeyHex.toLowerCase() : null,
+    vaultKasScriptPubKeyHex: vaultKasScriptPubKeyHex ? vaultKasScriptPubKeyHex.toLowerCase() : null,
     vaultAdaAddressHex: vaultAdaAddressHex ? vaultAdaAddressHex.toLowerCase() : null,
     xmrSubaddressPool: { ...xmrSubaddressPool },
     signerList: signerList ? { ...signerList } : null,
@@ -117,6 +122,7 @@ function createInitialState(config = {}, {
     solverRegistry: {},
     btcUtxos: {},
     ltcUtxos: {},
+    kasUtxos: {},
     adaUtxos: {},
     xmrOutputs: {},
     payChannels: {},
@@ -268,6 +274,9 @@ function verifySignedExecutableSolverQuote(
       publicKeyHex: pubHex,
       guaranteedOutAtomic: guaranteedOut.toString(),
       venue: String(signedQuote.venue || 'direct_l1_solver').slice(0, 64),
+      executionMode: String(signedQuote.executionMode || 'rfq_vault').slice(0, 32),
+      depositAddress: signedQuote.depositAddress ? String(signedQuote.depositAddress).trim() : null,
+      depositMemo: signedQuote.depositMemo ? String(signedQuote.depositMemo).trim() : null,
       expiresAtMs,
     };
   } catch (err) {
@@ -549,13 +558,54 @@ function slashRfqSolverBond(state, intent) {
 
 function sweepRfqIntents(state, config, intents, outputs, round) {
   const entries = Object.values(state.rfqIntents || {})
-    .filter((i) => i && (i.status === 'open' || i.status === 'locked' || i.status === 'delivery_submitted'))
+    .filter((i) => i && (i.status === 'awaiting_inbound' || i.status === 'open' || i.status === 'locked' || i.status === 'delivery_submitted'))
     .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
   for (const intent of entries) {
+    if (intent.status === 'awaiting_inbound' && state.lastRound > Number(intent.expiresAtRound || 0)) {
+      const bondAmt = BigInt(intent.solverBondAmount || '0');
+      if (bondAmt > 0n && intent.reservedSolver && intent.solverBondAsset) {
+        creditBalance(state, intent.reservedSolver, intent.solverBondAsset, bondAmt);
+        intent.solverBondAmount = '0';
+        intent.solverBondAsset = null;
+      }
+      intent.status = 'expired';
+      intent.closedRound = state.lastRound;
+      outputs.push({
+        type: 'rfq_bonded_inbound_expired',
+        intentId: intent.id,
+        trader: intent.trader,
+        asset: intent.inputAsset,
+        amount: intent.amountIn,
+      });
+      continue;
+    }
+
     if (intent.status === 'locked' && state.lastRound > Number(intent.claimExpiresAtRound || 0)) {
       const prevSolver = intent.winningSolver;
       const slashed = slashRfqSolverBond(state, intent);
+      if (intent.fundedFromSolverInbound) {
+        // Solver received user's verified L1 inbound but failed to deliver: bond slashed to trader, close intent!
+        intent.status = 'expired';
+        intent.closedRound = state.lastRound;
+        if (prevSolver) {
+          const reg = touchSolverRegistry(state, prevSolver);
+          if (reg) {
+            reg.locksExpired = Number(reg.locksExpired || 0) + 1;
+            if (BigInt(slashed || '0') > 0n) reg.slashedCount = Number(reg.slashedCount || 0) + 1;
+          }
+        }
+        outputs.push({
+          type: 'rfq_bonded_inbound_slashed',
+          intentId: intent.id,
+          trader: intent.trader,
+          previousSolver: prevSolver,
+          slashedBond: slashed,
+          asset: intent.inputAsset,
+          amount: intent.amountIn,
+        });
+        continue;
+      }
       intent.status = 'open';
       intent.winningSolver = null;
       intent.promisedAmountOut = null;
@@ -586,7 +636,9 @@ function sweepRfqIntents(state, config, intents, outputs, round) {
     if ((intent.status === 'open' || intent.status === 'delivery_submitted') && state.lastRound > Number(intent.expiresAtRound || 0)) {
       const prevSolver = intent.winningSolver;
       const slashed = intent.status === 'delivery_submitted' ? slashRfqSolverBond(state, intent) : '0';
-      refundRfqInput(state, config, intents, outputs, intent, round, `rfq_expired_refund:${intent.id}`);
+      if (!intent.fundedFromSolverInbound) {
+        refundRfqInput(state, config, intents, outputs, intent, round, `rfq_expired_refund:${intent.id}`);
+      }
       intent.status = 'expired';
       intent.closedRound = state.lastRound;
       if (intent.deliveryClaim) {
@@ -937,6 +989,48 @@ function emitOutboundPayoutOrDelay(state, config, intents, outputs, {
     return { emitted: true, intent };
   }
 
+  if (chain === 'KAS') {
+    const sel = selectKasUtxosForPayout(state, config, {
+      recipientAddress: cleanDest,
+      amountSompi: amt,
+    });
+    if (!sel.ok) {
+      const queued = {
+        id: makeIntentId(state, 'delay-kas'),
+        asset: assetKey,
+        destChain: 'KAS',
+        destAddr: cleanDest,
+        amount: amt.toString(),
+        reason: `${reason}:${sel.error}`,
+        trader,
+        queuedAtMs: timestampMs,
+      };
+      state.delayedWithdrawals.push(queued);
+      outputs.push({ type: 'kas_payout_deferred', id: queued.id, error: sel.error });
+      return { emitted: false, queued: true, id: queued.id };
+    }
+    if (alreadyAccountedInVault) {
+      const totalSpend = amt + BigInt(sel.feeSompi);
+      const curVault = getVaultTotal(state, 'KAS');
+      adjustVaultTotal(state, 'KAS', -(totalSpend > curVault ? curVault : totalSpend));
+    }
+    const intent = {
+      id: makeIntentId(state, 'kas-pay'),
+      type: 'kas_frost_payout',
+      chain: 'KAS',
+      asset: 'KAS',
+      destAddr: cleanDest,
+      amount: amt.toString(),
+      reason,
+      trader,
+      inputs: sel.inputs,
+      outputs: sel.outputs,
+      feeSompi: sel.feeSompi,
+    };
+    intents.push(intent);
+    return { emitted: true, intent };
+  }
+
   if (alreadyAccountedInVault) {
     adjustVaultTotal(state, assetKey, -amt);
   }
@@ -948,6 +1042,9 @@ function emitOutboundPayoutOrDelay(state, config, intents, outputs, {
     SOL: 'solana_payment',
     ALGO: 'algorand_payment',
     NEAR: 'near_payment',
+    SUI: 'sui_payment',
+    IOTA: 'iota_payment',
+    DOT: 'dot_payment',
   };
   const intent = {
     id: makeIntentId(state, `${chain.toLowerCase()}-pay`),
@@ -1039,6 +1136,23 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
       blockHeight,
     });
     if (!addedLtc) return;
+  }
+
+  // For Kaspa deposits, verify exact Schnorr vault scriptPubKey match before accepting!
+  if (chain === 'KAS') {
+    const expectedKasSpk = state.vaultKasScriptPubKeyHex || null;
+    if (expectedKasSpk && scriptPubKeyHex && scriptPubKeyHex.toLowerCase() !== expectedKasSpk) {
+      outputs.push({ type: 'deposit_rejected', txid, reason: 'vault_kas_scriptpubkey_mismatch' });
+      return;
+    }
+    const addedKas = recordConfirmedKasUtxo(state, {
+      txid,
+      vout,
+      valueSompi: amount,
+      scriptPubKeyHex: scriptPubKeyHex || expectedKasSpk || '',
+      blockHeight,
+    });
+    if (!addedKas) return;
   }
 
   // For Cardano deposits, reject native multi-asset bundles and verify exact vault enterprise address match!
@@ -1801,6 +1915,7 @@ function processRound(prevState, config, round) {
   const state = cloneState(prevState);
   if (!state.adaUtxos) state.adaUtxos = {};
   if (!state.ltcUtxos) state.ltcUtxos = {};
+  if (!state.kasUtxos) state.kasUtxos = {};
   if (!state.xmrOutputs) state.xmrOutputs = {};
   if (!state.xmrSubaddressPool) state.xmrSubaddressPool = {};
   if (!state.nextXmrSubaddrMinor) state.nextXmrSubaddrMinor = 1;
@@ -1937,6 +2052,56 @@ function processRound(prevState, config, round) {
         confirmations: Number(obs.confirmations ?? 0),
         expiresAtRound: nextExpiry,
       });
+    } else if (obs.type === 'rfq_inbound_verified') {
+      const intentId = String(obs.intentId || '').trim();
+      const intent = state.rfqIntents?.[intentId];
+      if (!intent || intent.status !== 'awaiting_inbound' || !intent.fundedFromSolverInbound) continue;
+      if (obs.inputChain && obs.inputChain !== intent.inputChain) continue;
+      if (obs.asset && obs.asset !== intent.inputAsset) continue;
+      const normTxid = normalizeChainTxid(intent.inputChain, obs.txid);
+      if (!normTxid) continue;
+      if (intent.inboundClaim?.txid && normTxid !== intent.inboundClaim.txid) continue;
+      const receivedIn = toBigInt(obs.amountAtomic, 'rfqInboundAmount');
+      if (receivedIn < BigInt(intent.amountIn)) continue;
+
+      const inKey = `IN:${intent.inputChain}:${normTxid}:${Number(obs.vout ?? 0)}`;
+      if (!recordBoundedReplay(state.processedDirectFills, inKey, maxProcessedTxs)) continue;
+
+      intent.inboundVerifiedTxid = normTxid;
+      intent.inboundVerifiedVout = Number(obs.vout ?? 0);
+      intent.inboundVerifiedRound = state.lastRound;
+
+      const minSlowClaim = MIN_RFQ_CLAIM_WINDOW_ROUNDS[intent.destChain] || 60;
+      const claimWindow = Math.max(
+        2,
+        Number(config.rfqClaimWindowRoundsByChain?.[intent.destChain] ?? config.rfqClaimWindowRounds ?? minSlowClaim)
+      );
+      const minSlowTtl = MIN_RFQ_SLOW_CHAIN_ROUNDS[intent.destChain] || 250;
+      intent.expiresAtRound = Math.max(Number(intent.expiresAtRound || 0), state.lastRound + minSlowTtl);
+
+      if (intent.reservedSolver && (BigInt(intent.solverBondAmount || '0') > 0n || BigInt(config.rfqSolverBondAtomic ?? '0') === 0n)) {
+        intent.status = 'locked';
+        intent.winningSolver = intent.reservedSolver;
+        intent.promisedAmountOut = intent.quotedAmountOut || intent.minAmountOut;
+        intent.lockedRound = state.lastRound;
+        intent.lockedTimestampMs = state.lastTimestampMs;
+        intent.claimExpiresAtRound = Math.min(Number(intent.expiresAtRound), state.lastRound + claimWindow);
+      } else {
+        intent.status = 'open';
+      }
+
+      outputs.push({
+        type: 'rfq_inbound_verified',
+        intentId: intent.id,
+        trader: intent.trader,
+        solver: intent.winningSolver || intent.reservedSolver,
+        inputChain: intent.inputChain,
+        inputAsset: intent.inputAsset,
+        amountIn: receivedIn.toString(),
+        inboundTxid: normTxid,
+        status: intent.status,
+        fillMemo: buildRfqFillMemo(intent.id),
+      });
     } else if (obs.type === 'rfq_delivery_verified') {
       const intentId = String(obs.intentId || '').trim();
       const intent = state.rfqIntents?.[intentId];
@@ -1965,10 +2130,11 @@ function processRound(prevState, config, round) {
       }
 
       // Deduct protocol fee into treasury (feeding EVR self-funding) & pay net inputAsset to solver
+      // (Skipped for `fundedFromSolverInbound` intents where solver already received inputAsset directly on L1.)
       const totalIn = BigInt(intent.amountIn);
       const feeBps = BigInt(config.rfqProtocolFeeBps ?? config.ammBaseFeeBps ?? 20);
-      const feeIn = (totalIn * feeBps) / 10000n;
-      const solverNetIn = totalIn - feeIn;
+      const feeIn = intent.fundedFromSolverInbound ? 0n : (totalIn * feeBps) / 10000n;
+      const solverNetIn = intent.fundedFromSolverInbound ? 0n : (totalIn - feeIn);
       if (feeIn > 0n) {
         state.treasuryBalances[intent.inputAsset] = (
           BigInt(state.treasuryBalances[intent.inputAsset] || '0') + feeIn
@@ -2705,6 +2871,104 @@ function processRound(prevState, config, round) {
             ammOut: res.ammOutTotal?.toString(),
           });
         }
+      } else if (input.action === 'open_bonded_inbound_rfq') {
+        const amtIn = toBigInt(input.amountIn, 'rfqAmountIn');
+        const inAsset = String(input.inputAsset || '').trim().toUpperCase();
+        const outAsset = String(input.outputAsset || '').trim().toUpperCase();
+        const minOutVal = input.minAmountOut ?? input.minOut;
+        if (!input.solverQuote) throw new Error('executable_solver_quote_required');
+        const qCheck = verifySignedExecutableSolverQuote(state, config, input.solverQuote, {
+          inputAsset: inAsset,
+          outputAsset: outAsset,
+          amountIn: amtIn,
+          minAmountOut: toBigInt(minOutVal, 'rfqMinAmountOut'),
+          activateXahAccount: Boolean(input.activateXahAccount),
+          nowMs: round.timestampMs || state.lastTimestampMs || 0,
+        });
+        if (!qCheck.ok) throw new Error(qCheck.error);
+        const inChain = chainForAsset(config, inAsset);
+        const inboundDepositAddr = String(qCheck.depositAddress || input.inboundDepositAddr || '').trim();
+        if (!inboundDepositAddr || !isValidChainAddress(inChain, inboundDepositAddr)) {
+          throw new Error(`invalid_bonded_inbound_address:${inChain}`);
+        }
+        const rfqRes = enqueueRfqIntent(state, config, outputs, {
+          trader: input.trader,
+          inputAsset: inAsset,
+          amountIn: amtIn,
+          outputAsset: outAsset,
+          destChain: input.destChain || null,
+          destAddr: input.destAddr,
+          minAmountOut: minOutVal,
+          ttlRounds: input.ttlRounds ?? null,
+          fundedFromVault: false,
+          refundChain: inChain,
+          refundAddr: input.refundAddr || null,
+          reason: 'bonded_solver_inbound_rfq',
+          activateXahAccount: Boolean(input.activateXahAccount),
+          solverQuoteMeta: qCheck,
+        });
+        if (!rfqRes.ok) throw new Error(rfqRes.error);
+        const intent = rfqRes.intent;
+        intent.status = 'awaiting_inbound';
+        intent.fundedFromSolverInbound = true;
+        intent.inboundDepositAddr = inboundDepositAddr;
+        intent.expectedInboundMemo = qCheck.depositMemo || `SDEX1:IN:${qCheck.quoteId}`;
+        intent.reservedSolver = qCheck.solverId;
+        intent.inboundClaim = null;
+        // Pre-lock solver bond from the quoting solver's cluster balance if bond > 0 and solver holds collateral
+        const bondAmt = toBigInt(config.rfqSolverBondAtomic ?? '0', 'rfqSolverBondAtomic');
+        if (bondAmt > 0n) {
+          const bondAsset = String(input.bondAsset || config.rfqSolverBondAsset || outAsset).trim().toUpperCase();
+          if (getBalance(state, qCheck.solverId, bondAsset) >= bondAmt) {
+            debitBalance(state, qCheck.solverId, bondAsset, bondAmt);
+            intent.solverBondAsset = bondAsset;
+            intent.solverBondAmount = bondAmt.toString();
+          }
+        }
+        outputs.push({
+          type: 'rfq_bonded_inbound_opened',
+          intentId: intent.id,
+          trader: intent.trader,
+          reservedSolver: intent.reservedSolver,
+          inputChain: inChain,
+          inputAsset: inAsset,
+          amountIn: amtIn.toString(),
+          inboundDepositAddr,
+          expectedInboundMemo: intent.expectedInboundMemo,
+          destChain: intent.destChain,
+          outputAsset: outAsset,
+          destAddr: intent.destAddr,
+          expiresAtRound: intent.expiresAtRound,
+        });
+      } else if (input.action === 'claim_rfq_inbound') {
+        const intentId = String(input.intentId || '').trim();
+        const intent = state.rfqIntents?.[intentId];
+        if (!intent) throw new Error('unknown_rfq_intent');
+        if (intent.status !== 'awaiting_inbound' || !intent.fundedFromSolverInbound) {
+          throw new Error(`rfq_intent_not_awaiting_inbound:${intent.status}`);
+        }
+        if (input.trader !== intent.trader && input.trader !== intent.reservedSolver) {
+          throw new Error('unauthorized_inbound_claim');
+        }
+        if (state.lastRound > Number(intent.expiresAtRound)) throw new Error('rfq_intent_expired');
+        const txid = normalizeChainTxid(intent.inputChain, input.txid);
+        if (!txid || txid.length < 16 || txid.length > 128) throw new Error('invalid_inbound_txid');
+        const vout = input.vout !== undefined && input.vout !== null ? Number(input.vout) : null;
+        intent.inboundClaim = {
+          txid,
+          vout,
+          senderAccountId: input.senderAccountId ? String(input.senderAccountId).trim() : null,
+          blockHash: input.blockHash ? String(input.blockHash).trim() : null,
+          submittedRound: state.lastRound,
+        };
+        outputs.push({
+          type: 'rfq_inbound_claimed',
+          intentId: intent.id,
+          inputChain: intent.inputChain,
+          inputAsset: intent.inputAsset,
+          txid,
+          vout,
+        });
       } else if (input.action === 'create_rfq_intent') {
         const amtIn = toBigInt(input.amountIn, 'rfqAmountIn');
         const inAsset = String(input.inputAsset || '').trim().toUpperCase();
@@ -3043,6 +3307,7 @@ function processRound(prevState, config, round) {
           txKeyNonceHex,
           txKeyPrivHex,
           senderAccountId,
+          blockHash: input.blockHash ? String(input.blockHash).trim() : null,
           submittedRound: state.lastRound,
         };
         if (!intent.graceExtended) {
@@ -3442,6 +3707,34 @@ function processRound(prevState, config, round) {
           const nextStatus = isPermanentInputFault(r.error) ? 'quarantined' : 'available';
           for (const inp of r.inputs || []) {
             if (next.adaUtxos[inp.key]) next.adaUtxos[inp.key].status = nextStatus;
+          }
+        }
+      }
+
+      if (r.type === 'kas_frost_payout' || r.type === 'kas_frost_sweep') {
+        if (!next.kasUtxos) next.kasUtxos = {};
+        if (r.status === 'submitted' || r.status === 'confirmed') {
+          for (const inp of r.inputs || []) {
+            if (next.kasUtxos[inp.key]) next.kasUtxos[inp.key].status = 'spent';
+          }
+          if (r.txid && Array.isArray(r.outputs)) {
+            r.outputs.forEach((out, voutIdx) => {
+              if (out.isChange) {
+                recordConfirmedKasUtxo(next, {
+                  txid: r.txid,
+                  vout: voutIdx,
+                  valueSompi: out.valueSompi,
+                  scriptPubKeyHex: out.scriptPubKeyHex,
+                  blockHeight: r.blockHeight || 0,
+                });
+                recordBoundedReplay(next.processedTxs, `KAS:${String(r.txid).toLowerCase()}:${voutIdx}`, maxProcessedTxs);
+              }
+            });
+          }
+        } else if (r.status === 'rejected_pre_broadcast') {
+          const nextStatus = isPermanentInputFault(r.error) ? 'quarantined' : 'available';
+          for (const inp of r.inputs || []) {
+            if (next.kasUtxos[inp.key]) next.kasUtxos[inp.key].status = nextStatus;
           }
         }
       }

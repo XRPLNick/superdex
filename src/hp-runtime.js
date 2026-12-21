@@ -266,6 +266,7 @@ function handleReadRequest(state, config, req, codeHash = null, extra = {}) {
       vaultAddresses: state.vaultAddresses,
       vaultScriptPubKeyHex: state.vaultScriptPubKeyHex,
       vaultLtcScriptPubKeyHex: state.vaultLtcScriptPubKeyHex || null,
+      vaultKasScriptPubKeyHex: state.vaultKasScriptPubKeyHex || null,
       vaultAdaAddressHex: state.vaultAdaAddressHex || null,
       signerList: state.signerList || null,
       vaultTotals: state.vaultTotals,
@@ -787,6 +788,9 @@ async function runHotPocketRound(ctx, {
         }
         if (!preState.vaultLtcScriptPubKeyHex && prep.vaultInit.vaultLtcScriptPubKeyHex) {
           preState.vaultLtcScriptPubKeyHex = prep.vaultInit.vaultLtcScriptPubKeyHex;
+        }
+        if (!preState.vaultKasScriptPubKeyHex && prep.vaultInit.vaultKasScriptPubKeyHex) {
+          preState.vaultKasScriptPubKeyHex = prep.vaultInit.vaultKasScriptPubKeyHex;
         }
         if (!preState.vaultAdaAddressHex && prep.vaultInit.vaultAdaAddressHex) {
           preState.vaultAdaAddressHex = prep.vaultInit.vaultAdaAddressHex;

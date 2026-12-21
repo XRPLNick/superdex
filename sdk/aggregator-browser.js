@@ -96,6 +96,7 @@ const LIFI_BROWSER_ASSETS = Object.freeze({
   WLFI: { chainId: '1', token: '0xdA5e1988097297dCdc1f90D4dFE7909e847CBeF6', probe: '0x86B81E756b4463bB7f885ebdd2336df112b25C99' },
   AVAX: { chainId: '43114', token: '0x0000000000000000000000000000000000000000', probe: '0x86B81E756b4463bB7f885ebdd2336df112b25C99' },
   FLR: { chainId: '14', token: '0x0000000000000000000000000000000000000000', probe: '0x86B81E756b4463bB7f885ebdd2336df112b25C99' },
+  XDC: { chainId: '50', token: '0x0000000000000000000000000000000000000000', probe: '0x86B81E756b4463bB7f885ebdd2336df112b25C99' },
   SOL: { chainId: '1151111081099710', token: '11111111111111111111111111111111', probe: 'Gsc6hiSDX4CJjfM9KFotMabQrvq3cTqgriwb9URDMpY8' },
   USDC_SOL: { chainId: '1151111081099710', token: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', probe: 'Gsc6hiSDX4CJjfM9KFotMabQrvq3cTqgriwb9URDMpY8' },
   EURC_SOL: { chainId: '1151111081099710', token: 'HzwqbKZw8HxMN6bF2yFZNrht3c2iXXzpKcFu7uBEDKtr', probe: 'Gsc6hiSDX4CJjfM9KFotMabQrvq3cTqgriwb9URDMpY8' },
@@ -285,6 +286,7 @@ const EXTERNAL_VENUES = Object.freeze([
     shortLabel: 'THORChain',
     assets: Object.freeze(['BTC', 'LTC', 'XRP', 'SOL', 'ZEC', 'ETH', 'DOGE', 'AVAX', 'ATOM']),
     baseFeeBps: 18,
+    crossChainOnly: true,
   }),
   Object.freeze({
     id: 'near_intents_1click',
@@ -296,16 +298,53 @@ const EXTERNAL_VENUES = Object.freeze([
       'ETH', 'LINK', 'DOGE', 'AVAX', 'SUI',
     ]),
     baseFeeBps: 22,
+    crossChainOnly: true,
   }),
   Object.freeze({
     id: 'lifi_crosschain',
-    label: 'LI.FI Cross-Chain (Stargate/Mayan/Relay/Layerswap)',
+    label: 'LI.FI Cross-Chain (Stargate/Mayan/Relay/Layerswap/GasZip)',
     shortLabel: 'LI.FI',
     assets: Object.freeze([
-      'ETH', 'QNT', 'LINK', 'ONDO', 'WLFI', 'AVAX', 'FLR',
+      'ETH', 'QNT', 'LINK', 'ONDO', 'WLFI', 'AVAX', 'FLR', 'XDC',
       'SOL', 'USDC_SOL', 'EURC_SOL', 'ZBCN', 'SUI', 'BTC',
     ]),
     baseFeeBps: 20,
+    crossChainOnly: true,
+  }),
+  Object.freeze({
+    id: 'maya_protocol',
+    label: 'Maya Protocol Decentralized AMM',
+    shortLabel: 'Maya',
+    assets: Object.freeze(['BTC', 'ETH', 'ADA', 'ZEC']),
+    baseFeeBps: 20,
+    crossChainOnly: true,
+  }),
+  Object.freeze({
+    id: 'relay_intents',
+    label: 'Relay Protocol Cross-Chain Intents',
+    shortLabel: 'Relay',
+    assets: Object.freeze(['XRP', 'BTC', 'SOL', 'USDC_SOL', 'ETH', 'AVAX']),
+    baseFeeBps: 19,
+    crossChainOnly: true,
+  }),
+  Object.freeze({
+    id: 'rubic_crosschain',
+    label: 'Rubic Cross-Chain v2 Aggregator',
+    shortLabel: 'Rubic v2',
+    assets: Object.freeze([
+      'XMR', 'DOT', 'XDC', 'FLR', 'HBAR', 'ALGO', 'USDC_ALGO',
+      'BTC', 'LTC', 'DOGE', 'ZEC', 'DASH', 'ADA', 'ATOM', 'NEAR',
+      'XRP', 'XLM', 'SOL', 'USDC_SOL', 'SUI', 'ETH', 'AVAX',
+    ]),
+    baseFeeBps: 85,
+    crossChainOnly: true,
+  }),
+  Object.freeze({
+    id: 'proton_swaps',
+    label: 'Proton Swaps Antelope AMM',
+    shortLabel: 'Proton Swaps',
+    assets: Object.freeze(['XPR']),
+    baseFeeBps: 15,
   }),
   Object.freeze({
     id: 'skip_go',
@@ -313,6 +352,7 @@ const EXTERNAL_VENUES = Object.freeze([
     shortLabel: 'Skip Go',
     assets: Object.freeze(['ATOM', 'ETH', 'LINK', 'AVAX', 'SOL', 'USDC_SOL']),
     baseFeeBps: 18,
+    crossChainOnly: true,
   }),
   Object.freeze({
     id: 'chainflip',
@@ -320,6 +360,7 @@ const EXTERNAL_VENUES = Object.freeze([
     shortLabel: 'Chainflip',
     assets: Object.freeze(['DOT', 'BTC', 'ETH', 'SOL', 'USDC_SOL']),
     baseFeeBps: 20,
+    crossChainOnly: true,
   }),
   Object.freeze({
     id: 'kraken_public_spot',
@@ -343,8 +384,28 @@ function getVenueMeta(venueId) {
   return VENUE_BY_ID[venueId] || { id: venueId, label: venueId, shortLabel: venueId, assets: [], baseFeeBps: 30 };
 }
 
+const BROWSER_ASSET_CHAIN = Object.freeze({
+  RLUSD: 'XRP',
+  USDC_XRP: 'XRP',
+  EVR: 'XAH',
+  USDC_SOL: 'SOL',
+  EURC_SOL: 'SOL',
+  ZBCN: 'SOL',
+  USDC_XLM: 'XLM',
+  SHX: 'XLM',
+  USDC_ALGO: 'ALGO',
+  QNT: 'ETH',
+  LINK: 'ETH',
+  ONDO: 'ETH',
+  WLFI: 'ETH',
+  NIGHT: 'ADA',
+});
+
 function venueSupportsPair(venue, inputAsset, outputAsset) {
   if (!venue || inputAsset === outputAsset) return false;
+  if (venue.crossChainOnly && (BROWSER_ASSET_CHAIN[inputAsset] || inputAsset) === (BROWSER_ASSET_CHAIN[outputAsset] || outputAsset)) {
+    return false;
+  }
   return venue.assets.includes(inputAsset) && venue.assets.includes(outputAsset);
 }
 
@@ -359,7 +420,7 @@ function venueSupportsPair(venue, inputAsset, outputAsset) {
  *     via Xahau L1 DEX + Spot wins cleanly).
  */
 function estimateVenueLegFeeBps(venue, inputAsset, outputAsset) {
-  if (venue.id === 'lifi_crosschain' && (inputAsset === 'BTC' || outputAsset === 'BTC')) {
+  if ((venue.id === 'lifi_crosschain' || venue.id === 'relay_intents') && (inputAsset === 'BTC' || outputAsset === 'BTC')) {
     return 28;
   }
   if (venue.id !== 'kraken_public_spot') {
