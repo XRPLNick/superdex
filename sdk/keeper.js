@@ -6797,10 +6797,9 @@ class SuperDexJitSolver {
   }
 
   async runCycle({ dryRun = false, txParamsByChain = {} } = {}) {
-    const res = this.quoteResponder
-      ? await this._query({ type: 'rfq_intents' })
-      : await this._query({ type: 'rfq_intents', status: 'open' });
+    const res = await this._query({ type: 'rfq_intents' });
     const allIntents = Array.isArray(res?.intents) ? res.intents : [];
+    const currentRoundFromState = res?.lastRound !== undefined && res?.lastRound !== null ? Number(res.lastRound) : null;
     if (this.quoteResponder) {
       await this.quoteResponder.reconcileClusterIntents({
         clusterId: this.config?.clusterId || null,
@@ -6808,13 +6807,29 @@ class SuperDexJitSolver {
         solverId: this.trader,
       });
     }
-    const openIntents = this.quoteResponder
-      ? allIntents.filter((i) => i && (!i.status || i.status === 'open'))
-      : allIntents;
+    const candidateIntents = allIntents.filter(
+      (i) =>
+        i &&
+        (!i.status ||
+          i.status === 'open' ||
+          (i.status === 'locked' && i.winningSolver === this.trader && !i.deliveryClaim))
+    );
     const actions = [];
     const solverAddrs = this._allSolverAddresses();
 
-    for (const intent of openIntents) {
+    for (const intent of candidateIntents) {
+      const alreadyLockedByMe = intent.status === 'locked' && intent.winningSolver === this.trader;
+      if (alreadyLockedByMe && intent.auctionEndsAtRound !== null && intent.auctionEndsAtRound !== undefined) {
+        if (currentRoundFromState !== null && currentRoundFromState <= Number(intent.auctionEndsAtRound)) {
+          actions.push({
+            intentId: intent.id,
+            status: 'awaiting_auction_close',
+            auctionEndsAtRound: Number(intent.auctionEndsAtRound),
+            currentRound: currentRoundFromState,
+          });
+          continue;
+        }
+      }
       const quoteRes = await this.router.quoteBestRoute({
         inputAsset: intent.inputAsset,
         outputAsset: intent.outputAsset,
@@ -6910,32 +6925,99 @@ class SuperDexJitSolver {
         ? (solverAddrs[intent.inputChain] || null)
         : null;
       const solverSourceAddr = solverAddrs[intent.destChain] || null;
-      const lockRes = await this._submit({
-        action: 'lock_rfq_intent',
-        intentId: intent.id,
-        promisedAmountOut: promisedAmountOut.toString(),
-        solverPayoutMode: solverPayoutAddr ? 'l1' : 'balance',
-        ...(solverPayoutAddr ? { solverPayoutAddr } : {}),
-        ...(solverSourceAddr ? { solverSourceAddr } : {}),
-      });
+      let lockRes = null;
+      let effectivePromisedOut = alreadyLockedByMe && intent.promisedAmountOut
+        ? BigInt(intent.promisedAmountOut)
+        : promisedAmountOut;
+
+      if (!alreadyLockedByMe) {
+        lockRes = await this._submit({
+          action: 'lock_rfq_intent',
+          intentId: intent.id,
+          promisedAmountOut: promisedAmountOut.toString(),
+          solverPayoutMode: solverPayoutAddr ? 'l1' : 'balance',
+          ...(solverPayoutAddr ? { solverPayoutAddr } : {}),
+          ...(solverSourceAddr ? { solverSourceAddr } : {}),
+        });
+
+        // CRITICAL: Never source liquidity or transmit irreversible L1 payout unless lock_rfq_intent succeeded!
+        const lockOutputs = Array.isArray(lockRes?.outputs) ? lockRes.outputs : null;
+        const rejectedLock = lockOutputs
+          ? lockOutputs.find((o) => o && o.type === 'action_rejected' && (!o.action || o.action === 'lock_rfq_intent'))
+          : null;
+        const confirmedLockEvent = lockOutputs
+          ? lockOutputs.find(
+              (o) =>
+                o &&
+                (o.type === 'rfq_intent_locked' || o.type === 'rfq_intent_outbid') &&
+                o.intentId === intent.id &&
+                o.solver === this.trader
+            )
+          : null;
+
+        if (
+          lockRes?.ok === false ||
+          rejectedLock ||
+          (lockOutputs && lockOutputs.length > 0 && !confirmedLockEvent)
+        ) {
+          actions.push({
+            intentId: intent.id,
+            status: 'lock_rejected',
+            reason: rejectedLock?.error || lockRes?.error || 'lock_not_won',
+          });
+          continue;
+        }
+      }
+
+      // Re-verify consensus state: confirm this solver actually owns the lock AND any auction window has closed
+      const verifyState = await this._query({ type: 'rfq_intents' }).catch(() => null);
+      if (verifyState && Array.isArray(verifyState.intents)) {
+        const liveIntent = verifyState.intents.find((x) => x && x.id === intent.id);
+        if (!liveIntent || liveIntent.status !== 'locked' || liveIntent.winningSolver !== this.trader) {
+          actions.push({
+            intentId: intent.id,
+            status: 'lock_lost',
+            reason: 'winner_mismatch',
+            winningSolver: liveIntent?.winningSolver || null,
+            liveStatus: liveIntent?.status || null,
+          });
+          continue;
+        }
+        if (liveIntent.promisedAmountOut) {
+          effectivePromisedOut = BigInt(liveIntent.promisedAmountOut);
+        }
+        if (liveIntent.auctionEndsAtRound !== null && liveIntent.auctionEndsAtRound !== undefined) {
+          const curRound = Number(verifyState.lastRound ?? liveIntent.lockedRound ?? 0);
+          if (curRound <= Number(liveIntent.auctionEndsAtRound)) {
+            actions.push({
+              intentId: intent.id,
+              status: 'awaiting_auction_close',
+              auctionEndsAtRound: Number(liveIntent.auctionEndsAtRound),
+              currentRound: curRound,
+            });
+            continue;
+          }
+        }
+      }
+
       if (this.quoteResponder) {
         await this.quoteResponder.lockReservationForIntent(intent, {
           clusterId: this.config?.clusterId || null,
-          promisedAmountOut,
+          promisedAmountOut: effectivePromisedOut,
         });
       }
 
       let sourceRes = null;
       if (this.sourceLiquidity) {
-        sourceRes = await this.sourceLiquidity({ intent, quote: best, promisedAmountOut });
+        sourceRes = await this.sourceLiquidity({ intent, quote: best, promisedAmountOut: effectivePromisedOut });
       } else if (this.autoSourceOnShortfall) {
         const feeBuf = BigInt(this.deliveryFeeBufferByAsset[intent.outputAsset] || 0n);
         const avail = this.chainStateProvider && solverSourceAddr
           ? await this.chainStateProvider.fetchAssetBalance({ asset: intent.outputAsset, address: solverSourceAddr })
           : 0n;
-        if (avail < promisedAmountOut + feeBuf) {
+        if (avail < effectivePromisedOut + feeBuf) {
           this.logger(
-            `[jit-solver] Shortfall on ${intent.outputAsset} (have=${avail}, need=${promisedAmountOut + feeBuf}); auto-sourcing via ${best.venue}`
+            `[jit-solver] Shortfall on ${intent.outputAsset} (have=${avail}, need=${effectivePromisedOut + feeBuf}); auto-sourcing via ${best.venue}`
           );
           sourceRes = await this.router.executeRoute({
             quote: best,
@@ -6964,7 +7046,7 @@ class SuperDexJitSolver {
           wallet: solverW,
           destAddr: intent.destAddr,
           activateXahAccount: Boolean(intent.activateXahAccount),
-          requiredAmountAtomic: promisedAmountOut,
+          requiredAmountAtomic: effectivePromisedOut,
         });
       }
       deliveryParams = deliveryParams || {};
@@ -6973,7 +7055,7 @@ class SuperDexJitSolver {
         outputAsset: intent.outputAsset,
         destChain: intent.destChain,
         destAddr: intent.destAddr,
-        amountAtomic: promisedAmountOut,
+        amountAtomic: effectivePromisedOut,
         activateXahAccount: Boolean(intent.activateXahAccount),
         txParams: deliveryParams,
       });
@@ -7048,7 +7130,7 @@ class SuperDexJitSolver {
     }
 
     return {
-      openIntentsCount: openIntents.length,
+      openIntentsCount: candidateIntents.length,
       dryRun,
       actions,
     };

@@ -231,6 +231,8 @@ describe('Red-Team Cybersecurity Audit Regression Suite (All 11 Audit Vectors)',
       },
       maxHourlyOutflowBps: 2000, // 20%/hr max outflow
     };
+    const aliceAddr = deriveClassicAddressFromEd25519Pub(Buffer.from(ed25519.getPublicKey(Buffer.alloc(32, 0x31))));
+    const bobAddr = deriveClassicAddressFromEd25519Pub(Buffer.from(ed25519.getPublicKey(Buffer.alloc(32, 0x32))));
     let state = createInitialState(cfg);
     // Deposit 80 XRP (within 100 XRP cap)
     let res = processRound(state, cfg, {
@@ -238,7 +240,7 @@ describe('Red-Team Cybersecurity Audit Regression Suite (All 11 Audit Vectors)',
       timestampMs: 1_000_000,
       observations: [{
         type: 'l1_deposit', chain: 'XRP', asset: 'XRP', txid: 'TX1', vout: 0,
-        amountAtomic: '80000000', confirmations: 1, senderAddr: 'rAlice', memo: 'SDEX1:CREDIT:alice',
+        amountAtomic: '80000000', confirmations: 1, senderAddr: aliceAddr, memo: 'SDEX1:CREDIT:alice',
       }],
     });
     state = res.state;
@@ -250,21 +252,21 @@ describe('Red-Team Cybersecurity Audit Regression Suite (All 11 Audit Vectors)',
       timestampMs: 1_002_000,
       observations: [{
         type: 'l1_deposit', chain: 'XRP', asset: 'XRP', txid: 'TX2', vout: 0,
-        amountAtomic: '50000000', confirmations: 1, senderAddr: 'rBob', memo: 'SDEX1:CREDIT:bob',
+        amountAtomic: '50000000', confirmations: 1, senderAddr: bobAddr, memo: 'SDEX1:CREDIT:bob',
       }],
     });
     state = res.state;
     assert.equal(getBalance(state, 'bob', 'XRP'), 0n);
     assert.equal(res.outputs[0].type, 'deposit_refunded');
     assert.equal(res.outputs[0].reason, 'max_vault_tvl_exceeded');
-    assert.equal(res.intents[0].destAddr, 'rBob');
+    assert.equal(res.intents[0].destAddr, bobAddr);
 
     // 7b. 20%/hr hourly outflow velocity circuit breaker (20% of 80 XRP = 16 XRP/hr max)
     // Attempt to withdraw 40 XRP immediately -> queued in delayedWithdrawals!
     res = processRound(state, cfg, {
       lclSeqNo: 3,
       timestampMs: 1_004_000,
-      userInputs: [{ action: 'withdraw', trader: 'alice', asset: 'XRP', destChain: 'XRP', destAddr: 'rAlice', amount: '40000000' }],
+      userInputs: [{ action: 'withdraw', trader: 'alice', asset: 'XRP', destChain: 'XRP', destAddr: aliceAddr, amount: '40000000' }],
     });
     assert.equal(res.intents.length, 0, '40 XRP drain (50% TVL) must be halted by 20%/hr circuit breaker');
     assert.equal(res.state.delayedWithdrawals.length, 1);
@@ -305,6 +307,8 @@ describe('Red-Team Cybersecurity Audit Regression Suite (All 11 Audit Vectors)',
 
     const victim = generateTraderIdentity();
     const attacker = generateTraderIdentity();
+    const victimDestAddr = deriveClassicAddressFromEd25519Pub(Buffer.from(victim.publicKeyHex, 'hex'));
+    const attackerDestAddr = deriveClassicAddressFromEd25519Pub(Buffer.from(attacker.publicKeyHex, 'hex'));
     assert.equal(doesPubKeyOwnTrader(victim.publicKeyHex, victim.traderId), true);
     assert.equal(doesPubKeyOwnTrader(attacker.publicKeyHex, victim.traderId), false);
 
@@ -320,7 +324,7 @@ describe('Red-Team Cybersecurity Audit Regression Suite (All 11 Audit Vectors)',
         nonce: 1,
         asset: 'EVR',
         destChain: 'XAH',
-        destAddr: 'rAttackerDest111111111111111111111',
+        destAddr: attackerDestAddr,
         amount: '500000000',
       },
       attacker.secretKeyHex
@@ -345,7 +349,7 @@ describe('Red-Team Cybersecurity Audit Regression Suite (All 11 Audit Vectors)',
         nonce: 1,
         asset: 'EVR',
         destChain: 'XAH',
-        destAddr: 'rAttackerDest111111111111111111111',
+        destAddr: attackerDestAddr,
         amount: '500000000',
       }],
     });
@@ -362,7 +366,7 @@ describe('Red-Team Cybersecurity Audit Regression Suite (All 11 Audit Vectors)',
         trader: victim.traderId,
         asset: 'EVR',
         destChain: 'XAH',
-        destAddr: 'rAttackerDest111111111111111111111',
+        destAddr: attackerDestAddr,
         amount: '500000000',
         _hpAuthenticated: true,
         _hpUserPubKey: `ed${attacker.publicKeyHex}`,
@@ -381,7 +385,7 @@ describe('Red-Team Cybersecurity Audit Regression Suite (All 11 Audit Vectors)',
         nonce: 1,
         asset: 'EVR',
         destChain: 'XAH',
-        destAddr: 'rVictimDest11111111111111111111111',
+        destAddr: victimDestAddr,
         amount: '50000000',
       },
       victim.secretKeyHex
@@ -393,13 +397,15 @@ describe('Red-Team Cybersecurity Audit Regression Suite (All 11 Audit Vectors)',
     });
     assert.equal(rOwn.outputs.some((o) => o.type === 'withdrawal_emitted'), true);
     assert.equal(rOwn.intents.length, 1);
-    assert.equal(rOwn.intents[0].destAddr, 'rVictimDest11111111111111111111111');
+    assert.equal(rOwn.intents[0].destAddr, victimDestAddr);
     assert.equal(getBalance(rOwn.state, victim.traderId, 'EVR'), 950_000_000n);
   });
 
   it('Vector #9 (Nonce Griefing Blocked): verifies cryptographic auth BEFORE mutating userNonces or processedNonces', () => {
     const victim = generateTraderIdentity();
     const attacker = generateTraderIdentity();
+    const victimDestAddr = deriveClassicAddressFromEd25519Pub(Buffer.from(victim.publicKeyHex, 'hex'));
+    const attackerDestAddr = deriveClassicAddressFromEd25519Pub(Buffer.from(attacker.publicKeyHex, 'hex'));
 
     let state = createInitialState(MAINNET_CONFIG);
     creditBalance(state, victim.traderId, 'EVR', 200_000_000n);
@@ -412,7 +418,7 @@ describe('Red-Team Cybersecurity Audit Regression Suite (All 11 Audit Vectors)',
       nonce: Number.MAX_SAFE_INTEGER,
       asset: 'EVR',
       destChain: 'XAH',
-      destAddr: 'rAttackerDest111111111111111111111',
+      destAddr: attackerDestAddr,
       amount: '1000000',
       publicKeyHex: victim.publicKeyHex,
       signatureHex: '00'.repeat(64),
@@ -455,7 +461,7 @@ describe('Red-Team Cybersecurity Audit Regression Suite (All 11 Audit Vectors)',
         nonce: 1,
         asset: 'EVR',
         destChain: 'XAH',
-        destAddr: 'rVictimDest11111111111111111111111',
+        destAddr: victimDestAddr,
         amount: '10000000',
       },
       victim.secretKeyHex

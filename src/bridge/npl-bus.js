@@ -118,23 +118,55 @@ class NplBroker {
     return this.elections.get(name);
   }
 
-  async vote(name, data, { expected = this.members.length, timeoutMs = 4000 } = {}) {
+  async vote(
+    name,
+    data,
+    {
+      expected = this.members.length,
+      timeoutMs = 4000,
+      quorum = null,
+      quorumGraceMs = 250,
+      requireAll = false,
+      canSettle = null,
+    } = {}
+  ) {
     const el = this._ensureElection(name);
     if (data !== undefined && this.ctx.unl && !this.ctx.readonly) {
       await this.ctx.unl.send(JSON.stringify({ e: name, d: data }));
     }
 
+    const effQuorum = requireAll
+      ? expected
+      : Math.min(
+          expected,
+          Math.max(1, Number(quorum ?? (this.members.length >= 4 ? Math.ceil((2 * this.members.length) / 3) : expected)))
+        );
+
     await new Promise((resolve) => {
       let settled = false;
+      let graceTimer = null;
       const done = () => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        if (graceTimer) clearTimeout(graceTimer);
         el.waiters.delete(check);
         resolve();
       };
       const check = () => {
-        if (el.votesBySender.size >= expected) done();
+        if (el.votesBySender.size >= expected) {
+          done();
+          return;
+        }
+        if (typeof canSettle === 'function' && canSettle(el.votesBySender)) {
+          done();
+          return;
+        }
+        if (!requireAll && !graceTimer && el.votesBySender.size >= effQuorum && effQuorum < expected) {
+          const grace = Math.min(timeoutMs, Math.max(25, Number(quorumGraceMs ?? 250)));
+          graceTimer = setTimeout(done, grace);
+          if (graceTimer.unref) graceTimer.unref();
+        }
       };
       const timer = setTimeout(done, timeoutMs);
       if (timer.unref) timer.unref();
@@ -229,7 +261,7 @@ async function runLiveFrostDkgOverNpl({
         pokHex: toHex(r1.public.proofOfKnowledge),
         x25519PubHex: toHex(eph.publicKey),
       },
-      { expected: n, timeoutMs }
+      { expected: n, timeoutMs, requireAll: true }
     );
 
     const r1ByMember = new Map();
@@ -272,7 +304,7 @@ async function runLiveFrostDkgOverNpl({
     const v2 = await broker.vote(
       `dkg2-${sessionId}`,
       { id: myId, shares: encryptedShares },
-      { expected: n, timeoutMs }
+      { expected: n, timeoutMs, requireAll: true }
     );
 
     const receivedR2 = [];
@@ -308,7 +340,7 @@ async function runLiveFrostDkgOverNpl({
     const v3 = await broker.vote(
       `dkg3-${sessionId}`,
       { id: myId, groupPubKeyHex },
-      { expected: n, timeoutMs }
+      { expected: n, timeoutMs, requireAll: true }
     );
     if (v3.length !== n || v3.some((x) => x.data?.groupPubKeyHex !== groupPubKeyHex)) {
       throw new Error(`DKG round 3 group key mismatch for ${normCurve}`);
@@ -343,6 +375,8 @@ async function ensureClusterXmrViewKey({
   membersHash,
   enclaveOpts = {},
   config = {},
+  threshold = null,
+  sealedXmrVaultAddress = null,
   timeoutMs = 5000,
 }) {
   const Fn = ed25519.Point.Fn;
@@ -362,19 +396,34 @@ async function ensureClusterXmrViewKey({
     return rec;
   }
 
+  const members = broker.members;
+  const n = members.length;
+  const effThreshold = Math.min(
+    n,
+    Math.max(1, Number(threshold ?? config?.quorumThreshold ?? Math.max(2, Math.ceil((2 * n) / 3))))
+  );
+
   const existing = readSealedJson(viewFile, { ...enclaveOpts, expectedLabel: 'xmr-view.json' });
   const localHave = Boolean(existing && existing.membersHash === membersHash && existing.viewPrivHex && existing.viewPubHex);
   const vkCheck = await broker.vote(
     `xmr-vk-check-${ctx.lclSeqNo}`,
     { ready: localHave, viewPubHex: localHave ? existing.viewPubHex : null },
-    { expected: broker.members.length, timeoutMs }
+    { expected: n, quorum: effThreshold, timeoutMs }
   );
-  if (localHave && vkCheck.every((v) => v.data?.ready === true && v.data?.viewPubHex === existing.viewPubHex)) {
+  const matchingVkCount = localHave
+    ? vkCheck.filter((v) => v.data?.ready === true && v.data?.viewPubHex === existing.viewPubHex).length
+    : 0;
+  // Quorum-ready fast path: never require all n/n hosts when >= threshold hosts hold the sealed view key!
+  if (localHave && matchingVkCount >= effThreshold) {
     return existing;
   }
+  const anyPeerHasViewKey = vkCheck.some((v) => v.data?.ready === true && Boolean(v.data?.viewPubHex));
+  if (localHave || Boolean(sealedXmrVaultAddress) || anyPeerHasViewKey) {
+    // Anti-key-wipe seal: never regenerate a brand-new Monero view key once a cluster already sealed one
+    if (localHave) return existing;
+    throw new Error('local_xmr_view_key_missing_for_sealed_cluster');
+  }
 
-  const members = broker.members;
-  const n = members.length;
   const sessionId = `xmr-vk-${ctx.lclSeqNo}-${membersHash.slice(0, 8)}`;
 
   // Generate random non-zero local contribution a_i and commitment A_i = a_i * G
@@ -387,7 +436,7 @@ async function ensureClusterXmrViewKey({
   const v1 = await broker.vote(
     `xmr-vk1-${sessionId}`,
     { commitHex: myCommitHex, x25519PubHex: toHex(eph.publicKey) },
-    { expected: n, timeoutMs }
+    { expected: n, timeoutMs, requireAll: true }
   );
   const r1ByMember = new Map();
   for (const v of v1) {
@@ -418,7 +467,7 @@ async function ensureClusterXmrViewKey({
   const v2 = await broker.vote(
     `xmr-vk2-${sessionId}`,
     { shares: encryptedShares },
-    { expected: n, timeoutMs }
+    { expected: n, timeoutMs, requireAll: true }
   );
 
   let sumScalar = myShareScalar;
@@ -463,7 +512,7 @@ function buildPublicXmrSubaddressPool({ spendPubKey, viewPrivHex, network = 'mai
  * Ensures the cluster holds matching 5-of-7 dual-curve FROST keys + per-node L1 MultiSign keys
  * in `keyDir` (strictly outside HotPocket's consensus `stateDir`).
  */
-async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, timeoutMs = 5000 }) {
+async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, sealedVaultAddresses = null, timeoutMs = 5000 }) {
   if (config?.zeroOperatorCustody === true && config?.recoveryPubXHex) {
     throw new Error('zero_operator_custody_forbids_single_key_recovery_leaf');
   }
@@ -491,7 +540,7 @@ async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, timeoutMs =
         stellarAddress: l1Signer.stellarAddress,
       },
     },
-    { expected: broker.members.length, timeoutMs }
+    { expected: broker.members.length, quorum: threshold, timeoutMs }
   );
 
   const peerL1Signers = {};
@@ -499,14 +548,18 @@ async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, timeoutMs =
     if (v.data?.l1Signer) peerL1Signers[v.sender] = v.data.l1Signer;
   }
 
-  const anyUnready = statusVotes.some((v) => v.data?.ready !== true);
+  const sealedBtcVault = sealedVaultAddresses?.BTC || null;
+  const expectedBtcVault = sealedBtcVault || meta?.vaultAddresses?.BTC || null;
+  const localMatchesSealed = localReady && (!sealedBtcVault || meta?.vaultAddresses?.BTC === sealedBtcVault);
   const matchingReadyCount = statusVotes.filter(
     (v) =>
       v.data?.ready === true &&
       v.data?.membersHash === membersHash &&
-      v.data?.btcVaultAddress === meta?.vaultAddresses?.BTC
+      Boolean(v.data?.btcVaultAddress) &&
+      (!expectedBtcVault || v.data?.btcVaultAddress === expectedBtcVault)
   ).length;
-  const clusterReady = localReady && !anyUnready && matchingReadyCount >= threshold;
+  // Quorum-ready: >= threshold honest hosts holding matching shares suffices even if 1..f minority hosts rebooted/dropped!
+  const clusterReady = localMatchesSealed && matchingReadyCount >= threshold;
 
   const buildSignerList = (signersMap) => {
     const list = Object.values(signersMap || {});
@@ -531,6 +584,8 @@ async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, timeoutMs =
       membersHash,
       enclaveOpts,
       config,
+      threshold,
+      sealedXmrVaultAddress: sealedVaultAddresses?.XMR || meta?.vaultAddresses?.XMR || null,
       timeoutMs,
     });
     const xmrVaultAddress =
@@ -603,6 +658,20 @@ async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, timeoutMs =
     };
   }
 
+  // HARD ANTI-KEY-WIPE SEAL: Once any vault has been sealed (in consensus state, local meta, or ANY peer's key-status),
+  // NEVER re-run DKG or overwrite existing key shares — return ready=false safely instead!
+  const anyPeerAlreadySealed = statusVotes.some((v) => v.data?.ready === true && Boolean(v.data?.btcVaultAddress));
+  const clusterAlreadySealed = Boolean(sealedBtcVault) || localReady || anyPeerAlreadySealed;
+  if (clusterAlreadySealed) {
+    return {
+      ready: false,
+      error: localReady
+        ? `quorum_below_threshold_${matchingReadyCount}_of_${threshold}`
+        : 'local_key_share_missing_for_sealed_cluster',
+      peerL1Signers,
+    };
+  }
+
   if (statusVotes.length < broker.members.length) {
     return { ready: false, error: 'waiting_for_all_unl_members_for_dkg', peerL1Signers };
   }
@@ -643,6 +712,8 @@ async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, timeoutMs =
     membersHash,
     enclaveOpts,
     config,
+    threshold,
+    sealedXmrVaultAddress: sealedVaultAddresses?.XMR || null,
     timeoutMs,
   });
 
@@ -769,7 +840,7 @@ async function signFrostOverNpl({
       };
     }
 
-    const v1 = await broker.vote(`frost-s1-${tag}-${attempt}`, payload1, { expected: n, timeoutMs });
+    const v1 = await broker.vote(`frost-s1-${tag}-${attempt}`, payload1, { expected: n, quorum: min, timeoutMs });
     const commitById = new Map();
     for (const v of v1) {
       const expectedId = idByMember.get(v.sender);
@@ -806,7 +877,13 @@ async function signFrostOverNpl({
       }
     }
 
-    const v2 = await broker.vote(`frost-s2-${tag}-${attempt}`, payload2, { expected: n, timeoutMs });
+    const selectedPubKeys = members.filter((pub) => selectedIds.includes(idByMember.get(pub)));
+    const v2 = await broker.vote(`frost-s2-${tag}-${attempt}`, payload2, {
+      expected: n,
+      quorum: min,
+      timeoutMs,
+      canSettle: (votesMap) => selectedPubKeys.every((pub) => votesMap.has(pub)),
+    });
     const shareById = new Map();
     for (const v of v2) {
       const expectedId = idByMember.get(v.sender);
@@ -927,7 +1004,7 @@ async function signMoneroFrostClsagOverNpl({
       payload1 = { id: myId, inputs: perInput };
     }
 
-    const v1 = await broker.vote(`xmr-s1-${tag}-${attempt}`, payload1, { expected: n, timeoutMs });
+    const v1 = await broker.vote(`xmr-s1-${tag}-${attempt}`, payload1, { expected: n, quorum: min, timeoutMs });
     const validR1ById = new Map();
     const r1Blame = [];
 
@@ -1065,7 +1142,13 @@ async function signMoneroFrostClsagOverNpl({
     // Wipe local nonces from memory immediately after producing Round-2 shares
     myNoncesByKey.clear();
 
-    const v2 = await broker.vote(`xmr-s2-${tag}-${attempt}`, payload2, { expected: n, timeoutMs });
+    const selectedXmrPubKeys = members.filter((pub) => selectedIds.includes(idByMember.get(pub)));
+    const v2 = await broker.vote(`xmr-s2-${tag}-${attempt}`, payload2, {
+      expected: n,
+      quorum: min,
+      timeoutMs,
+      canSettle: (votesMap) => selectedXmrPubKeys.every((pub) => votesMap.has(pub)),
+    });
     const sharesBySenderId = new Map();
     for (const v of v2) {
       const expectedId = idByMember.get(v.sender);
@@ -1168,7 +1251,7 @@ async function collectMultiSignOverNpl({
         signingPubKeyHex: mySig.signingPubKeyHex,
         txnSignatureHex: mySig.txnSignatureHex,
       },
-      { expected: n, timeoutMs }
+      { expected: n, quorum: threshold, timeoutMs }
     );
 
     const authorizedAccounts = new Set(Object.values(peerL1Signers).map((s) => s.xrplAccount));
@@ -1204,7 +1287,7 @@ async function collectMultiSignOverNpl({
         hintHex: mySig.hint.toString('hex'),
         signatureHex: mySig.signature.toString('hex'),
       },
-      { expected: n, timeoutMs }
+      { expected: n, quorum: threshold, timeoutMs }
     );
 
     const authorizedPubs = new Set(Object.values(peerL1Signers).map((s) => s.pubKeyHex));

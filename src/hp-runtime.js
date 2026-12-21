@@ -776,14 +776,29 @@ async function runHotPocketRound(ctx, {
     if (prep.vaultInit) {
       initOpts = prep.vaultInit;
       if (fs.existsSync(stateFile)) {
-        preState.vaultAddresses = { ...preState.vaultAddresses, ...prep.vaultInit.vaultAddresses };
-        preState.vaultScriptPubKeyHex = prep.vaultInit.vaultScriptPubKeyHex;
-        if (prep.vaultInit.vaultLtcScriptPubKeyHex) preState.vaultLtcScriptPubKeyHex = prep.vaultInit.vaultLtcScriptPubKeyHex;
-        if (prep.vaultInit.vaultAdaAddressHex) preState.vaultAdaAddressHex = prep.vaultInit.vaultAdaAddressHex;
-        if (prep.vaultInit.xmrSubaddressPool && Object.keys(prep.vaultInit.xmrSubaddressPool).length > 0) {
-          preState.xmrSubaddressPool = { ...(preState.xmrSubaddressPool || {}), ...prep.vaultInit.xmrSubaddressPool };
+        // Anti-key-wipe seal: only populate missing/empty vault fields; NEVER overwrite already-sealed vault addresses!
+        const nextVaultAddrs = { ...(preState.vaultAddresses || {}) };
+        for (const [ch, addr] of Object.entries(prep.vaultInit.vaultAddresses || {})) {
+          if (!nextVaultAddrs[ch] && addr) nextVaultAddrs[ch] = addr;
         }
-        if (prep.vaultInit.signerList) preState.signerList = prep.vaultInit.signerList;
+        preState.vaultAddresses = nextVaultAddrs;
+        if (!preState.vaultScriptPubKeyHex && prep.vaultInit.vaultScriptPubKeyHex) {
+          preState.vaultScriptPubKeyHex = prep.vaultInit.vaultScriptPubKeyHex;
+        }
+        if (!preState.vaultLtcScriptPubKeyHex && prep.vaultInit.vaultLtcScriptPubKeyHex) {
+          preState.vaultLtcScriptPubKeyHex = prep.vaultInit.vaultLtcScriptPubKeyHex;
+        }
+        if (!preState.vaultAdaAddressHex && prep.vaultInit.vaultAdaAddressHex) {
+          preState.vaultAdaAddressHex = prep.vaultInit.vaultAdaAddressHex;
+        }
+        if (
+          (!preState.xmrSubaddressPool || Object.keys(preState.xmrSubaddressPool).length === 0) &&
+          prep.vaultInit.xmrSubaddressPool &&
+          Object.keys(prep.vaultInit.xmrSubaddressPool).length > 0
+        ) {
+          preState.xmrSubaddressPool = { ...prep.vaultInit.xmrSubaddressPool };
+        }
+        if (!preState.signerList && prep.vaultInit.signerList) preState.signerList = prep.vaultInit.signerList;
         writeJsonAtomic(stateFile, preState);
       }
     }

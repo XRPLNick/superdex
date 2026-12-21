@@ -275,6 +275,28 @@ function verifySignedExecutableSolverQuote(
   }
 }
 
+const MIN_RFQ_SLOW_CHAIN_ROUNDS = Object.freeze({
+  BTC: 3600,
+  XMR: 1800,
+  ZEC: 1350,
+  LTC: 1350,
+  DASH: 1350,
+  DOGE: 1350,
+  ADA: 600,
+  ETH: 600,
+});
+
+const MIN_RFQ_CLAIM_WINDOW_ROUNDS = Object.freeze({
+  BTC: 1800,
+  XMR: 1200,
+  ZEC: 900,
+  LTC: 900,
+  DASH: 900,
+  DOGE: 900,
+  ADA: 300,
+  ETH: 300,
+});
+
 function enqueueRfqIntent(state, config, outputs, {
   trader,
   inputAsset,
@@ -325,9 +347,14 @@ function enqueueRfqIntent(state, config, outputs, {
     return { ok: false, error: 'max_open_rfq_intents_reached' };
   }
 
-  const slowChain = resolvedDestChain === 'XMR' || resolvedDestChain === 'BTC' || resolvedDestChain === 'LTC';
-  const defaultTtl = Number(config?.rfqDefaultTtlRounds ?? (slowChain ? 900 : 250));
-  const ttl = Math.min(5000, Math.max(5, Number(ttlRounds ?? defaultTtl)));
+  const minSlowTtl = MIN_RFQ_SLOW_CHAIN_ROUNDS[resolvedDestChain] || 250;
+  const configuredByChain = config?.rfqDefaultTtlRoundsByChain?.[resolvedDestChain];
+  const defaultTtl = configuredByChain !== undefined && configuredByChain !== null
+    ? Number(configuredByChain)
+    : Math.max(Number(config?.rfqDefaultTtlRounds ?? 250), minSlowTtl);
+  const ttl = ttlRounds !== null && ttlRounds !== undefined
+    ? Math.min(50000, Math.max(5, Number(ttlRounds)))
+    : Math.min(50000, Math.max(5, defaultTtl));
   const id = makeCompactRfqId(state);
 
   if (!state.rfqIntents) state.rfqIntents = {};
@@ -694,20 +721,33 @@ function emitOutboundPayoutOrDelay(state, config, intents, outputs, {
   const amt = toBigInt(amount, 'payoutAmount');
   if (amt <= 0n) return { emitted: false, reason: 'zero_amount' };
 
-  const chain = destChain || chainForAsset(config, asset);
+  const assetKey = String(asset || '').trim().toUpperCase();
+  if (!config?.assets?.[assetKey]) {
+    throw new Error(`unsupported_asset:${assetKey}`);
+  }
+  const expectedChain = chainForAsset(config, assetKey);
+  const chain = destChain ? String(destChain).trim().toUpperCase() : expectedChain;
+  if (chain !== expectedChain) {
+    throw new Error(`dest_chain_mismatch:${chain}:${expectedChain}`);
+  }
+  const cleanDest = String(destAddr || '').trim();
+  if (!isValidChainAddress(expectedChain, cleanDest)) {
+    throw new Error(`invalid_dest_address:${expectedChain}`);
+  }
+
   const inHeirOptOut = state.heir && state.heir.status === 'notice_period';
   const bypass = bypassCircuitBreaker || inHeirOptOut || state.lastWillActive;
 
-  const velocity = checkAndRecordOutflow(state, config, asset, amt, timestampMs, {
+  const velocity = checkAndRecordOutflow(state, config, assetKey, amt, timestampMs, {
     bypassCircuitBreaker: bypass,
   });
 
   if (!velocity.allowed) {
     const queued = {
       id: makeIntentId(state, 'delay'),
-      asset,
+      asset: assetKey,
       destChain: chain,
-      destAddr,
+      destAddr: cleanDest,
       amount: amt.toString(),
       reason,
       trader,
@@ -717,10 +757,10 @@ function emitOutboundPayoutOrDelay(state, config, intents, outputs, {
     outputs.push({
       type: 'circuit_breaker_queued',
       id: queued.id,
-      asset,
+      asset: assetKey,
       amount: amt.toString(),
       destChain: chain,
-      destAddr,
+      destAddr: cleanDest,
       reason: velocity.reason,
       effectiveLimit: velocity.effectiveLimit,
     });
@@ -729,16 +769,16 @@ function emitOutboundPayoutOrDelay(state, config, intents, outputs, {
 
   if (chain === 'BTC') {
     const sel = selectBtcUtxosForPayout(state, config, {
-      recipientAddress: destAddr,
+      recipientAddress: cleanDest,
       amountSats: amt,
     });
     if (!sel.ok) {
       // Queue if UTXO shards are currently locked in-flight
       const queued = {
         id: makeIntentId(state, 'delay-btc'),
-        asset,
+        asset: assetKey,
         destChain: 'BTC',
-        destAddr,
+        destAddr: cleanDest,
         amount: amt.toString(),
         reason: `${reason}:${sel.error}`,
         trader,
@@ -759,7 +799,7 @@ function emitOutboundPayoutOrDelay(state, config, intents, outputs, {
       type: 'btc_taproot_payout',
       chain: 'BTC',
       asset: 'BTC',
-      destAddr,
+      destAddr: cleanDest,
       amount: amt.toString(),
       reason,
       trader,
@@ -773,15 +813,15 @@ function emitOutboundPayoutOrDelay(state, config, intents, outputs, {
 
   if (chain === 'ADA') {
     const sel = selectAdaUtxosForPayout(state, config, {
-      recipientAddress: destAddr,
+      recipientAddress: cleanDest,
       amountLovelace: amt,
     });
     if (!sel.ok) {
       const queued = {
         id: makeIntentId(state, 'delay-ada'),
-        asset,
+        asset: assetKey,
         destChain: 'ADA',
-        destAddr,
+        destAddr: cleanDest,
         amount: amt.toString(),
         reason: `${reason}:${sel.error}`,
         trader,
@@ -801,7 +841,7 @@ function emitOutboundPayoutOrDelay(state, config, intents, outputs, {
       type: 'ada_frost_payout',
       chain: 'ADA',
       asset: 'ADA',
-      destAddr,
+      destAddr: cleanDest,
       amount: amt.toString(),
       reason,
       trader,
@@ -815,15 +855,15 @@ function emitOutboundPayoutOrDelay(state, config, intents, outputs, {
 
   if (chain === 'LTC') {
     const sel = selectLtcUtxosForPayout(state, config, {
-      recipientAddress: destAddr,
+      recipientAddress: cleanDest,
       amountSats: amt,
     });
     if (!sel.ok) {
       const queued = {
         id: makeIntentId(state, 'delay-ltc'),
-        asset: 'LTC',
+        asset: assetKey,
         destChain: 'LTC',
-        destAddr,
+        destAddr: cleanDest,
         amount: amt.toString(),
         reason: `${reason}:${sel.error}`,
         trader,
@@ -843,7 +883,7 @@ function emitOutboundPayoutOrDelay(state, config, intents, outputs, {
       type: 'ltc_taproot_payout',
       chain: 'LTC',
       asset: 'LTC',
-      destAddr,
+      destAddr: cleanDest,
       amount: amt.toString(),
       reason,
       trader,
@@ -857,7 +897,7 @@ function emitOutboundPayoutOrDelay(state, config, intents, outputs, {
 
   if (chain === 'XMR') {
     const sel = selectXmrOutputsForPayout(state, config, {
-      recipientAddress: destAddr,
+      recipientAddress: cleanDest,
       amountPiconero: amt,
     });
     if (!sel.ok) {
@@ -865,7 +905,7 @@ function emitOutboundPayoutOrDelay(state, config, intents, outputs, {
         id: makeIntentId(state, 'delay-xmr'),
         asset: 'XMR',
         destChain: 'XMR',
-        destAddr,
+        destAddr: cleanDest,
         amount: amt.toString(),
         reason: `${reason}:${sel.error}`,
         trader,
@@ -885,7 +925,7 @@ function emitOutboundPayoutOrDelay(state, config, intents, outputs, {
       type: 'xmr_frost_payout',
       chain: 'XMR',
       asset: 'XMR',
-      destAddr,
+      destAddr: cleanDest,
       amount: amt.toString(),
       reason,
       trader,
@@ -898,9 +938,9 @@ function emitOutboundPayoutOrDelay(state, config, intents, outputs, {
   }
 
   if (alreadyAccountedInVault) {
-    adjustVaultTotal(state, asset, -amt);
+    adjustVaultTotal(state, assetKey, -amt);
   }
-  const assetCfg = config?.assets?.[asset] || {};
+  const assetCfg = config?.assets?.[assetKey] || {};
   const typeByChain = {
     XAH: 'xahau_payment',
     XRP: 'xrpl_payment',
@@ -913,15 +953,15 @@ function emitOutboundPayoutOrDelay(state, config, intents, outputs, {
     id: makeIntentId(state, `${chain.toLowerCase()}-pay`),
     type: typeByChain[chain] || 'l1_payment',
     chain,
-    asset,
-    onChainCode: assetCfg.onChainCode || asset,
+    asset: assetKey,
+    onChainCode: assetCfg.onChainCode || assetKey,
     issuer: assetCfg.issuer || null,
     mint: assetCfg.mint || null,
     tokenProgram: assetCfg.tokenProgram || null,
     asaId: assetCfg.asaId ?? null,
     tokenContract: assetCfg.tokenContract || null,
     decimals: assetCfg.decimals ?? null,
-    destAddr,
+    destAddr: cleanDest,
     amount: amt.toString(),
     reason,
     trader,
@@ -935,21 +975,34 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
   const amount = toBigInt(dep.amountAtomic, 'depositAmount');
   if (amount <= 0n) return;
 
-  // Enforce configured issuer / mint / ASA ID / tokenContract match so spoofed tokens can never credit
+  // Enforce configured asset + bidirectional issuer / mint / ASA ID / tokenContract match so spoofed or unknown tokens can NEVER credit
   const assetCfg = config?.assets?.[asset] || null;
-  if (assetCfg?.issuer && dep.issuer !== assetCfg.issuer) {
+  if (!assetCfg) {
+    outputs.push({ type: 'deposit_rejected', txid, asset: String(asset || ''), reason: 'unconfigured_asset' });
+    return;
+  }
+  if (String(assetCfg.chain || asset).toUpperCase() !== String(chain || '').toUpperCase()) {
+    outputs.push({ type: 'deposit_rejected', txid, asset, reason: 'asset_chain_mismatch' });
+    return;
+  }
+  if ((assetCfg.issuer && dep.issuer !== assetCfg.issuer) || (!assetCfg.issuer && dep.issuer)) {
     outputs.push({ type: 'deposit_rejected', txid, asset, reason: 'iou_issuer_mismatch' });
     return;
   }
-  if (assetCfg?.mint && dep.mint && dep.mint !== assetCfg.mint) {
+  if ((assetCfg.mint && dep.mint !== assetCfg.mint) || (!assetCfg.mint && dep.mint)) {
     outputs.push({ type: 'deposit_rejected', txid, asset, reason: 'spl_mint_mismatch' });
     return;
   }
-  if (assetCfg?.asaId !== undefined && assetCfg?.asaId !== null && dep.asaId !== undefined && dep.asaId !== null && String(dep.asaId) !== String(assetCfg.asaId)) {
+  const cfgHasAsa = assetCfg.asaId !== undefined && assetCfg.asaId !== null;
+  const depHasAsa = dep.asaId !== undefined && dep.asaId !== null;
+  if ((cfgHasAsa && (!depHasAsa || String(dep.asaId) !== String(assetCfg.asaId))) || (!cfgHasAsa && depHasAsa)) {
     outputs.push({ type: 'deposit_rejected', txid, asset, reason: 'asa_id_mismatch' });
     return;
   }
-  if (assetCfg?.tokenContract && dep.tokenContract && dep.tokenContract !== assetCfg.tokenContract) {
+  if (
+    (assetCfg.tokenContract && String(dep.tokenContract || '').toLowerCase() !== String(assetCfg.tokenContract).toLowerCase()) ||
+    (!assetCfg.tokenContract && dep.tokenContract)
+  ) {
     outputs.push({ type: 'deposit_rejected', txid, asset, reason: 'token_contract_mismatch' });
     return;
   }
@@ -988,8 +1041,12 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
     if (!addedLtc) return;
   }
 
-  // For Cardano deposits, verify exact vault enterprise address match before accepting!
+  // For Cardano deposits, reject native multi-asset bundles and verify exact vault enterprise address match!
   if (chain === 'ADA') {
+    if (dep.hasMultiAsset === true || (Array.isArray(dep.multiAssets) && dep.multiAssets.length > 0)) {
+      outputs.push({ type: 'deposit_rejected', txid, asset, reason: 'cardano_multiasset_utxo_not_supported' });
+      return;
+    }
     if (state.vaultAdaAddressHex && addressHex && addressHex.toLowerCase() !== state.vaultAdaAddressHex) {
       outputs.push({ type: 'deposit_rejected', txid, reason: 'vault_address_mismatch' });
       return;
@@ -1000,13 +1057,25 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
       valueLovelace: amount,
       addressHex: addressHex || state.vaultAdaAddressHex || '',
       blockHeight,
+      hasMultiAsset: Boolean(dep.hasMultiAsset),
+      multiAssets: dep.multiAssets || null,
     });
     // Ignore already-tracked UTXOs (e.g., vault self-change outputs re-observed once mined)
     if (!addedAda) return;
   }
 
-  // For Monero RingCT deposits, record owned stealth enote (ignoring already-tracked self-change enotes)
+  // For Monero RingCT deposits, reject non-zero unlockTime & Burning-Bug duplicate stealth pubkeys (P)
   if (chain === 'XMR') {
+    if (dep.unlockTime !== undefined && dep.unlockTime !== null && BigInt(dep.unlockTime) !== 0n) {
+      outputs.push({ type: 'deposit_rejected', txid, asset: 'XMR', reason: 'xmr_nonzero_unlock_time_not_supported' });
+      return;
+    }
+    const normOutPub = String(dep.outPubKeyHex || '').trim().toLowerCase();
+    const xmrKey = `${String(txid).toLowerCase()}:${Number(vout)}`;
+    if (normOutPub && state.seenXmrOutputPubKeys?.[normOutPub] && state.seenXmrOutputPubKeys[normOutPub] !== xmrKey) {
+      outputs.push({ type: 'deposit_rejected', txid, vout, asset: 'XMR', reason: 'duplicate_xmr_stealth_pubkey' });
+      return;
+    }
     const addedXmr = recordConfirmedXmrOutput(state, {
       txid,
       vout,
@@ -1020,7 +1089,12 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
       commitmentHex: dep.commitmentHex || null,
       blockHeight,
     });
-    if (!addedXmr) return;
+    if (!addedXmr) {
+      if (normOutPub && !state.xmrOutputs?.[xmrKey]) {
+        outputs.push({ type: 'deposit_rejected', txid, vout, asset: 'XMR', reason: 'duplicate_xmr_stealth_pubkey' });
+      }
+      return;
+    }
   }
 
   // Resolve pre-registered subaddress intent (Monero) so refundAddr is available even on cap/wind-down refunds
@@ -1033,20 +1107,26 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
     : null;
   const effectiveSender = senderAddr || xmrSubReg?.refundAddr || null;
 
-  // Pause new deposits during Heir opt-out window or Last Will wind-down
-  if ((state.heir && state.heir.status !== 'cancelled') || state.lastWillActive) {
-    if (effectiveSender) {
+  const safeRefundOrCredit = (targetAddr, refundAmt, reason, alreadyAccounted) => {
+    if (targetAddr && isValidChainAddress(chain, targetAddr)) {
       emitOutboundPayoutOrDelay(state, config, intents, outputs, {
         asset,
         destChain: chain,
-        destAddr: effectiveSender,
-        amount,
+        destAddr: targetAddr,
+        amount: refundAmt,
         timestampMs: round.timestampMs,
-        reason: 'refund_winddown_active',
+        reason,
         bypassCircuitBreaker: true,
-        alreadyAccountedInVault: false,
+        alreadyAccountedInVault: alreadyAccounted,
       });
+      return true;
     }
+    return false;
+  };
+
+  // Pause new deposits during Heir opt-out window or Last Will wind-down
+  if ((state.heir && state.heir.status !== 'cancelled') || state.lastWillActive) {
+    safeRefundOrCredit(effectiveSender, amount, 'refund_winddown_active', false);
     outputs.push({ type: 'deposit_refunded', txid, asset, amount: amount.toString(), reason: 'winddown_active' });
     return;
   }
@@ -1054,18 +1134,7 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
   // Enforce hard maxVaultTvl cap (refund excess without inflating vault risk)
   const capCheck = checkVaultDepositCap(state, config, asset, amount);
   if (!capCheck.allowed) {
-    if (effectiveSender) {
-      emitOutboundPayoutOrDelay(state, config, intents, outputs, {
-        asset,
-        destChain: chain,
-        destAddr: effectiveSender,
-        amount,
-        timestampMs: round.timestampMs,
-        reason: 'refund_max_vault_tvl_exceeded',
-        bypassCircuitBreaker: true,
-        alreadyAccountedInVault: false,
-      });
-    }
+    safeRefundOrCredit(effectiveSender, amount, 'refund_max_vault_tvl_exceeded', false);
     outputs.push({
       type: 'deposit_refunded',
       txid,
@@ -1145,17 +1214,8 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
       activateXahAccount: Boolean(parsed.activateXahAccount),
     });
     if (!rfqRes.ok) {
-      if (refundTarget) {
-        emitOutboundPayoutOrDelay(state, config, intents, outputs, {
-          asset,
-          destChain: chain,
-          destAddr: refundTarget,
-          amount,
-          timestampMs: round.timestampMs,
-          reason: `refund_${rfqRes.error}`,
-          bypassCircuitBreaker: true,
-          alreadyAccountedInVault: true,
-        });
+      if (!safeRefundOrCredit(refundTarget, amount, `refund_${rfqRes.error}`, true)) {
+        creditBalance(state, depositTrader, asset, amount);
       }
       outputs.push({
         type: 'swap_refunded',
@@ -1169,6 +1229,33 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
   }
 
   if (parsed.action === 'SWAP') {
+    const swapOutAsset = String(parsed.outAsset || '').trim().toUpperCase();
+    const swapOutCfg = config?.assets?.[swapOutAsset] || null;
+    const expectedOutChain = swapOutCfg ? chainForAsset(config, swapOutAsset) : null;
+    const resolvedSwapDestChain = parsed.destChain
+      ? String(parsed.destChain).trim().toUpperCase()
+      : expectedOutChain;
+    const invalidReason = !swapOutCfg
+      ? 'unsupported_output_asset'
+      : resolvedSwapDestChain !== expectedOutChain
+        ? `dest_chain_mismatch:${resolvedSwapDestChain}:${expectedOutChain}`
+        : !isValidChainAddress(expectedOutChain, parsed.destAddr)
+          ? `invalid_dest_address:${expectedOutChain}`
+          : null;
+    if (invalidReason) {
+      if (!safeRefundOrCredit(refundTarget, amount, `refund_${invalidReason}`, true)) {
+        creditBalance(state, depositTrader, asset, amount);
+      }
+      outputs.push({
+        type: 'swap_refunded',
+        txid,
+        asset,
+        amount: amount.toString(),
+        reason: invalidReason,
+      });
+      return;
+    }
+
     const maxHops = Number(config?.maxSwapHops ?? 4);
     let hasCandidateRoute = false;
     if (Array.isArray(parsed.route) && parsed.route.length >= 1) {
@@ -1201,17 +1288,8 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
         });
         if (rfqRes.ok) return;
       }
-      if (refundTarget) {
-        emitOutboundPayoutOrDelay(state, config, intents, outputs, {
-          asset,
-          destChain: chain,
-          destAddr: refundTarget,
-          amount,
-          timestampMs: round.timestampMs,
-          reason: 'refund_unsupported_pair',
-          bypassCircuitBreaker: true,
-          alreadyAccountedInVault: true,
-        });
+      if (!safeRefundOrCredit(refundTarget, amount, 'refund_unsupported_pair', true)) {
+        creditBalance(state, depositTrader, asset, amount);
       }
       outputs.push({ type: 'swap_refunded', txid, reason: 'unsupported_pair' });
       return;
@@ -1278,17 +1356,8 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
         });
         if (rfqRes.ok) return;
       }
-      if (refundTarget) {
-        emitOutboundPayoutOrDelay(state, config, intents, outputs, {
-          asset,
-          destChain: chain,
-          destAddr: refundTarget,
-          amount,
-          timestampMs: round.timestampMs,
-          reason: `refund_${swapRes.error}`,
-          bypassCircuitBreaker: true,
-          alreadyAccountedInVault: true,
-        });
+      if (!safeRefundOrCredit(refundTarget, amount, `refund_${swapRes.error}`, true)) {
+        creditBalance(state, depositTrader, asset, amount);
       }
       outputs.push({
         type: 'swap_refunded',
@@ -1302,7 +1371,7 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
 
     // Refund any partial unconsumed input if liquidity ran out before remainingIn == 0
     if (swapRes.amountInRemaining > 0n) {
-      if (refundTarget) {
+      if (refundTarget && isValidChainAddress(chain, refundTarget)) {
         const prevDelayedLen = state.delayedWithdrawals.length;
         const prevOutputsLen = outputs.length;
         const remRes = emitOutboundPayoutOrDelay(state, config, intents, outputs, {
@@ -1371,6 +1440,74 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
   }
 }
 
+function trySafeTreasurySwapToEvr(state, config, assetKey, availBal, evrNeeded, costEvr) {
+  if (availBal <= 0n || evrNeeded <= 0n) return null;
+  const configuredPairs = Array.isArray(config?.pairs) && config.pairs.length > 0 ? new Set(config.pairs) : null;
+  const minEvrReserve = BigInt(config?.treasuryMinEvrPoolReserveAtomic ?? (costEvr * 10n));
+  const maxSlipBps = BigInt(Math.max(10, Math.min(2000, Number(config?.treasuryMaxSwapSlipBps ?? 300))));
+  const maxHops = Number(config?.maxSwapHops ?? 4);
+  const paths = findCandidateSwapPaths(state, config, assetKey, 'EVR', maxHops);
+  if (paths.length === 0) return null;
+
+  let bestPlan = null;
+  for (const route of paths) {
+    // Require every hop to be a deep, canonical configured pool with zero dust manipulation
+    let validRoute = true;
+    let spotRateNum = 1n;
+    let spotRateDen = 1n;
+    let evrPoolReserve = 0n;
+
+    for (let i = 0; i < route.length - 1; i++) {
+      const a = route[i];
+      const b = route[i + 1];
+      const m = resolveMarketForSwap(state, config, a, b);
+      if (!m) { validRoute = false; break; }
+      if (configuredPairs && !configuredPairs.has(m.pair)) { validRoute = false; break; }
+      const pool = state.pools?.[m.pair];
+      if (!pool) { validRoute = false; break; }
+      const X = m.takerSide === 'sell' ? BigInt(pool.baseReserve || '0') : BigInt(pool.quoteReserve || '0');
+      const Y = m.takerSide === 'sell' ? BigInt(pool.quoteReserve || '0') : BigInt(pool.baseReserve || '0');
+      if (X <= 0n || Y <= 0n) { validRoute = false; break; }
+      spotRateNum *= Y;
+      spotRateDen *= X;
+      if (b === 'EVR') evrPoolReserve = Y;
+    }
+    if (!validRoute || evrPoolReserve < minEvrReserve || spotRateNum <= 0n || spotRateDen <= 0n) continue;
+
+    // Cap input so treasury buys ONLY the EVR needed (+5% fee/slip buffer), never dumping full balance
+    const bufferedEvr = (evrNeeded * 10500n + 9999n) / 10000n;
+    const estInNeeded = (bufferedEvr * spotRateDen + spotRateNum - 1n) / spotRateNum;
+    const spendIn = estInNeeded < availBal ? estInNeeded : availBal;
+    if (spendIn <= 0n) continue;
+
+    const fairSpotOut = (spendIn * spotRateNum) / spotRateDen;
+    if (fairSpotOut <= 0n) continue;
+    const minAcceptableOut = (fairSpotOut * (10000n - maxSlipBps)) / 10000n;
+    if (minAcceptableOut <= 0n) continue;
+
+    const simState = cloneState(state);
+    const swap = executeMultiHopSwap(simState, config, {
+      trader: '__treasury__',
+      inputAsset: assetKey,
+      outputAsset: 'EVR',
+      route,
+      amountIn: spendIn,
+      minOut: minAcceptableOut,
+      useBalance: false,
+      maxHops,
+    });
+    if (!swap.ok || swap.amountOut < minAcceptableOut || swap.amountInUsed <= 0n) continue;
+    if (!bestPlan || swap.amountOut > bestPlan.swap.amountOut) {
+      bestPlan = { simState, swap };
+    }
+  }
+
+  if (!bestPlan) return null;
+  for (const k of Object.keys(state)) delete state[k];
+  Object.assign(state, bestPlan.simState);
+  return bestPlan.swap;
+}
+
 function runEvrSelfFunding(state, config, intents, outputs) {
   const renewalThreshold = Number(config.leaseRenewalThresholdLedgers ?? 7200);
   const costEvr = toBigInt(config.leaseRenewalCostEvrAtomic || '5000000', 'leaseRenewalCostEvrAtomic');
@@ -1380,55 +1517,26 @@ function runEvrSelfFunding(state, config, intents, outputs) {
 
   if (leases.length === 0) return;
 
-  // Convert non-EVR treasury fees into EVR via internal pools (XAH first, then any multi-hop route to EVR)
-  const evrPool = state.pools['EVR/XAH'];
-  const xahTreasury = BigInt(state.treasuryBalances.XAH || '0');
-  if (evrPool && BigInt(state.treasuryBalances.EVR || '0') < costEvr * BigInt(leases.length) && xahTreasury > 0n) {
-    const swap = executeHybridSwap(state, config, {
-      trader: '__treasury__',
-      pair: 'EVR/XAH',
-      takerSide: 'buy',
-      amountIn: xahTreasury,
-      minOut: 1n,
-      useBalance: false,
-    });
-    if (swap.ok) {
-      state.treasuryBalances.XAH = (xahTreasury - swap.amountInUsed).toString();
+  // Convert non-EVR treasury fees into EVR strictly via deep, configured pools with bounded slip
+  const targetEvr = costEvr * BigInt(leases.length);
+  const convertAssets = ['XAH', ...Object.keys(state.treasuryBalances || {}).filter((k) => k !== 'EVR' && k !== 'XAH').sort()];
+  for (const assetKey of convertAssets) {
+    const curEvr = BigInt(state.treasuryBalances.EVR || '0');
+    if (curEvr >= targetEvr) break;
+    const bal = BigInt(state.treasuryBalances[assetKey] || '0');
+    if (bal <= 0n) continue;
+    const swap = trySafeTreasurySwapToEvr(state, config, assetKey, bal, targetEvr - curEvr, costEvr);
+    if (swap && swap.ok && swap.amountOut > 0n) {
+      state.treasuryBalances[assetKey] = (bal - swap.amountInUsed).toString();
       state.treasuryBalances.EVR = (BigInt(state.treasuryBalances.EVR || '0') + swap.amountOut).toString();
       outputs.push({
         type: 'treasury_converted_to_evr',
-        assetSpent: 'XAH',
-        xahSpent: swap.amountInUsed.toString(),
+        assetSpent: assetKey,
+        ...(assetKey === 'XAH' ? { xahSpent: swap.amountInUsed.toString() } : {}),
+        amountSpent: swap.amountInUsed.toString(),
         evrAcquired: swap.amountOut.toString(),
+        route: swap.route,
       });
-    }
-  }
-  if (BigInt(state.treasuryBalances.EVR || '0') < costEvr * BigInt(leases.length)) {
-    for (const assetKey of Object.keys(state.treasuryBalances || {}).sort()) {
-      if (assetKey === 'EVR' || assetKey === 'XAH') continue;
-      if (BigInt(state.treasuryBalances.EVR || '0') >= costEvr * BigInt(leases.length)) break;
-      const bal = BigInt(state.treasuryBalances[assetKey] || '0');
-      if (bal <= 0n) continue;
-      const swap = executeMultiHopSwap(state, config, {
-        trader: '__treasury__',
-        inputAsset: assetKey,
-        outputAsset: 'EVR',
-        amountIn: bal,
-        minOut: 1n,
-        useBalance: false,
-        maxHops: Number(config?.maxSwapHops ?? 4),
-      });
-      if (swap.ok && swap.amountOut > 0n) {
-        state.treasuryBalances[assetKey] = (bal - swap.amountInUsed).toString();
-        state.treasuryBalances.EVR = (BigInt(state.treasuryBalances.EVR || '0') + swap.amountOut).toString();
-        outputs.push({
-          type: 'treasury_converted_to_evr',
-          assetSpent: assetKey,
-          amountSpent: swap.amountInUsed.toString(),
-          evrAcquired: swap.amountOut.toString(),
-          route: swap.route,
-        });
-      }
     }
   }
 
@@ -1737,15 +1845,18 @@ function processRound(prevState, config, round) {
   // 2. Process BFT-voted L1 observations
   for (const obs of round.observations || []) {
     if (obs.type === 'l1_deposit') {
-      const txKey = `${obs.chain}:${obs.txid}:${obs.vout ?? 0}`;
+      const normTxid = normalizeChainTxid(obs.chain, obs.txid);
+      if (!normTxid) continue;
+      const txKey = `${obs.chain}:${normTxid}:${obs.vout ?? 0}`;
       if (state.processedTxs.includes(txKey)) continue;
 
+      const normObs = { ...obs, txid: normTxid };
       const requiredConfs = getRequiredConfirmations(config, obs.chain, obs.amountAtomic);
       const confs = Number(obs.confirmations ?? 0);
 
       if (confs < requiredConfs) {
         state.pendingDeposits[txKey] = {
-          ...obs,
+          ...normObs,
           txKey,
           confirmations: confs,
           requiredConfirmations: requiredConfs,
@@ -1762,7 +1873,7 @@ function processRound(prevState, config, round) {
 
       delete state.pendingDeposits[txKey];
       recordBoundedReplay(state.processedTxs, txKey, maxProcessedTxs);
-      handleConfirmedDeposit(state, config, intents, outputs, obs, round);
+      handleConfirmedDeposit(state, config, intents, outputs, normObs, round);
     } else if (obs.type === 'xmr_change_matured') {
       const reqConfs = getRequiredConfirmations(config, 'XMR', obs.amountAtomic || '0');
       const confs = Number(obs.confirmations ?? 0);
@@ -1805,6 +1916,27 @@ function processRound(prevState, config, round) {
         lastSignatureHex: existing.lastSignatureHex || null,
         expirationMs: obs.expirationMs || null,
       };
+    } else if (obs.type === 'rfq_delivery_seen') {
+      const intentId = String(obs.intentId || '').trim();
+      const intent = state.rfqIntents?.[intentId];
+      if (!intent || intent.status !== 'delivery_submitted' || !intent.deliveryClaim?.txid) continue;
+      if (obs.destChain && obs.destChain !== intent.destChain) continue;
+      const normTxid = normalizeChainTxid(intent.destChain, obs.txid);
+      if (!normTxid || normTxid !== normalizeChainTxid(intent.destChain, intent.deliveryClaim.txid)) continue;
+      const maxHoldRounds = Number(config?.rfqMaxPendingDeliveryHoldRounds ?? 21600);
+      const extendStep = MIN_RFQ_SLOW_CHAIN_ROUNDS[intent.destChain] || 600;
+      const ceilingRound = Number(intent.createdRound || state.lastRound) + maxHoldRounds;
+      const nextExpiry = Math.min(ceilingRound, Math.max(Number(intent.expiresAtRound || 0), state.lastRound + extendStep));
+      intent.expiresAtRound = nextExpiry;
+      intent.deliveryClaim.seenConfirmations = Number(obs.confirmations ?? 0);
+      outputs.push({
+        type: 'rfq_delivery_pending_confirmations',
+        intentId: intent.id,
+        destChain: intent.destChain,
+        txid: normTxid,
+        confirmations: Number(obs.confirmations ?? 0),
+        expiresAtRound: nextExpiry,
+      });
     } else if (obs.type === 'rfq_delivery_verified') {
       const intentId = String(obs.intentId || '').trim();
       const intent = state.rfqIntents?.[intentId];
@@ -1919,6 +2051,11 @@ function processRound(prevState, config, round) {
       continue;
     }
 
+    // Atomic per-action rollback guard: a thrown action can NEVER leave partial pool/balance/intent mutations
+    const preActionState = cloneState(state);
+    const preIntentsLen = intents.length;
+    const preOutputsLen = outputs.length;
+
     try {
       if (input.action === 'fund_via_paychannel' || input.action === 'everlink_claim') {
         const isEverlink = input.action === 'everlink_claim';
@@ -2032,12 +2169,17 @@ function processRound(prevState, config, round) {
         if (!inputAsset || !outputAsset || inputAsset === outputAsset) {
           throw new Error('invalid_ilp_stream_assets');
         }
-        const destChain = String(input.destChain || chainForAsset(config, outputAsset)).trim().toUpperCase();
+        if (!config?.assets?.[inputAsset] || !config?.assets?.[outputAsset]) {
+          throw new Error(`unsupported_ilp_stream_asset:${inputAsset}:${outputAsset}`);
+        }
+        const expectedChain = chainForAsset(config, outputAsset);
+        const destChain = String(input.destChain || expectedChain).trim().toUpperCase();
         if (!SUPPORTED_CHAINS.includes(destChain)) throw new Error(`unsupported_chain:${destChain}`);
+        if (destChain !== expectedChain) throw new Error(`dest_chain_mismatch:${destChain}:${expectedChain}`);
         const creditInternal = Boolean(input.creditInternal);
         const destAddr = String(input.destAddr || '').trim();
-        if (!creditInternal && (!destAddr || destAddr.length < 2 || destAddr.length > 130)) {
-          throw new Error('invalid_ilp_dest_addr');
+        if (!creditInternal && !isValidChainAddress(expectedChain, destAddr)) {
+          throw new Error(`invalid_ilp_dest_addr:${expectedChain}`);
         }
         const sharedSecretHex = String(input.sharedSecretHex || '').trim().toLowerCase();
         if (!/^[0-9a-f]{64}$/.test(sharedSecretHex)) throw new Error('invalid_ilp_shared_secret');
@@ -2320,6 +2462,19 @@ function processRound(prevState, config, round) {
         }
         if (!SUPPORTED_CHAINS.includes(parsedDest.destChain)) {
           emitIlpReject('F02', `unsupported destination chain: ${parsedDest.destChain}`);
+          continue;
+        }
+        if (!config?.assets?.[parsedDest.inputAsset] || !config?.assets?.[parsedDest.outputAsset]) {
+          emitIlpReject('F02', `unsupported ilp swap asset: ${parsedDest.inputAsset}->${parsedDest.outputAsset}`);
+          continue;
+        }
+        const expectedIlpOutChain = chainForAsset(config, parsedDest.outputAsset);
+        if (parsedDest.destChain !== expectedIlpOutChain) {
+          emitIlpReject('F02', `dest_chain_mismatch:${parsedDest.destChain}:${expectedIlpOutChain}`);
+          continue;
+        }
+        if (!isValidChainAddress(expectedIlpOutChain, parsedDest.destAddr)) {
+          emitIlpReject('F02', `invalid_dest_address:${expectedIlpOutChain}`);
           continue;
         }
         if (!Buffer.isBuffer(prep.data) || prep.data.length < 32) {
@@ -2685,13 +2840,13 @@ function processRound(prevState, config, round) {
           }
         }
 
-        const slowChain = intent.destChain === 'XMR' || intent.destChain === 'BTC' || intent.destChain === 'LTC';
+        const minSlowClaim = MIN_RFQ_CLAIM_WINDOW_ROUNDS[intent.destChain] || 60;
         const claimWindow = Math.max(
           2,
           Number(
             config.rfqClaimWindowRoundsByChain?.[intent.destChain] ??
             config.rfqClaimWindowRounds ??
-            (slowChain ? 450 : 60)
+            minSlowClaim
           )
         );
         const auctionWindow = Math.max(0, Number(config.rfqAuctionWindowRounds ?? 0));
@@ -2891,10 +3046,13 @@ function processRound(prevState, config, round) {
           submittedRound: state.lastRound,
         };
         if (!intent.graceExtended) {
-          const slowChain = intent.destChain === 'XMR' || intent.destChain === 'BTC' || intent.destChain === 'LTC';
+          const minSlowGrace = MIN_RFQ_SLOW_CHAIN_ROUNDS[intent.destChain] || 120;
+          const chainGraceCfg = config.rfqVerificationGraceRoundsByChain?.[intent.destChain];
           const graceRounds = Math.max(
             5,
-            Number(config.rfqVerificationGraceRounds ?? (slowChain ? 450 : 120))
+            chainGraceCfg !== undefined && chainGraceCfg !== null
+              ? Number(chainGraceCfg)
+              : Math.max(Number(config.rfqVerificationGraceRounds ?? 120), minSlowGrace)
           );
           intent.expiresAtRound = Math.max(Number(intent.expiresAtRound), state.lastRound + graceRounds);
           intent.graceExtended = true;
@@ -2916,7 +3074,7 @@ function processRound(prevState, config, round) {
           pair: input.pair,
           baseAmount: input.baseAmount,
           quoteAmount: input.quoteAmount,
-        });
+        }, config);
         outputs.push({
           type: 'liquidity_added',
           ...res,
@@ -3027,12 +3185,25 @@ function processRound(prevState, config, round) {
           });
         }
       } else if (input.action === 'withdraw') {
+        const assetKey = String(input.asset || '').trim().toUpperCase();
+        if (!config?.assets?.[assetKey]) throw new Error(`unsupported_asset:${assetKey}`);
+        const expectedChain = chainForAsset(config, assetKey);
+        const resolvedDestChain = input.destChain
+          ? String(input.destChain).trim().toUpperCase()
+          : expectedChain;
+        if (resolvedDestChain !== expectedChain) {
+          throw new Error(`dest_chain_mismatch:${resolvedDestChain}:${expectedChain}`);
+        }
+        const cleanDest = String(input.destAddr || '').trim();
+        if (!isValidChainAddress(expectedChain, cleanDest)) {
+          throw new Error(`invalid_dest_address:${expectedChain}`);
+        }
         const amt = toBigInt(input.amount, 'withdrawAmount');
-        debitBalance(state, input.trader, input.asset, amt);
+        debitBalance(state, input.trader, assetKey, amt);
         const res = emitOutboundPayoutOrDelay(state, config, intents, outputs, {
-          asset: input.asset,
-          destChain: input.destChain,
-          destAddr: input.destAddr,
+          asset: assetKey,
+          destChain: expectedChain,
+          destAddr: cleanDest,
           amount: amt,
           timestampMs: round.timestampMs,
           reason: 'user_withdrawal',
@@ -3042,52 +3213,80 @@ function processRound(prevState, config, round) {
         outputs.push({
           type: res.emitted ? 'withdrawal_emitted' : 'withdrawal_delayed',
           trader: input.trader,
-          asset: input.asset,
+          asset: assetKey,
           amount: amt.toString(),
-          destAddr: input.destAddr,
+          destAddr: cleanDest,
         });
       } else {
         outputs.push({ type: 'action_rejected', action: input.action, error: 'unsupported_action' });
       }
     } catch (err) {
+      for (const k of Object.keys(state)) delete state[k];
+      Object.assign(state, preActionState);
+      intents.length = preIntentsLen;
+      outputs.length = preOutputsLen;
       outputs.push({ type: 'action_rejected', action: input.action, trader: input.trader, error: err.message });
     }
   }
 
-  // 4. Advance active streaming sub-swaps for this round
+  // 4. Advance active streaming sub-swaps for this round (crash-immune settlement)
   const finishedStreams = tickStreamingSwaps(state, config, state.lastRound);
   for (const s of finishedStreams) {
     const totalOut = BigInt(s.totalOut);
     const remIn = BigInt(s.remainingIn);
     if (totalOut > 0n) {
       if (s.destAddr) {
-        emitOutboundPayoutOrDelay(state, config, intents, outputs, {
-          asset: s.outputAsset,
-          destChain: s.destChain,
-          destAddr: s.destAddr,
-          amount: totalOut,
-          timestampMs: round.timestampMs,
-          reason: `streaming_swap_settlement:${s.id}`,
-          trader: s.trader,
-          alreadyAccountedInVault: true,
-        });
+        try {
+          emitOutboundPayoutOrDelay(state, config, intents, outputs, {
+            asset: s.outputAsset,
+            destChain: s.destChain,
+            destAddr: s.destAddr,
+            amount: totalOut,
+            timestampMs: round.timestampMs,
+            reason: `streaming_swap_settlement:${s.id}`,
+            trader: s.trader,
+            alreadyAccountedInVault: true,
+          });
+        } catch (streamErr) {
+          creditBalance(state, s.trader, s.outputAsset, totalOut);
+          outputs.push({
+            type: 'streaming_swap_payout_fallback_credited',
+            streamId: s.id,
+            trader: s.trader,
+            asset: s.outputAsset,
+            amount: totalOut.toString(),
+            error: streamErr.message,
+          });
+        }
       } else {
         creditBalance(state, s.trader, s.outputAsset, totalOut);
       }
     }
     if (remIn > 0n) {
       if (s.fundedFromVault && s.refundAddr) {
-        emitOutboundPayoutOrDelay(state, config, intents, outputs, {
-          asset: s.inputAsset,
-          destChain: s.refundChain,
-          destAddr: s.refundAddr,
-          amount: remIn,
-          timestampMs: round.timestampMs,
-          reason: `streaming_swap_refund:${s.id}`,
-          trader: s.trader,
-          bypassCircuitBreaker: true,
-          alreadyAccountedInVault: true,
-        });
+        try {
+          emitOutboundPayoutOrDelay(state, config, intents, outputs, {
+            asset: s.inputAsset,
+            destChain: s.refundChain,
+            destAddr: s.refundAddr,
+            amount: remIn,
+            timestampMs: round.timestampMs,
+            reason: `streaming_swap_refund:${s.id}`,
+            trader: s.trader,
+            bypassCircuitBreaker: true,
+            alreadyAccountedInVault: true,
+          });
+        } catch (streamRefErr) {
+          creditBalance(state, s.trader, s.inputAsset, remIn);
+          outputs.push({
+            type: 'streaming_swap_payout_fallback_credited',
+            streamId: s.id,
+            trader: s.trader,
+            asset: s.inputAsset,
+            amount: remIn.toString(),
+            error: streamRefErr.message,
+          });
+        }
       } else {
         creditBalance(state, s.trader, s.inputAsset, remIn);
       }
@@ -3149,6 +3348,10 @@ function processRound(prevState, config, round) {
 
   function applyIntentResults(postRoundState, intentResults = []) {
     const next = cloneState(postRoundState);
+    const isPermanentInputFault = (err) =>
+      /double.?spend|key image already spent|ValueNotConservedUTxO|BadInputsUTxO|missing-inputs|bad-txns-inputs-missingorspent/i.test(
+        String(err || '')
+      );
     for (const r of intentResults) {
       next.submittedIntents[r.intentId] = {
         status: r.status,
@@ -3179,9 +3382,9 @@ function processRound(prevState, config, round) {
             });
           }
         } else if (r.status === 'rejected_pre_broadcast') {
-          // Only reclaim UTXOs if signing/validation failed strictly BEFORE broadcast
+          const nextStatus = isPermanentInputFault(r.error) ? 'quarantined' : 'available';
           for (const inp of r.inputs || []) {
-            if (next.btcUtxos[inp.key]) next.btcUtxos[inp.key].status = 'available';
+            if (next.btcUtxos[inp.key]) next.btcUtxos[inp.key].status = nextStatus;
           }
         }
       }
@@ -3208,8 +3411,9 @@ function processRound(prevState, config, round) {
             });
           }
         } else if (r.status === 'rejected_pre_broadcast') {
+          const nextStatus = isPermanentInputFault(r.error) ? 'quarantined' : 'available';
           for (const inp of r.inputs || []) {
-            if (next.ltcUtxos[inp.key]) next.ltcUtxos[inp.key].status = 'available';
+            if (next.ltcUtxos[inp.key]) next.ltcUtxos[inp.key].status = nextStatus;
           }
         }
       }
@@ -3235,8 +3439,9 @@ function processRound(prevState, config, round) {
             });
           }
         } else if (r.status === 'rejected_pre_broadcast') {
+          const nextStatus = isPermanentInputFault(r.error) ? 'quarantined' : 'available';
           for (const inp of r.inputs || []) {
-            if (next.adaUtxos[inp.key]) next.adaUtxos[inp.key].status = 'available';
+            if (next.adaUtxos[inp.key]) next.adaUtxos[inp.key].status = nextStatus;
           }
         }
       }
@@ -3273,8 +3478,9 @@ function processRound(prevState, config, round) {
             });
           }
         } else if (r.status === 'rejected_pre_broadcast') {
+          const nextStatus = isPermanentInputFault(r.error) ? 'quarantined' : 'available';
           for (const inp of r.inputs || []) {
-            if (next.xmrOutputs[inp.key]) next.xmrOutputs[inp.key].status = 'available';
+            if (next.xmrOutputs[inp.key]) next.xmrOutputs[inp.key].status = nextStatus;
           }
         }
       }

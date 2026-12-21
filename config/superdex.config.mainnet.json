@@ -13,7 +13,37 @@
   "rfqProtocolFeeBps": 25,
   "rfqSolverBondAtomic": "0",
   "rfqDefaultTtlRounds": 350,
+  "rfqDefaultTtlRoundsByChain": {
+    "BTC": 5400,
+    "XMR": 2700,
+    "ZEC": 1800,
+    "LTC": 1800,
+    "DASH": 1800,
+    "DOGE": 1800,
+    "ADA": 900,
+    "ETH": 900
+  },
+  "rfqClaimWindowRoundsByChain": {
+    "BTC": 1800,
+    "XMR": 1200,
+    "ZEC": 900,
+    "LTC": 900,
+    "DASH": 900,
+    "DOGE": 900,
+    "ADA": 300,
+    "ETH": 300
+  },
   "rfqVerificationGraceRounds": 600,
+  "rfqVerificationGraceRoundsByChain": {
+    "BTC": 5400,
+    "XMR": 2700,
+    "ZEC": 1800,
+    "LTC": 1800,
+    "DASH": 1800,
+    "DOGE": 1800,
+    "ADA": 900,
+    "ETH": 900
+  },
   "vaultAccounts": {
     "XAH": null,
     "XRP": null,

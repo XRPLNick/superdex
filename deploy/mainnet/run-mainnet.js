@@ -87,7 +87,7 @@ const STELLAR_HORIZON_URL = 'https://horizon.stellar.org';
 const STELLAR_PASSPHRASE = 'Public Global Stellar Network ; September 2015';
 const BTC_ESPLORA_URLS = ['https://mempool.space/api', 'https://blockstream.info/api'];
 const ADA_KOIOS_URLS = ['https://api.koios.rest/api/v1'];
-const SASHIMONO_IMAGE = 'evernode/sashimono:hp.latest-ubt.20.04-njs.20';
+const SASHIMONO_IMAGE = process.env.SUPERDEX_SASHIMONO_IMAGE || 'ghcr.io/evrpanel/hpcore:0.6.6-ubt.24-njs.20';
 
 const LSF_DISABLE_MASTER = 0x00100000;
 

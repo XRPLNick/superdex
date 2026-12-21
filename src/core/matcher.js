@@ -20,6 +20,11 @@ const {
   getAmmMarginalPriceScaled,
   computeAmmInputToReachPrice,
 } = require('./amm');
+const { isValidChainAddress } = require('./vaults');
+
+function chainForAsset(config, asset) {
+  return String(config?.assets?.[asset]?.chain || asset || '').toUpperCase();
+}
 
 function cloneState(state) {
   return JSON.parse(JSON.stringify(state));
@@ -30,20 +35,35 @@ function replaceStateInPlace(target, source) {
   Object.assign(target, source);
 }
 
+function hasLiveMarketLiquidity(state, p) {
+  const pool = state?.pools?.[p];
+  const poolLive = Boolean(pool && BigInt(pool.baseReserve || '0') > 0n && BigInt(pool.quoteReserve || '0') > 0n);
+  const book = state?.orderbooks?.[p];
+  const bookLive = Boolean(book && ((book.bids?.length || 0) > 0 || (book.asks?.length || 0) > 0));
+  return poolLive || bookLive;
+}
+
 /**
  * Resolves market direction from (inputAsset, outputAsset) across configured pairs.
+ * Live funded markets ALWAYS take precedence over empty/zero-reserve entries so an
+ * empty pool or empty orderbook can never shadow an active canonical market.
  * Returns { pair, baseAsset, quoteAsset, takerSide: 'sell' | 'buy' } or null.
  */
 function resolveMarketForSwap(state, config, inputAsset, outputAsset) {
   const direct = `${inputAsset}/${outputAsset}`;
   const inverse = `${outputAsset}/${inputAsset}`;
-  const configured = new Set(config.pairs || []);
-  const hasMarket = (p) => configured.has(p) || Boolean(state.pools[p]) || Boolean(state.orderbooks[p]);
+  const configured = new Set(config?.pairs || []);
 
-  if (hasMarket(direct)) {
+  if (hasLiveMarketLiquidity(state, direct)) {
     return { pair: direct, baseAsset: inputAsset, quoteAsset: outputAsset, takerSide: 'sell' };
   }
-  if (hasMarket(inverse)) {
+  if (hasLiveMarketLiquidity(state, inverse)) {
+    return { pair: inverse, baseAsset: outputAsset, quoteAsset: inputAsset, takerSide: 'buy' };
+  }
+  if (configured.has(direct)) {
+    return { pair: direct, baseAsset: inputAsset, quoteAsset: outputAsset, takerSide: 'sell' };
+  }
+  if (configured.has(inverse)) {
     return { pair: inverse, baseAsset: outputAsset, quoteAsset: inputAsset, takerSide: 'buy' };
   }
   return null;
@@ -56,10 +76,18 @@ function resolveMarketForSwap(state, config, inputAsset, outputAsset) {
 function findCandidateSwapPaths(state, config, inputAsset, outputAsset, maxHops = 4) {
   if (!inputAsset || !outputAsset || inputAsset === outputAsset) return [];
   const capHops = Math.max(1, Math.min(6, Number(maxHops || 4)));
+  const livePools = Object.keys(state?.pools || {}).filter((p) => {
+    const pool = state.pools[p];
+    return Boolean(pool && BigInt(pool.baseReserve || '0') > 0n && BigInt(pool.quoteReserve || '0') > 0n);
+  });
+  const liveBooks = Object.keys(state?.orderbooks || {}).filter((p) => {
+    const book = state.orderbooks[p];
+    return Boolean(book && ((book.bids?.length || 0) > 0 || (book.asks?.length || 0) > 0));
+  });
   const allPairs = new Set([
     ...(Array.isArray(config?.pairs) ? config.pairs : []),
-    ...Object.keys(state?.pools || {}),
-    ...Object.keys(state?.orderbooks || {}),
+    ...livePools,
+    ...liveBooks,
   ]);
 
   const adj = new Map();
@@ -526,6 +554,17 @@ function executeHybridOrder(state, config, {
   createdRound = 0,
 }) {
   const { baseAsset, quoteAsset } = parsePair(pair);
+  if (baseAsset === quoteAsset) return { ok: false, error: 'identical_pair_assets' };
+  if (config?.assets && (!config.assets[baseAsset] || !config.assets[quoteAsset])) {
+    return { ok: false, error: `unsupported_pair_asset:${pair}` };
+  }
+  const inversePair = `${quoteAsset}/${baseAsset}`;
+  if (hasLiveMarketLiquidity(state, inversePair)) {
+    return { ok: false, error: `inverted_pair_use:${inversePair}` };
+  }
+  if (Array.isArray(config?.pairs) && config.pairs.length > 0 && config.pairs.includes(inversePair) && !config.pairs.includes(pair)) {
+    return { ok: false, error: `inverted_pair_use:${inversePair}` };
+  }
   const price = toBigInt(priceScaled, 'priceScaled');
   const baseAmt = toBigInt(baseAmount, 'baseAmount');
   if (price <= 0n || baseAmt <= 0n) return { ok: false, error: 'invalid_order_params' };
@@ -573,6 +612,10 @@ function executeHybridOrder(state, config, {
     });
   }
 
+  if (state.orderbooks?.[pair] && (state.orderbooks[pair].bids?.length || 0) === 0 && (state.orderbooks[pair].asks?.length || 0) === 0) {
+    delete state.orderbooks[pair];
+  }
+
   return {
     ok: true,
     pair,
@@ -612,6 +655,41 @@ function enqueueStreamingSwap(state, config, {
   if (totalBig < BigInt(nSlices)) {
     throw new Error('Streaming swap totalIn must be >= slice count');
   }
+  if (config?.assets) {
+    if (!config.assets[inputAsset] || !config.assets[outputAsset]) {
+      throw new Error(`Unsupported streaming swap asset: ${inputAsset}->${outputAsset}`);
+    }
+  }
+  let resolvedDestChain = destChain ? String(destChain).trim().toUpperCase() : null;
+  let cleanDestAddr = destAddr !== null && destAddr !== undefined ? String(destAddr).trim() : null;
+  if (cleanDestAddr === '') cleanDestAddr = null;
+  if (cleanDestAddr) {
+    const expectedOutChain = chainForAsset(config, outputAsset);
+    const targetChain = resolvedDestChain || expectedOutChain;
+    if (targetChain !== expectedOutChain) {
+      throw new Error(`dest_chain_mismatch:${targetChain}:${expectedOutChain}`);
+    }
+    if (!isValidChainAddress(expectedOutChain, cleanDestAddr)) {
+      throw new Error(`invalid_dest_address:${expectedOutChain}`);
+    }
+    resolvedDestChain = expectedOutChain;
+  } else if (resolvedDestChain) {
+    const expectedOutChain = chainForAsset(config, outputAsset);
+    if (resolvedDestChain !== expectedOutChain) {
+      throw new Error(`dest_chain_mismatch:${resolvedDestChain}:${expectedOutChain}`);
+    }
+  }
+  let resolvedRefundChain = refundChain ? String(refundChain).trim().toUpperCase() : null;
+  let cleanRefundAddr = refundAddr !== null && refundAddr !== undefined ? String(refundAddr).trim() : null;
+  if (cleanRefundAddr === '') cleanRefundAddr = null;
+  if (fundedFromVault && cleanRefundAddr) {
+    const expectedRefChain = resolvedRefundChain || chainForAsset(config, inputAsset);
+    if (!isValidChainAddress(expectedRefChain, cleanRefundAddr)) {
+      cleanRefundAddr = null;
+    } else {
+      resolvedRefundChain = expectedRefChain;
+    }
+  }
   const directMarket = resolveMarketForSwap(state, config, inputAsset, outputAsset);
   const paths = Array.isArray(route) && route.length >= 1
     ? [route[0] === inputAsset ? [...route] : [inputAsset, ...route]]
@@ -639,10 +717,10 @@ function enqueueStreamingSwap(state, config, {
     consecutiveSkips: 0,
     intervalRounds: Math.max(1, Number(intervalRounds ?? config.streamIntervalRounds ?? 1)),
     nextRound: startRound,
-    destChain,
-    destAddr,
-    refundChain,
-    refundAddr,
+    destChain: resolvedDestChain,
+    destAddr: cleanDestAddr,
+    refundChain: resolvedRefundChain,
+    refundAddr: cleanRefundAddr,
     fundedFromVault,
     status: 'active',
   };

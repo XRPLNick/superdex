@@ -133,6 +133,42 @@ const MAX_LEASE_MOMENTS = 4320;    // 180 days max per spin-up or extension call
 const EVERNODE_MOMENT_BASE_IDX = 1702531862;
 const EVERNODE_MOMENT_SIZE_SEC = 3600;
 const ALL_VAULT_CHAINS = Object.freeze(['BTC', 'LTC', 'XMR', 'ADA', 'SOL', 'ALGO', 'NEAR', 'XAH', 'XRP', 'XLM']);
+const HPCORE_066_IMAGE = 'ghcr.io/evrpanel/hpcore:0.6.6-ubt.24-njs.20';
+const SASHIMONO_065_FALLBACK_IMAGE = 'evernode/sashimono:hp.0.6.5-beta-ubt.20.04-njs.20';
+
+/**
+ * Selects one uniform `hpcore` base image across all leased validators in the cluster
+ * (HotPocket requires every UNL validator to run the exact same `hpcore` P2P/consensus version).
+ * Auto-upgrades to `hpcore 0.6.6` (`ghcr.io/evrpanel/hpcore:0.6.6-ubt.24-njs.20`) whenever
+ * >= `targetClusterSize` `evrPanel v3.1` hosts are available (or `--hpcore-066` is explicitly set);
+ * otherwise selects uniform `hp.0.6.5-beta` across mixed `evrPanel 2.99x` + `v3.1` fleets.
+ */
+function selectUniformClusterBaseImage(candidates, targetClusterSize, opts = {}) {
+  const explicit = String(opts.baseImage || process.env.SUPERDEX_HPCORE_IMAGE || '').trim();
+  if (explicit) {
+    return {
+      baseImage: explicit,
+      filterV31Only: explicit.includes('hpcore:0.6.6') && opts.forceHpcore066 === true,
+      v31Count: (candidates || []).filter((c) => c && c.isV31).length,
+      reason: 'explicit_override',
+    };
+  }
+  const v31Candidates = (candidates || []).filter((c) => c && c.isV31);
+  if (opts.forceHpcore066 === true || v31Candidates.length >= Number(targetClusterSize || 1)) {
+    return {
+      baseImage: HPCORE_066_IMAGE,
+      filterV31Only: true,
+      v31Count: v31Candidates.length,
+      reason: opts.forceHpcore066 === true ? 'forced_hpcore_066' : 'all_v31_hpcore_066',
+    };
+  }
+  return {
+    baseImage: SASHIMONO_065_FALLBACK_IMAGE,
+    filterV31Only: false,
+    v31Count: v31Candidates.length,
+    reason: 'mixed_fleet_uniform_065_fallback',
+  };
+}
 
 function momentToUnixTimestampMs(momentIdx) {
   const m = Number(momentIdx);
@@ -1580,6 +1616,8 @@ async function runAutonomousJitSolver({
   federationPeers = [],
   forceLocalSolver = false,
   soloSolver = false,
+  forceHpcore066 = false,
+  baseImage = null,
   autoRenew = true,
 } = {}) {
   const nodes = Array.isArray(cluster?.nodes) ? cluster.nodes : [];
@@ -2522,6 +2560,8 @@ async function spinupEvernode({
   privateCluster = process.env.SUPERDEX_PRIVATE_CLUSTER === '1',
   forceLocalSolver = false,
   soloSolver = false,
+  forceHpcore066 = false,
+  baseImage = null,
   autoRenew = true,
   solverIntervalMs = 12000,
   minEvrTarget = 0.055,
@@ -3007,10 +3047,17 @@ async function spinupEvernode({
         (b.clusterable ? 1 : 0) - (a.clusterable ? 1 : 0) ||
         b.openOffers - a.openOffers
     );
-  const queue = v299Candidates.length > 0
-    ? [v299Candidates[0], ...v31Candidates, ...v299Candidates.slice(1)]
-    : [...v31Candidates];
+  const selectedImage = selectUniformClusterBaseImage(affordable, targetClusterSize, {
+    forceHpcore066,
+    baseImage,
+  });
+  const queue = selectedImage.filterV31Only
+    ? [...v31Candidates]
+    : (v299Candidates.length > 0
+      ? [v299Candidates[0], ...v31Candidates, ...v299Candidates.slice(1)]
+      : [...v31Candidates]);
   console.log(`  Found ${v31Candidates.length} evrPanel v3.1 + ${v299Candidates.length} evrPanel 2.99x Safe Enclave candidates (<= ${maxLeasePerHost.toFixed(4)} EVR/moment)`);
+  console.log(`  [Phase 1] Uniform cluster image: ${selectedImage.baseImage} (${selectedImage.reason})`);
 
   const evernode = loadEvernodeClient();
   await evernode.Defaults.useNetwork('mainnet');
@@ -3162,7 +3209,7 @@ async function spinupEvernode({
       if (Number(xahTenant.lineBalance || 0) > 0 && singleMomentEvr + remainingSlotsAfterThis * 0.0001 > remainingAcquireEvr + 1e-9) continue;
 
       const deployImage = buildSafeEnclaveImageRef({
-        baseImage: 'evernode/sashimono:hp.0.6.5-beta-ubt.20.04-njs.20',
+        baseImage: selectedImage.baseImage,
         secLevel: host.isV31 ? 'mid' : null,
         domain: customDomain || null,
         extend: 'all',
@@ -3805,6 +3852,7 @@ if (require.main === module) {
     privateCluster: argv.includes('--private-cluster') || process.env.SUPERDEX_PRIVATE_CLUSTER === '1',
     forceLocalSolver: argv.includes('--force-local-solver'),
     soloSolver: argv.includes('--solo-solver'),
+    forceHpcore066: argv.includes('--hpcore-066'),
     autoRenew: !argv.includes('--no-auto-renew'),
     federationPeers: [],
     deployOnly: argv.includes('--deploy-only'),
@@ -3834,6 +3882,9 @@ if (require.main === module) {
 module.exports = {
   DEFAULT_LEASE_MOMENTS,
   MAX_LEASE_MOMENTS,
+  HPCORE_066_IMAGE,
+  SASHIMONO_065_FALLBACK_IMAGE,
+  selectUniformClusterBaseImage,
   EVERNODE_MOMENT_BASE_IDX,
   EVERNODE_MOMENT_SIZE_SEC,
   momentToUnixTimestampMs,

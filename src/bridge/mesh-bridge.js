@@ -200,6 +200,7 @@ function parseXrplDepositObservation({ chain = 'XAH', vaultAccount, tx, meta, va
   const resolvedAsset = config
     ? resolveConfiguredAsset(config, chain, delivered.currency, delivered.issuer)
     : delivered.asset;
+  if (!resolvedAsset) return null;
 
   let memo = null;
   const firstMemo = tx.Memos?.[0]?.Memo?.MemoData;

@@ -1900,6 +1900,28 @@ describe('Universal 10-Chain / 16-Asset Zero-Prefund JIT Liquidity Aggregator', 
       query: async (q) => (q.type === 'rfq_intents' ? { intents: openIntents } : {}),
       submit: async (payload) => {
         submittedActions.push(payload);
+        if (payload.action === 'lock_rfq_intent') {
+          openIntents = openIntents.map((i) =>
+            i.id === payload.intentId
+              ? { ...i, status: 'locked', winningSolver: payload.trader, promisedAmountOut: payload.promisedAmountOut }
+              : i
+          );
+          return {
+            ok: true,
+            outputs: [{ type: 'rfq_intent_locked', intentId: payload.intentId, solver: payload.trader }],
+          };
+        }
+        if (payload.action === 'submit_rfq_delivery') {
+          openIntents = openIntents.map((i) =>
+            i.id === payload.intentId
+              ? { ...i, status: 'delivery_submitted', deliveryClaim: { txid: payload.txid, vout: payload.vout ?? 0 } }
+              : i
+          );
+          return {
+            ok: true,
+            outputs: [{ type: 'rfq_delivery_submitted', intentId: payload.intentId, solver: payload.trader }],
+          };
+        }
         return { ok: true };
       },
     };
@@ -1946,6 +1968,9 @@ describe('Universal 10-Chain / 16-Asset Zero-Prefund JIT Liquidity Aggregator', 
     openIntents = [{
       ...openIntents[0],
       id: 'rfq-float-hedge-2',
+      status: 'open',
+      winningSolver: null,
+      deliveryClaim: null,
     }];
     const c2 = await solver.runCycle();
     assert.equal(c2.actions[0].status, 'delivery_submitted');

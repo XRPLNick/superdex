@@ -49,21 +49,51 @@ async function executeRound({
 
   let state = loadStateOrInit(stateFile, config, initOpts);
 
-  // Crash recovery: if a previous round crashed after saving state but before applying intent results
+  // Single-shot crash recovery: atomically claim pendingIntentsFile BEFORE calling submitIntents
+  // so a crash or watchdog kill during recovery can NEVER trigger an infinite repeat-payout loop.
   if (pendingIntentsFile && fs.existsSync(pendingIntentsFile)) {
-    const pending = JSON.parse(fs.readFileSync(pendingIntentsFile, 'utf8'));
-    if (Array.isArray(pending.intents) && pending.intents.length > 0) {
-      const recoveredResults = await submitIntents(pending.intents, state);
-      const { applyIntentResults } = processRound(state, config, {
-        lclSeqNo: state.lastRound,
-        timestampMs: state.lastTimestampMs,
-        observations: [],
-        userInputs: [],
-      });
-      state = applyIntentResults(state, recoveredResults);
-      if (stateFile) writeJsonAtomic(stateFile, state);
+    const recoveringFile = `${pendingIntentsFile}.recovering`;
+    try {
+      fs.renameSync(pendingIntentsFile, recoveringFile);
+    } catch {
+      // If rename races or fails, fall through safely
     }
-    fs.unlinkSync(pendingIntentsFile);
+    const targetFile = fs.existsSync(recoveringFile) ? recoveringFile : pendingIntentsFile;
+    let pending = null;
+    try {
+      pending = JSON.parse(fs.readFileSync(targetFile, 'utf8'));
+    } catch {
+      pending = null;
+    }
+    try {
+      if (pending && Array.isArray(pending.intents) && pending.intents.length > 0) {
+        let recoveredResults;
+        try {
+          recoveredResults = await submitIntents(pending.intents, state);
+        } catch (recErr) {
+          // Fail safe: mark uncertain rather than re-emitting duplicate payouts on the next round
+          recoveredResults = pending.intents.map((i) => ({
+            intentId: i.id,
+            type: i.type,
+            status: 'broadcast_uncertain',
+            txid: null,
+            error: `recovery_aborted:${recErr?.message || 'unknown'}`,
+            inputs: i.inputs,
+          }));
+        }
+        const { applyIntentResults } = processRound(state, config, {
+          lclSeqNo: state.lastRound,
+          timestampMs: state.lastTimestampMs,
+          observations: [],
+          userInputs: [],
+        });
+        state = applyIntentResults(state, recoveredResults);
+        if (stateFile) writeJsonAtomic(stateFile, state);
+      }
+    } finally {
+      if (fs.existsSync(recoveringFile)) fs.unlinkSync(recoveringFile);
+      if (fs.existsSync(pendingIntentsFile)) fs.unlinkSync(pendingIntentsFile);
+    }
   }
 
   const threshold = Number(config.quorumThreshold ?? 7);

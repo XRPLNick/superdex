@@ -636,10 +636,14 @@ function parseRawCardanoTx(rawHexOrBuf) {
             }
           }
         }
+        const hasMultiAsset = Boolean(
+          Array.isArray(val) && (multiAssets.length > 0 || (val[1] instanceof Map && val[1].size > 0))
+        );
         return {
           vout,
           addressHex: Buffer.from(addrBuf).toString('hex').toLowerCase(),
           valueLovelace,
+          hasMultiAsset,
           ...(multiAssets.length > 0 ? { multiAssets } : {}),
         };
       })

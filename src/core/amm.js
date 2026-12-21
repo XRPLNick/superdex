@@ -200,19 +200,42 @@ function computeAmmInputToReachPrice(pool, takerSide, targetPriceScaled, maxIn, 
   return lo;
 }
 
-function addLiquidity(state, { owner, pair, baseAmount, quoteAmount }) {
+function addLiquidity(state, { owner, pair, baseAmount, quoteAmount }, config = null) {
   const bAmt = toBigInt(baseAmount, 'baseAmount');
   const qAmt = toBigInt(quoteAmount, 'quoteAmount');
   if (bAmt <= 0n || qAmt <= 0n) throw new Error('Liquidity amounts must be positive');
 
-  const pool = ensurePool(state, pair);
-  const X = BigInt(pool.baseReserve);
-  const Y = BigInt(pool.quoteReserve);
-  const S = BigInt(pool.totalShares);
+  const { baseAsset, quoteAsset } = parsePair(pair);
+  if (baseAsset === quoteAsset) throw new Error(`Identical base and quote asset: ${pair}`);
+  if (config?.assets) {
+    if (!config.assets[baseAsset] || !config.assets[quoteAsset]) {
+      throw new Error(`Unsupported pool asset: ${pair}`);
+    }
+  }
+  const inversePair = `${quoteAsset}/${baseAsset}`;
+  if (state.pools?.[inversePair] || state.orderbooks?.[inversePair]) {
+    throw new Error(`Inverted pair ${pair}; canonical market ${inversePair} already exists`);
+  }
+  if (Array.isArray(config?.pairs) && config.pairs.length > 0) {
+    if (config.pairs.includes(inversePair) && !config.pairs.includes(pair)) {
+      throw new Error(`Inverted pair ${pair}; use canonical pair ${inversePair}`);
+    }
+    if (config.allowPermissionlessPools === false && !config.pairs.includes(pair)) {
+      throw new Error(`Unconfigured pair ${pair}`);
+    }
+  }
+
+  // Validate liquidity thresholds and debit balances BEFORE mutating state.pools[pair]
+  const existing = state.pools[pair] || null;
+  const X = existing ? BigInt(existing.baseReserve) : 0n;
+  const Y = existing ? BigInt(existing.quoteReserve) : 0n;
+  const S = existing ? BigInt(existing.totalShares) : 0n;
 
   let usedBase = bAmt;
   let usedQuote = qAmt;
   let mintedShares;
+  let nextTotalShares;
+  let lockInitial = false;
 
   if (S === 0n) {
     const root = isqrt(bAmt * qAmt);
@@ -220,8 +243,8 @@ function addLiquidity(state, { owner, pair, baseAmount, quoteAmount }) {
       throw new Error(`Initial liquidity sqrt(x*y) must exceed ${MINIMUM_LIQUIDITY}`);
     }
     mintedShares = root - MINIMUM_LIQUIDITY;
-    pool.lpShares.__locked__ = MINIMUM_LIQUIDITY.toString();
-    pool.totalShares = root.toString();
+    nextTotalShares = root;
+    lockInitial = true;
   } else {
     // Mint proportional to tighter side and refund unused surplus on the other side
     const sharesByBase = (bAmt * S) / X;
@@ -232,12 +255,22 @@ function addLiquidity(state, { owner, pair, baseAmount, quoteAmount }) {
     usedQuote = (mintedShares * Y + S - 1n) / S;
     if (usedBase > bAmt) usedBase = bAmt;
     if (usedQuote > qAmt) usedQuote = qAmt;
-    pool.totalShares = (S + mintedShares).toString();
+    nextTotalShares = S + mintedShares;
   }
 
-  debitBalance(state, owner, pool.baseAsset, usedBase);
-  debitBalance(state, owner, pool.quoteAsset, usedQuote);
+  debitBalance(state, owner, baseAsset, usedBase);
+  try {
+    debitBalance(state, owner, quoteAsset, usedQuote);
+  } catch (err) {
+    creditBalance(state, owner, baseAsset, usedBase);
+    throw err;
+  }
 
+  const pool = ensurePool(state, pair);
+  if (lockInitial) {
+    pool.lpShares.__locked__ = MINIMUM_LIQUIDITY.toString();
+  }
+  pool.totalShares = nextTotalShares.toString();
   pool.baseReserve = (X + usedBase).toString();
   pool.quoteReserve = (Y + usedQuote).toString();
   pool.lpShares[owner] = (BigInt(pool.lpShares[owner] || '0') + mintedShares).toString();

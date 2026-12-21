@@ -894,6 +894,7 @@ class StellarHorizonAdapter {
         assetKey = this.config
           ? resolveConfiguredAsset(this.config, 'XLM', p.asset_code, issuer)
           : p.asset_code;
+        if (!assetKey) continue;
       } else {
         continue;
       }
@@ -1158,6 +1159,8 @@ class CardanoKoiosBinaryAdapter {
       const confirmations = Math.max(1, tipHeight - h + 1);
       for (const out of parsed.outputs) {
         if (out.addressHex.toLowerCase() !== this.vaultAddressHex) continue;
+        // Reject Cardano UTXOs carrying native multi-asset bundles (pure ADA payouts cannot spend them)
+        if (out.hasMultiAsset || (Array.isArray(out.multiAssets) && out.multiAssets.length > 0)) continue;
         observations.push({
           type: 'l1_deposit',
           chain: 'ADA',
@@ -1416,6 +1419,7 @@ class SolanaRpcAdapter {
         const delta = postAmt - preAmt;
         if (delta > 0n && senderAddr !== this.vaultAddress) {
           const assetKey = this.config ? resolveConfiguredAsset(this.config, 'SOL', b.mint) : b.mint;
+          if (!assetKey) continue;
           observations.push({
             type: 'l1_deposit',
             chain: 'SOL',
@@ -1625,6 +1629,7 @@ class AlgorandRpcAdapter {
         const asaId = ax['asset-id'];
         if (amt > 0n && asaId !== undefined) {
           const assetKey = this.config ? resolveConfiguredAsset(this.config, 'ALGO', String(asaId)) : String(asaId);
+          if (!assetKey) continue;
           observations.push({
             type: 'l1_deposit',
             chain: 'ALGO',
@@ -1826,6 +1831,7 @@ class NearRpcAdapter {
             const args = JSON.parse(Buffer.from(act.FunctionCall.args, 'base64').toString('utf8'));
             if (args.receiver_id === this.vaultAddress && BigInt(args.amount || '0') > 0n) {
               const assetKey = this.config ? resolveConfiguredAsset(this.config, 'NEAR', tx.receiver_id) : tx.receiver_id;
+              if (!assetKey) continue;
               observations.push({
                 type: 'l1_deposit',
                 chain: 'NEAR',
@@ -2116,6 +2122,7 @@ class MoneroDaemonRpcAdapter {
             subaddressLookup: this.subaddressLookup,
           });
           for (const o of owned) {
+            if (o.unlockTime !== undefined && BigInt(o.unlockTime) !== 0n) continue;
             const gIdx = outIndices[o.vout] !== undefined ? String(outIndices[o.vout]) : null;
             const key = `${o.txid}:${o.vout}`;
             this.state.ownedOutputs[key] = {
@@ -2129,6 +2136,7 @@ class MoneroDaemonRpcAdapter {
               subaddrMinor: o.subaddrMinor,
               commitmentMaskHex: o.commitmentMaskHex,
               commitmentHex: o.commitmentHex,
+              unlockTime: o.unlockTime || '0',
               memo: o.memo,
               blockHeight: h,
             };
@@ -2184,6 +2192,7 @@ class MoneroDaemonRpcAdapter {
         subaddrMinor: rec.subaddrMinor,
         commitmentMaskHex: rec.commitmentMaskHex,
         commitmentHex: rec.commitmentHex,
+        unlockTime: rec.unlockTime || '0',
       });
     }
     return observations;
@@ -2455,6 +2464,35 @@ class SuperDexLiveBridge {
     this.keys = null;
     this.adapters = {};
     this.blameFile = path.join(this.keyDir, 'pending-blame.json');
+    this.journalFile = path.join(this.cacheDir, 'broadcast-journal.json');
+  }
+
+  _readBroadcastJournal() {
+    if (!fs.existsSync(this.journalFile)) return {};
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.journalFile, 'utf8'));
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  _recordBroadcastJournal(intentId, entry) {
+    try {
+      fs.mkdirSync(this.cacheDir, { recursive: true });
+      const journal = this._readBroadcastJournal();
+      journal[intentId] = { ...entry, recordedAtMs: Date.now() };
+      const keys = Object.keys(journal);
+      if (keys.length > 500) {
+        keys.sort((a, b) => Number(journal[a]?.recordedAtMs || 0) - Number(journal[b]?.recordedAtMs || 0));
+        while (keys.length > 500) delete journal[keys.shift()];
+      }
+      const tmp = `${this.journalFile}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(journal), { mode: 0o600 });
+      fs.renameSync(tmp, this.journalFile);
+    } catch {
+      // best effort local journal write
+    }
   }
 
   _initAdapters(vaultAddresses, btcScriptPubKeyHex, adaAddressHex = null, ltcScriptPubKeyHex = null, config = null) {
@@ -2666,6 +2704,7 @@ class SuperDexLiveBridge {
       broker,
       keyDir: this.keyDir,
       config,
+      sealedVaultAddresses: state?.vaultAddresses || null,
       timeoutMs: this.timeoutMs,
     });
     this.keys = keys;
@@ -2820,6 +2859,14 @@ class SuperDexLiveBridge {
                 destAddr: intent.destAddr,
                 amountAtomic: String(res.amountAtomic),
               });
+            } else if (res && res.pendingSeen === true && res.txid) {
+              localObs.push({
+                type: 'rfq_delivery_seen',
+                intentId: intent.id,
+                destChain: intent.destChain,
+                txid: normalizeChainTxid(intent.destChain, res.txid),
+                confirmations: Number(res.confirmations ?? 0),
+              });
             }
           })
           .catch((err) => {
@@ -2841,14 +2888,14 @@ class SuperDexLiveBridge {
 
     const localBlame = this._consumeLocalPendingBlame();
 
+    const threshold = Number(config.quorumThreshold ?? Math.max(2, Math.ceil((2 * broker.members.length) / 3)));
+
     // Exchange local observations + blame over private NPL so all nodes tally identically
     const votes = await broker.vote(
       `obs-${ctx.lclSeqNo}`,
       { observations: localObs, blamed: localBlame },
-      { expected: broker.members.length, timeoutMs: this.timeoutMs }
+      { expected: broker.members.length, quorum: threshold, timeoutMs: this.timeoutMs }
     );
-
-    const threshold = Number(config.quorumThreshold ?? Math.max(2, Math.ceil((2 * broker.members.length) / 3)));
     const nplObservationMessages = votes.map((v) => ({
       senderPubKeyHex: v.sender,
       observations: Array.isArray(v.data?.observations) ? v.data.observations : [],
@@ -2869,8 +2916,55 @@ class SuperDexLiveBridge {
     if (!intents || intents.length === 0 || !this.keys?.ready) return [];
     const threshold = Number(config.quorumThreshold ?? Math.max(2, Math.ceil((2 * broker.members.length) / 3)));
     const localResults = [];
+    const broadcastJournal = this._readBroadcastJournal();
 
     for (const intent of intents) {
+      // Idempotent anti-repeat-payout guard: if this exact intent.id was already signed & persisted
+      // before a crash/watchdog kill, NEVER re-fetch a new sequence/blockhash or re-sign a second tx!
+      const priorJournal = broadcastJournal[intent.id];
+      if (priorJournal && priorJournal.txid) {
+        try {
+          if (priorJournal.signedRaw) {
+            if ((intent.type === 'btc_taproot_payout' || intent.type === 'btc_taproot_sweep') && this.adapters.btc) {
+              await this.adapters.btc.broadcastTx(priorJournal.signedRaw).catch(() => {});
+            } else if ((intent.type === 'ltc_taproot_payout' || intent.type === 'ltc_taproot_sweep') && this.adapters.ltc) {
+              await this.adapters.ltc.broadcastTx(priorJournal.signedRaw).catch(() => {});
+            } else if (
+              (intent.type === 'xrpl_payment' || intent.type === 'xahau_payment' || intent.type === 'xahau_remit' ||
+                intent.type === 'xahau_lease_extend' || intent.type === 'xahau_paychannel_claim' || intent.type === 'xrpl_paychannel_claim')
+            ) {
+              const ad = intent.chain === 'XAH' ? this.adapters.xah : this.adapters.xrp;
+              if (ad) await ad.submitMultiSigned(priorJournal.signedRaw, priorJournal.txid).catch(() => {});
+            } else if (intent.type === 'stellar_payment' && this.adapters.xlm) {
+              await this.adapters.xlm.submitEnvelope(Buffer.from(priorJournal.signedRaw, 'base64'), priorJournal.txid).catch(() => {});
+            } else if ((intent.type === 'ada_frost_payout' || intent.type === 'ada_frost_sweep') && this.adapters.ada) {
+              await this.adapters.ada.broadcastTx(Buffer.from(priorJournal.signedRaw, 'hex'), priorJournal.txid).catch(() => {});
+            } else if (intent.type === 'solana_payment' && this.adapters.sol) {
+              await this.adapters.sol.broadcastTx(priorJournal.signedRaw, priorJournal.txid).catch(() => {});
+            } else if (intent.type === 'algorand_payment' && this.adapters.algo) {
+              await this.adapters.algo.broadcastTx(Buffer.from(priorJournal.signedRaw, 'base64'), priorJournal.txid).catch(() => {});
+            } else if (intent.type === 'near_payment' && this.adapters.near) {
+              await this.adapters.near.broadcastTx(priorJournal.signedRaw, priorJournal.txid).catch(() => {});
+            } else if ((intent.type === 'xmr_frost_payout' || intent.type === 'xmr_frost_sweep') && this.adapters.xmr) {
+              await this.adapters.xmr.broadcastTx(priorJournal.signedRaw, priorJournal.txid).catch(() => {});
+            }
+          }
+        } catch {
+          // Best-effort idempotent re-submission of identical already-signed bytes
+        }
+        localResults.push({
+          intentId: intent.id,
+          type: intent.type,
+          status: 'submitted',
+          txid: priorJournal.txid,
+          error: null,
+          ...(intent.inputs ? { inputs: intent.inputs } : {}),
+          ...(intent.outputs ? { outputs: intent.outputs } : {}),
+          ...(priorJournal.outputMeta ? { outputMeta: priorJournal.outputMeta } : {}),
+        });
+        continue;
+      }
+
       if (
         intent.type === 'btc_taproot_payout' ||
         intent.type === 'btc_taproot_sweep' ||
@@ -2928,6 +3022,7 @@ class SuperDexLiveBridge {
         }
 
         const serialized = serializeSegWitTx({ version: 2, locktime: 0, inputs, outputs });
+        this._recordBroadcastJournal(intent.id, { type: intent.type, txid: serialized.txid, signedRaw: serialized.rawHex });
         let status = 'submitted';
         let errMsg = null;
         if (taprootAdapter) {
@@ -2977,6 +3072,7 @@ class SuperDexLiveBridge {
         }
         const seqVotes = await broker.vote(`seq-${ctx.lclSeqNo}-${intent.id}`, localSeq, {
           expected: broker.members.length,
+          quorum: threshold,
           timeoutMs: this.timeoutMs,
         });
         const agreedSeq = bftAgree(seqVotes, threshold);
@@ -3094,6 +3190,7 @@ class SuperDexLiveBridge {
           signedBlobHex = msig.txBlobHex;
           signedTxHash = msig.txHash;
         }
+        this._recordBroadcastJournal(intent.id, { type: intent.type, txid: signedTxHash, signedRaw: signedBlobHex });
         let status = 'submitted';
         let errMsg = null;
         if (adapter) {
@@ -3126,6 +3223,7 @@ class SuperDexLiveBridge {
         }
         const seqVotes = await broker.vote(`seq-${ctx.lclSeqNo}-${intent.id}`, localSeq, {
           expected: broker.members.length,
+          quorum: threshold,
           timeoutMs: this.timeoutMs,
         });
         const agreedSeq = bftAgree(seqVotes, threshold);
@@ -3192,6 +3290,11 @@ class SuperDexLiveBridge {
           envelope = msig.envelope;
           txHash = msig.txHash;
         }
+        this._recordBroadcastJournal(intent.id, {
+          type: intent.type,
+          txid: txHash,
+          signedRaw: Buffer.isBuffer(envelope) ? envelope.toString('base64') : null,
+        });
         let status = 'submitted';
         let errMsg = null;
         if (adapter) {
@@ -3236,6 +3339,11 @@ class SuperDexLiveBridge {
           txBodyCbor: built.txBodyCbor,
           witnesses: [{ pubKey: this.keys.edPkg.groupPubKey, signature: res.signature }],
         });
+        this._recordBroadcastJournal(intent.id, {
+          type: intent.type,
+          txid: assembled.txid,
+          signedRaw: Buffer.from(assembled.rawCbor).toString('hex'),
+        });
         let status = 'submitted';
         let errMsg = null;
         if (this.adapters.ada) {
@@ -3266,6 +3374,7 @@ class SuperDexLiveBridge {
         }
         const bhVotes = await broker.vote(`sol-bh-${ctx.lclSeqNo}-${intent.id}`, localBh, {
           expected: broker.members.length,
+          quorum: threshold,
           timeoutMs: this.timeoutMs,
         });
         const agreedBh = bftAgree(bhVotes, threshold);
@@ -3313,6 +3422,11 @@ class SuperDexLiveBridge {
           signature64: res.signature,
           expectedSignerPub32: this.keys.edPkg.groupPubKey,
         });
+        this._recordBroadcastJournal(intent.id, {
+          type: intent.type,
+          txid: assembled.txid,
+          signedRaw: assembled.wireBase64,
+        });
         let status = 'submitted';
         let errMsg = null;
         if (this.adapters.sol) {
@@ -3341,6 +3455,7 @@ class SuperDexLiveBridge {
         }
         const paramVotes = await broker.vote(`algo-p-${ctx.lclSeqNo}-${intent.id}`, localParams, {
           expected: broker.members.length,
+          quorum: threshold,
           timeoutMs: this.timeoutMs,
         });
         const agreedParams = bftAgree(paramVotes, threshold);
@@ -3393,6 +3508,11 @@ class SuperDexLiveBridge {
           signature64: res.signature,
           signerPub32: this.keys.edPkg.groupPubKey,
         });
+        this._recordBroadcastJournal(intent.id, {
+          type: intent.type,
+          txid: assembled.txid,
+          signedRaw: Buffer.from(assembled.signedBytes).toString('base64'),
+        });
         let status = 'submitted';
         let errMsg = null;
         if (this.adapters.algo) {
@@ -3415,6 +3535,7 @@ class SuperDexLiveBridge {
         }
         const metaVotes = await broker.vote(`near-m-${ctx.lclSeqNo}-${intent.id}`, localMeta, {
           expected: broker.members.length,
+          quorum: threshold,
           timeoutMs: this.timeoutMs,
         });
         const agreedMeta = bftAgree(metaVotes, threshold);
@@ -3466,6 +3587,11 @@ class SuperDexLiveBridge {
           signature64: res.signature,
           signerPub32: this.keys.edPkg.groupPubKey,
         });
+        this._recordBroadcastJournal(intent.id, {
+          type: intent.type,
+          txid: assembled.txid,
+          signedRaw: assembled.signedBase64,
+        });
         let status = 'submitted';
         let errMsg = null;
         if (this.adapters.near) {
@@ -3501,6 +3627,7 @@ class SuperDexLiveBridge {
 
         const ringVotes = await broker.vote(`xmr-rings-${ctx.lclSeqNo}-${intent.id}`, localRings, {
           expected: broker.members.length,
+          quorum: threshold,
           timeoutMs: this.timeoutMs,
         });
         const agreedRings = bftAgree(ringVotes, threshold);
@@ -3532,6 +3659,12 @@ class SuperDexLiveBridge {
           });
           continue;
         }
+        this._recordBroadcastJournal(intent.id, {
+          type: intent.type,
+          txid: res.txid,
+          signedRaw: res.rawHex,
+          outputMeta: res.outputMeta || null,
+        });
         let status = 'submitted';
         let errMsg = null;
         if (this.adapters.xmr) {
@@ -3558,14 +3691,15 @@ class SuperDexLiveBridge {
     // and NEVER fall back to node-local `localResults` when NPL votes are present!
     const resVotes = await broker.vote(`intent-res-${ctx.lclSeqNo}`, localResults, {
       expected: broker.members.length,
+      quorum: threshold,
       timeoutMs: this.timeoutMs,
     });
     const agreed = bftAgree(resVotes, threshold);
-    return agreed.agreed ? agreed.value : resolveCanonicalIntentResults(intents, resVotes, localResults);
+    return agreed.agreed ? agreed.value : resolveCanonicalIntentResults(intents, resVotes, localResults, threshold);
   }
 }
 
-function resolveCanonicalIntentResults(intents, resVotes, localResults = []) {
+function resolveCanonicalIntentResults(intents, resVotes, localResults = [], threshold = null) {
   if (!Array.isArray(resVotes) || resVotes.length === 0) return localResults;
   const pickByCountAndHash = (candidates) => {
     const tally = new Map();
@@ -3580,27 +3714,68 @@ function resolveCanonicalIntentResults(intents, resVotes, localResults = []) {
     return ranked[0][1].value;
   };
 
+  const n = resVotes.length;
+  const f = n >= 4 ? Math.floor((n - 1) / 3) : 0;
+  const effThreshold = threshold !== null && threshold !== undefined
+    ? Math.min(n, Math.max(1, Number(threshold)))
+    : Math.max(1, n - f);
+  const minHonestSubmitted = f + 1;
+
+  const sanitizeForIntent = (intent, entry) => {
+    const clean = {
+      intentId: intent.id,
+      type: intent.type,
+      status: entry.status,
+      txid: entry.txid || null,
+      error: entry.status === 'submitted' ? null : (entry.error || null),
+    };
+    // Bind inputs/outputs strictly from the consensus intent so no single voter can spoof fake change UTXOs!
+    if (intent.inputs !== undefined) clean.inputs = intent.inputs;
+    if (intent.outputs !== undefined) clean.outputs = intent.outputs;
+    if (entry.outputMeta !== undefined) clean.outputMeta = entry.outputMeta;
+    return clean;
+  };
+
   const resolved = [];
   for (let idx = 0; idx < intents.length; idx++) {
     const intent = intents[idx];
     const allForIntent = [];
-    const submittedForIntent = [];
+    const submittedByTxid = new Map();
+    const totalWitnessesByTxid = new Map();
+
     for (const v of resVotes) {
       const entry = Array.isArray(v?.data) ? v.data[idx] : null;
       if (!entry || entry.intentId !== intent.id) continue;
-      allForIntent.push(entry);
-      if (entry.status === 'submitted') {
-        submittedForIntent.push({ ...entry, error: null });
+      const clean = sanitizeForIntent(intent, entry);
+      allForIntent.push(clean);
+      const txKey = clean.txid ? String(clean.txid) : '';
+      if (txKey) {
+        totalWitnessesByTxid.set(txKey, (totalWitnessesByTxid.get(txKey) || 0) + 1);
+      }
+      if (clean.status === 'submitted' && txKey) {
+        if (!submittedByTxid.has(txKey)) submittedByTxid.set(txKey, []);
+        submittedByTxid.get(txKey).push(clean);
       }
     }
-    if (submittedForIntent.length > 0) {
-      // Broadcast monotonicity: once >= 1 UNL node confirmed broadcast of a threshold-signed L1 tx,
-      // every honest node MUST record `submitted` identically (prevents 2-vs-3 geo-anycast splits).
-      resolved.push(pickByCountAndHash(submittedForIntent));
+
+    // Byzantine-safe broadcast monotonicity: accept `submitted` ONLY when >= (f+1) distinct voters
+    // confirm `submitted` for that txid OR (>= 1 confirmed `submitted` AND >= threshold voters witnessed
+    // that exact deterministic threshold-signed txid). Prevents a single bad host from forging `submitted`!
+    const validSubmitted = [];
+    for (const [txKey, entries] of submittedByTxid.entries()) {
+      const totalForTx = totalWitnessesByTxid.get(txKey) || 0;
+      if (entries.length >= minHonestSubmitted || (entries.length >= 1 && totalForTx >= effThreshold)) {
+        validSubmitted.push(...entries);
+      }
+    }
+
+    if (validSubmitted.length > 0) {
+      resolved.push(pickByCountAndHash(validSubmitted));
     } else if (allForIntent.length > 0) {
-      resolved.push(pickByCountAndHash(allForIntent));
+      const nonForged = allForIntent.filter((e) => e.status !== 'submitted');
+      resolved.push(pickByCountAndHash(nonForged.length > 0 ? nonForged : allForIntent));
     } else if (localResults[idx]) {
-      resolved.push(localResults[idx]);
+      resolved.push(sanitizeForIntent(intent, localResults[idx]));
     }
   }
   return resolved;

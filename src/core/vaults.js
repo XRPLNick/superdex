@@ -36,23 +36,26 @@ const SUPPORTED_CHAINS = [
  */
 function resolveConfiguredAsset(config, chain, onChainCodeOrMint, issuer = null) {
   const assets = config?.assets || {};
-  const needle = String(onChainCodeOrMint || '');
+  const needle = String(onChainCodeOrMint || '').trim();
+  if (!needle) return null;
   const normChain = String(chain || '').toUpperCase();
+  const depHasIssuer = Boolean(issuer);
   for (const [assetKey, cfg] of Object.entries(assets)) {
     if (!cfg || String(cfg.chain || assetKey).toUpperCase() !== normChain) continue;
-    const matchesIssuer = !cfg.issuer || !issuer || cfg.issuer === issuer;
-    if (!matchesIssuer) continue;
+    const cfgHasIssuer = Boolean(cfg.issuer);
+    if (cfgHasIssuer !== depHasIssuer) continue;
+    if (cfgHasIssuer && cfg.issuer !== issuer) continue;
     if (
       assetKey === needle ||
       (cfg.onChainCode && cfg.onChainCode === needle) ||
       (cfg.mint && cfg.mint === needle) ||
-      (cfg.tokenContract && cfg.tokenContract === needle) ||
+      (cfg.tokenContract && String(cfg.tokenContract).toLowerCase() === needle.toLowerCase()) ||
       (cfg.asaId !== undefined && cfg.asaId !== null && String(cfg.asaId) === needle)
     ) {
       return assetKey;
     }
   }
-  return needle;
+  return null;
 }
 
 /**
@@ -401,11 +404,12 @@ function checkAndRecordOutflow(state, config, asset, amount, timestampMs, { bypa
 // Multi-Shard Bitcoin Taproot UTXO Management (Anti-CPFP Pinning)
 // ---------------------------------------------------------------------------
 function recordConfirmedBtcUtxo(state, { txid, vout, valueSats, scriptPubKeyHex, blockHeight = 0 }) {
-  const key = `${txid}:${vout}`;
+  const cleanTxid = String(txid).toLowerCase();
+  const key = `${cleanTxid}:${Number(vout)}`;
   if (state.btcUtxos[key]) return false;
   state.btcUtxos[key] = {
     key,
-    txid,
+    txid: cleanTxid,
     vout: Number(vout),
     valueSats: toBigInt(valueSats, 'valueSats').toString(),
     scriptPubKeyHex: String(scriptPubKeyHex).toLowerCase(),
@@ -568,13 +572,25 @@ function buildBtcSweepSelection(state, config, { destinationAddress, destination
 // ---------------------------------------------------------------------------
 // Multi-Shard Cardano Vault UTXO Management (Conway minUTxO + ed25519_FROST)
 // ---------------------------------------------------------------------------
-function recordConfirmedAdaUtxo(state, { txid, vout, valueLovelace, addressHex, blockHeight = 0 }) {
+function recordConfirmedAdaUtxo(state, {
+  txid,
+  vout,
+  valueLovelace,
+  addressHex,
+  blockHeight = 0,
+  hasMultiAsset = false,
+  multiAssets = null,
+}) {
+  if (hasMultiAsset === true || (Array.isArray(multiAssets) && multiAssets.length > 0)) {
+    return false;
+  }
   if (!state.adaUtxos) state.adaUtxos = {};
-  const key = `${txid}:${vout}`;
+  const cleanTxid = String(txid).toLowerCase();
+  const key = `${cleanTxid}:${Number(vout)}`;
   if (state.adaUtxos[key]) return false;
   state.adaUtxos[key] = {
     key,
-    txid: String(txid).toLowerCase(),
+    txid: cleanTxid,
     vout: Number(vout),
     valueLovelace: toBigInt(valueLovelace, 'valueLovelace').toString(),
     addressHex: String(addressHex).toLowerCase(),
@@ -739,11 +755,12 @@ function buildAdaSweepSelection(state, config, { destinationAddress, destination
 // ---------------------------------------------------------------------------
 function recordConfirmedLtcUtxo(state, { txid, vout, valueSats, scriptPubKeyHex, blockHeight = 0 }) {
   if (!state.ltcUtxos) state.ltcUtxos = {};
-  const key = `${txid}:${vout}`;
+  const cleanTxid = String(txid).toLowerCase();
+  const key = `${cleanTxid}:${Number(vout)}`;
   if (state.ltcUtxos[key]) return false;
   state.ltcUtxos[key] = {
     key,
-    txid,
+    txid: cleanTxid,
     vout: Number(vout),
     valueSats: toBigInt(valueSats, 'valueSats').toString(),
     scriptPubKeyHex: String(scriptPubKeyHex).toLowerCase(),
@@ -915,9 +932,19 @@ function recordConfirmedXmrOutput(state, {
   status = null,
 }) {
   if (!state.xmrOutputs) state.xmrOutputs = {};
+  if (!state.seenXmrOutputPubKeys) state.seenXmrOutputPubKeys = {};
   const cleanTxid = String(txid).toLowerCase();
   const key = `${cleanTxid}:${Number(vout)}`;
   if (state.xmrOutputs[key]) return false;
+  const cleanOutPub = String(outPubKeyHex || '').trim().toLowerCase();
+  if (cleanOutPub) {
+    if (state.seenXmrOutputPubKeys[cleanOutPub]) return false;
+    const existingDup = Object.values(state.xmrOutputs).some((u) => u && u.outPubKeyHex === cleanOutPub);
+    if (existingDup) {
+      state.seenXmrOutputPubKeys[cleanOutPub] = true;
+      return false;
+    }
+  }
   const hasGlobalIdx = globalIndex !== null && globalIndex !== undefined;
   state.xmrOutputs[key] = {
     key,
@@ -925,7 +952,7 @@ function recordConfirmedXmrOutput(state, {
     vout: Number(vout),
     globalIndex: hasGlobalIdx ? toBigInt(globalIndex, 'globalIndex').toString() : null,
     amountPiconero: toBigInt(amountPiconero, 'amountPiconero').toString(),
-    outPubKeyHex: String(outPubKeyHex || '').toLowerCase(),
+    outPubKeyHex: cleanOutPub,
     txPubKeyHex: String(txPubKeyHex || '').toLowerCase(),
     subaddrMajor: Number(subaddrMajor || 0),
     subaddrMinor: Number(subaddrMinor || 0),
@@ -934,6 +961,9 @@ function recordConfirmedXmrOutput(state, {
     blockHeight: Number(blockHeight || 0),
     status: status || (hasGlobalIdx ? 'available' : 'awaiting_maturity'),
   };
+  if (cleanOutPub) {
+    state.seenXmrOutputPubKeys[cleanOutPub] = key;
+  }
   return true;
 }
 

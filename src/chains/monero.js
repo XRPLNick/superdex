@@ -1370,6 +1370,7 @@ function scanMoneroTransactionOutputs({
   const txPubKey = tx.extraParsed?.txPubKey || null;
   const addPubKeys = tx.extraParsed?.additionalTxPubKeys || [];
   const found = [];
+  const seenOutPubsInTx = new Set();
 
   for (let i = 0; i < tx.vout.length; i++) {
     const out = tx.vout[i];
@@ -1423,6 +1424,13 @@ function scanMoneroTransactionOutputs({
         commitmentHex = tx.rct.outPk[i].toString('hex');
       }
 
+      const normOutKey = String(out.keyHex || '').toLowerCase();
+      if (seenOutPubsInTx.has(normOutKey)) {
+        // Monero Burning-Bug defense: never double-emit outputs sharing an identical stealth pubkey P
+        break;
+      }
+      seenOutPubsInTx.add(normOutKey);
+
       found.push({
         txid: tx.txid,
         vout: i,
@@ -1435,6 +1443,7 @@ function scanMoneroTransactionOutputs({
         subaddrOffsetScalarHex: scalarToBytesLE(match.secretOffsetScalar).toString('hex'),
         commitmentMaskHex: scalarToBytesLE(commitmentMask).toString('hex'),
         commitmentHex,
+        unlockTime: (tx.unlockTime ?? 0n).toString(),
         memo: tx.extraParsed?.memoText || null,
       });
       break;

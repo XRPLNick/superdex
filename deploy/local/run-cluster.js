@@ -24,7 +24,21 @@ const { verifyLiveHpcoreCluster } = require('./verify-live-hpcore');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const CLUSTER_DIR = path.join(ROOT, '.local-cluster');
-const SASHIMONO_IMAGE = process.env.SUPERDEX_SASHIMONO_IMAGE || 'docker.io/evernode/sashimono:hp.latest-ubt.20.04-njs.20';
+const HPCORE_066_IMAGE = 'ghcr.io/evrpanel/hpcore:0.6.6-ubt.24-njs.20';
+const SASHIMONO_FALLBACK_IMAGE = 'docker.io/evernode/sashimono:hp.latest-ubt.20.04-njs.20';
+
+function resolveLocalHpcoreImage() {
+  if (process.env.SUPERDEX_SASHIMONO_IMAGE) return process.env.SUPERDEX_SASHIMONO_IMAGE;
+  for (const bin of ['podman', 'docker']) {
+    const chk = spawnSync(bin, ['image', 'exists', HPCORE_066_IMAGE], { stdio: 'ignore' });
+    if (chk.status === 0) return HPCORE_066_IMAGE;
+    const chkLegacy = spawnSync(bin, ['image', 'exists', SASHIMONO_FALLBACK_IMAGE], { stdio: 'ignore' });
+    if (chkLegacy.status === 0) return SASHIMONO_FALLBACK_IMAGE;
+  }
+  return HPCORE_066_IMAGE;
+}
+
+const SASHIMONO_IMAGE = resolveLocalHpcoreImage();
 const CONTAINER_PREFIX = 'superdex-local-';
 const NET_NAME = 'superdex-local-net';
 const BASE_USER_PORT = 26080;
