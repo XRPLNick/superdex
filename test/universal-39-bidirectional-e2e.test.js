@@ -437,6 +437,12 @@ describe('Universal 39-Asset / 27-Chain Bidirectional Swap Coverage & Failure Re
         if (bodyJson.method === 'chain_getBlock') {
           return { body: { jsonrpc: '2.0', id: 1, result: { block: { header: { number: '0x64' }, extrinsics: [dotSigned.extrinsicHex] } } } };
         }
+        if (bodyJson.method === 'chain_getBlockHash') {
+          return { body: { jsonrpc: '2.0', id: 1, result: '0x' + 'ee'.repeat(32) } };
+        }
+        if (bodyJson.method === 'state_getStorage') {
+          return { body: { jsonrpc: '2.0', id: 1, result: polkadot.encodePolkadotExtrinsicEventsHex([{ extrinsicIndex: 0, success: true }]) } };
+        }
         if (bodyJson.method === 'chain_getFinalizedHead') {
           return { body: { jsonrpc: '2.0', id: 1, result: '0x' + 'ff'.repeat(32) } };
         }

@@ -507,6 +507,55 @@ function decodePolkadotTransferExtrinsic(extrinsicHexOrBuf, { callIndices = null
   };
 }
 
+function encodePolkadotExtrinsicEventsHex(events = []) {
+  const parts = [encodeScaleCompact(events.length)];
+  for (const ev of events) {
+    const idxBuf = Buffer.alloc(4);
+    idxBuf.writeUInt32LE(Number(ev.extrinsicIndex ?? 0) >>> 0, 0);
+    // Phase::ApplyExtrinsic(u32) = 0x00 || u32le
+    const phase = Buffer.concat([Buffer.from([0x00]), idxBuf]);
+    // System pallet=0, ExtrinsicSuccess=0 / ExtrinsicFailed=1
+    const pallet = ev.pallet !== undefined ? Number(ev.pallet) : 0;
+    const variant = ev.variant !== undefined ? Number(ev.variant) : (ev.success ? 0 : 1);
+    parts.push(phase, Buffer.from([pallet & 0xff, variant & 0xff]));
+  }
+  return `0x${Buffer.concat(parts).toString('hex')}`;
+}
+
+function verifyPolkadotExtrinsicSuccessInEvents(eventsHex, extrinsicIndex) {
+  const hex = String(eventsHex || '').replace(/^0x/i, '');
+  if (!hex || hex.length < 2 || hex.length % 2 !== 0) return false;
+  const buf = Buffer.from(hex, 'hex');
+  try {
+    const count = decodeScaleCompact(buf, 0);
+    let pos = count.nextOffset;
+    let sawSuccess = false;
+    let sawFailed = false;
+    for (let i = 0n; i < count.value; i++) {
+      if (pos >= buf.length) break;
+      const phaseTag = buf[pos++];
+      let applyIdx = null;
+      if (phaseTag === 0x00) {
+        if (pos + 4 > buf.length) break;
+        applyIdx = buf.readUInt32LE(pos);
+        pos += 4;
+      } else if (phaseTag !== 0x01 && phaseTag !== 0x02) {
+        break;
+      }
+      if (pos + 2 > buf.length) break;
+      const pallet = buf[pos++];
+      const variant = buf[pos++];
+      if (applyIdx === Number(extrinsicIndex) && pallet === 0) {
+        if (variant === 0) sawSuccess = true;
+        if (variant === 1) sawFailed = true;
+      }
+    }
+    return sawSuccess && !sawFailed;
+  } catch {
+    return false;
+  }
+}
+
 module.exports = {
   DEFAULT_POLKADOT_CALL_INDICES,
   encodePolkadotSs58,
@@ -520,4 +569,6 @@ module.exports = {
   assembleSignedPolkadotExtrinsic,
   signPolkadotExtrinsicSingleKey,
   decodePolkadotTransferExtrinsic,
+  encodePolkadotExtrinsicEventsHex,
+  verifyPolkadotExtrinsicSuccessInEvents,
 };

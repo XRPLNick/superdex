@@ -79,6 +79,7 @@ const {
   buildPolkadotTransferExtrinsic,
   assembleSignedPolkadotExtrinsic,
   decodePolkadotTransferExtrinsic,
+  verifyPolkadotExtrinsicSuccessInEvents,
 } = require('../chains/polkadot');
 const { parseProtonQuantityAtomic } = require('../chains/proton');
 const { verifyCantonTransactionTree } = require('../chains/canton');
@@ -265,6 +266,20 @@ async function crossVerifyEndpoints(urls, fetchFn, minAgree = 1) {
 // ---------------------------------------------------------------------------
 // 1. Local bitcoind / litecoind JSON-RPC Adapter (Raw Binary Block Scanning + -prune=550 Safe)
 // ---------------------------------------------------------------------------
+function hasExactSuperDexMemo(text, expectedMemo) {
+  if (!expectedMemo) return true;
+  const hay = String(text || '');
+  const needle = String(expectedMemo).trim();
+  if (!needle) return false;
+  if (hay.trim() === needle) return true;
+  const idx = hay.indexOf(needle);
+  if (idx < 0) return false;
+  const before = idx > 0 ? hay[idx - 1] : '';
+  const after = idx + needle.length < hay.length ? hay[idx + needle.length] : '';
+  const validBoundary = (ch) => !ch || !/[A-Za-z0-9:_-]/.test(ch);
+  return validBoundary(before) && validBoundary(after);
+}
+
 class BitcoindRpcAdapter {
   constructor({
     rpcUrl,
@@ -329,7 +344,11 @@ class BitcoindRpcAdapter {
       }
     }
 
-    return this.indexer.getDepositObservations(tipHeight);
+    return this.indexer.getDepositObservations(tipHeight, {
+      processedSet: this._processedSet || null,
+      pruneFinalized: true,
+      maxBatch: 80,
+    });
   }
 
   async broadcastTx(rawHex) {
@@ -702,20 +721,25 @@ class XrplRpcAdapter {
         iouDecimals: this.iouDecimals,
         config: this.config,
       });
-      if (obs) observations.push(obs);
+      const li = Number(tx?.ledger_index ?? entry.ledger_index ?? -1);
+      if (obs) {
+        if (li > 0 && !obs.blockHeight) obs.blockHeight = li;
+        observations.push(obs);
+      }
       const chObs = parseXrplPayChannelObservation({
         chain: this.chain,
         vaultAccount: this.vaultAccount,
         tx,
         meta,
         validated: true,
+        requireSettleDelay: Boolean(this.config?.requirePayChannelSettleDelay),
+        nowUnixSec: Math.floor(Date.now() / 1000),
       });
       if (chObs) observations.push(chObs);
-      const li = Number(tx?.ledger_index ?? entry.ledger_index ?? -1);
       if (li > maxLedger) maxLedger = li;
     }
-    if (maxLedger > this.lastLedger) {
-      this.lastLedger = maxLedger;
+    if (maxLedger >= 0 && maxLedger + 1 > this.lastLedger) {
+      this.lastLedger = maxLedger + 1;
       this._saveCursor();
     }
     return observations;
@@ -2945,6 +2969,9 @@ class SuperDexLiveBridge {
     if (shouldPoll && this.adapters.iota && typeof this.adapters.iota.observeDeposits === 'function') {
       pollTasks.push(this.adapters.iota.observeDeposits().then((o) => localObs.push(...o)).catch(() => {}));
     }
+    if (shouldPoll && this.adapters.dot && typeof this.adapters.dot.observeDeposits === 'function') {
+      pollTasks.push(this.adapters.dot.observeDeposits().then((o) => localObs.push(...o)).catch(() => {}));
+    }
     if (shouldPoll && this.adapters.xmr) {
       const pendingChangeKeys = new Set(
         Object.values(state.xmrOutputs || {})
@@ -3008,8 +3035,9 @@ class SuperDexLiveBridge {
         promisedAmountOut: intent.amountIn,
         minAmountOut: intent.amountIn,
         expectedMemoOverride: intent.expectedInboundMemo,
+        requireExactMemo: true,
         deliveryClaim: intent.inboundClaim,
-        solverSourceAddr: intent.inboundClaim.senderAccountId || intent.refundAddr || null,
+        solverSourceAddr: null,
         createdTimestampMs: intent.createdTimestampMs,
       };
       pollTasks.push(
@@ -3116,6 +3144,7 @@ class SuperDexLiveBridge {
     const broadcastJournal = this._readBroadcastJournal();
 
     for (const intent of intents) {
+      try {
       // Idempotent anti-repeat-payout guard: if this exact intent.id was already signed & persisted
       // before a crash/watchdog kill, NEVER re-fetch a new sequence/blockhash or re-sign a second tx!
       const priorJournal = broadcastJournal[intent.id];
@@ -3281,6 +3310,10 @@ class SuperDexLiveBridge {
           timeoutMs: this.timeoutMs,
         });
         const agreedSeq = bftAgree(seqVotes, threshold);
+        if (broker.members.length > 1 && !agreedSeq.agreed) {
+          localResults.push({ intentId: intent.id, type: intent.type, status: 'deferred_metadata_disagreement', error: 'xrpl_sequence_disagreement' });
+          continue;
+        }
         const seq = agreedSeq.agreed ? agreedSeq.value : localSeq;
         const chainCfg = isXah ? (this.rpcConfig.xah || {}) : (this.rpcConfig.xrp || {});
         const networkId = chainCfg.networkId !== undefined
@@ -3432,6 +3465,10 @@ class SuperDexLiveBridge {
           timeoutMs: this.timeoutMs,
         });
         const agreedSeq = bftAgree(seqVotes, threshold);
+        if (broker.members.length > 1 && !agreedSeq.agreed) {
+          localResults.push({ intentId: intent.id, type: intent.type, status: 'deferred_metadata_disagreement', error: 'stellar_sequence_disagreement' });
+          continue;
+        }
         const seq = BigInt(agreedSeq.agreed ? agreedSeq.value : localSeq);
 
         const txXdr = buildStellarPaymentTx({
@@ -3583,6 +3620,10 @@ class SuperDexLiveBridge {
           timeoutMs: this.timeoutMs,
         });
         const agreedBh = bftAgree(bhVotes, threshold);
+        if (broker.members.length > 1 && !agreedBh.agreed) {
+          localResults.push({ intentId: intent.id, type: intent.type, status: 'deferred_metadata_disagreement', error: 'solana_blockhash_disagreement' });
+          continue;
+        }
         const recentBlockhash = agreedBh.agreed ? agreedBh.value : localBh;
 
         const compiled = intent.mint
@@ -3664,6 +3705,10 @@ class SuperDexLiveBridge {
           timeoutMs: this.timeoutMs,
         });
         const agreedParams = bftAgree(paramVotes, threshold);
+        if (broker.members.length > 1 && !agreedParams.agreed) {
+          localResults.push({ intentId: intent.id, type: intent.type, status: 'deferred_metadata_disagreement', error: 'algorand_params_disagreement' });
+          continue;
+        }
         const params = agreedParams.agreed ? agreedParams.value : localParams;
 
         const built = intent.asaId !== undefined && intent.asaId !== null
@@ -3744,6 +3789,10 @@ class SuperDexLiveBridge {
           timeoutMs: this.timeoutMs,
         });
         const agreedMeta = bftAgree(metaVotes, threshold);
+        if (broker.members.length > 1 && !agreedMeta.agreed) {
+          localResults.push({ intentId: intent.id, type: intent.type, status: 'deferred_metadata_disagreement', error: 'near_meta_disagreement' });
+          continue;
+        }
         const meta = agreedMeta.agreed ? agreedMeta.value : localMeta;
 
         const built = intent.tokenContract
@@ -3762,8 +3811,8 @@ class SuperDexLiveBridge {
               signerId: this.keys.vaultAddresses.NEAR,
               receiverId: intent.destAddr,
               amountYocto: BigInt(intent.amount) * (
-                Number(this.config?.assets?.NEAR?.decimals ?? 8) < 24
-                  ? 10n ** BigInt(24 - Number(this.config?.assets?.NEAR?.decimals ?? 8))
+                Number(config?.assets?.NEAR?.decimals ?? 8) < 24
+                  ? 10n ** BigInt(24 - Number(config?.assets?.NEAR?.decimals ?? 8))
                   : 1n
               ),
               nonce: BigInt(meta.nonce),
@@ -3836,6 +3885,16 @@ class SuperDexLiveBridge {
           timeoutMs: this.timeoutMs,
         });
         const agreedRings = bftAgree(ringVotes, threshold);
+        if (broker.members.length > 1 && !agreedRings.agreed) {
+          localResults.push({
+            intentId: intent.id,
+            type: intent.type,
+            status: 'deferred_metadata_disagreement',
+            error: 'monero_rings_disagreement',
+            inputs: intent.inputs,
+          });
+          continue;
+        }
         const ringsByInputKey = agreedRings.agreed ? agreedRings.value : localRings;
 
         const res = await signMoneroFrostClsagOverNpl({
@@ -3979,6 +4038,10 @@ class SuperDexLiveBridge {
           timeoutMs: this.timeoutMs,
         });
         const agreedGas = bftAgree(gasVotes, threshold);
+        if (broker.members.length > 1 && !agreedGas.agreed) {
+          localResults.push({ intentId: intent.id, type: intent.type, status: 'deferred_metadata_disagreement', error: 'move_gas_disagreement' });
+          continue;
+        }
         const gasInfo = agreedGas.agreed ? agreedGas.value : localGas;
         if (!Array.isArray(gasInfo.gasCoins) || gasInfo.gasCoins.length === 0) {
           localResults.push({ intentId: intent.id, type: intent.type, status: 'rejected_pre_broadcast', error: 'no_move_gas_coins' });
@@ -4049,6 +4112,10 @@ class SuperDexLiveBridge {
           timeoutMs: this.timeoutMs,
         });
         const agreedDot = bftAgree(dotVotes, threshold);
+        if (broker.members.length > 1 && !agreedDot.agreed) {
+          localResults.push({ intentId: intent.id, type: intent.type, status: 'deferred_metadata_disagreement', error: 'polkadot_meta_disagreement' });
+          continue;
+        }
         const dotMeta = agreedDot.agreed ? agreedDot.value : localDot;
         const built = buildPolkadotTransferExtrinsic({
           signerPub32: this.keys.edPkg.groupPubKey,
@@ -4090,6 +4157,15 @@ class SuperDexLiveBridge {
           }
         }
         localResults.push({ intentId: intent.id, type: intent.type, status, txid: assembled.txid, error: errMsg });
+      }
+      } catch (intentErr) {
+        localResults.push({
+          intentId: intent.id,
+          type: intent.type,
+          status: 'rejected_pre_broadcast',
+          error: intentErr?.message || String(intentErr),
+          ...(intent.inputs ? { inputs: intent.inputs } : {}),
+        });
       }
     }
 
@@ -4147,7 +4223,6 @@ function resolveCanonicalIntentResults(intents, resVotes, localResults = [], thr
     const intent = intents[idx];
     const allForIntent = [];
     const submittedByTxid = new Map();
-    const totalWitnessesByTxid = new Map();
 
     for (const v of resVotes) {
       const entry = Array.isArray(v?.data) ? v.data[idx] : null;
@@ -4155,9 +4230,6 @@ function resolveCanonicalIntentResults(intents, resVotes, localResults = [], thr
       const clean = sanitizeForIntent(intent, entry);
       allForIntent.push(clean);
       const txKey = clean.txid ? String(clean.txid) : '';
-      if (txKey) {
-        totalWitnessesByTxid.set(txKey, (totalWitnessesByTxid.get(txKey) || 0) + 1);
-      }
       if (clean.status === 'submitted' && txKey) {
         if (!submittedByTxid.has(txKey)) submittedByTxid.set(txKey, []);
         submittedByTxid.get(txKey).push(clean);
@@ -4165,18 +4237,22 @@ function resolveCanonicalIntentResults(intents, resVotes, localResults = [], thr
     }
 
     // Byzantine-safe broadcast monotonicity: accept `submitted` ONLY when >= (f+1) distinct voters
-    // confirm `submitted` for that txid OR (>= 1 confirmed `submitted` AND >= threshold voters witnessed
-    // that exact deterministic threshold-signed txid). Prevents a single bad host from forging `submitted`!
+    // confirm `submitted` for that txid. Prevents 1 bad host + (threshold-1) rejections from forging `submitted`!
     const validSubmitted = [];
-    for (const [txKey, entries] of submittedByTxid.entries()) {
-      const totalForTx = totalWitnessesByTxid.get(txKey) || 0;
-      if (entries.length >= minHonestSubmitted || (entries.length >= 1 && totalForTx >= effThreshold)) {
+    for (const [, entries] of submittedByTxid.entries()) {
+      if (entries.length >= minHonestSubmitted) {
         validSubmitted.push(...entries);
       }
     }
 
     if (validSubmitted.length > 0) {
-      resolved.push(pickByCountAndHash(validSubmitted));
+      const picked = pickByCountAndHash(validSubmitted);
+      if (intent.type === 'xmr_frost_payout' || intent.type === 'xmr_frost_sweep') {
+        if (Array.isArray(picked.outputMeta)) {
+          picked.outputMeta = picked.outputMeta.map((m) => (m && m.isChange ? { ...m, globalIndex: null } : m));
+        }
+      }
+      resolved.push(picked);
     } else if (allForIntent.length > 0) {
       const nonForged = allForIntent.filter((e) => e.status !== 'submitted');
       resolved.push(pickByCountAndHash(nonForged.length > 0 ? nonForged : allForIntent));
@@ -4329,7 +4405,7 @@ class ZcashDashRpcAdapter {
               const decConfs = Number(entry?.decoded_raw_transaction?.confirmations || 0);
               const tipBlocks = Number(d?.context?.state || 0);
               const blkH = Number(entry?.decoded_raw_transaction?.block_height || 0);
-              confirmations = decConfs > 0 ? decConfs : (tipBlocks > 0 && blkH > 0 ? Math.max(1, tipBlocks - blkH + 1) : 1);
+              confirmations = decConfs > 0 ? decConfs : (tipBlocks > 0 && blkH > 0 ? Math.max(1, tipBlocks - blkH + 1) : 0);
               break;
             }
           }
@@ -4498,22 +4574,9 @@ class EvmRpcAdapter {
     const inputUtf8 = inputHex.length > 0 && inputHex.length % 2 === 0
       ? Buffer.from(inputHex, 'hex').toString('utf8')
       : '';
-    const memoMatches = inputUtf8.includes(expectedMemo);
+    const memoMatches = hasExactSuperDexMemo(inputUtf8, expectedMemo);
 
-    const checkSenderFreshness = async () => {
-      if (!intent.solverSourceAddr) return false;
-      let expectedFrom;
-      try {
-        expectedFrom = await this._resolveTargetEvmHex(intent.solverSourceAddr);
-      } catch {
-        return false;
-      }
-      if (normalizeEvmAddressHex(tx.from || '') !== expectedFrom) return false;
-      const blk = await this._rpc('eth_getBlockByNumber', [receipt.blockNumber, false]).catch(() => null);
-      const blkTsMs = blk?.timestamp ? Number(BigInt(blk.timestamp)) * 1000 : 0;
-      const minTsMs = Math.max(0, Number(intent.createdTimestampMs || 0) - 60000);
-      return blkTsMs >= minTsMs;
-    };
+    const checkSenderFreshness = async () => false;
 
     if (assetCfg?.tokenContract) {
       const contractHex = normalizeEvmAddressHex(assetCfg.tokenContract);
@@ -4620,7 +4683,7 @@ class VechainThorAdapter {
       const c = clauses[i];
       const dataHex = String(c?.data || '0x').replace(/^0x/i, '');
       const dataUtf8 = dataHex.length > 0 && dataHex.length % 2 === 0 ? Buffer.from(dataHex, 'hex').toString('utf8').trim() : '';
-      if (dataUtf8.includes(expectedMemo)) memoMatched = true;
+      if (hasExactSuperDexMemo(dataUtf8, expectedMemo)) memoMatched = true;
       if (c?.to && normalizeEvmAddressHex(c.to) === targetHex) {
         const v = BigInt(c.value || '0x0');
         if (v > 0n) {
@@ -4921,13 +4984,7 @@ class MoveRpcAdapter {
 
     const memo = extractMemoFromMoveTxJson(txBlock);
     const memoMatches = String(memo || '').trim() === expectedMemo;
-    if (!memoMatches) {
-      const sender = txBlock?.transaction?.data?.sender ? normalizeMoveAddress(txBlock.transaction.data.sender) : null;
-      const expectedSender = intent.solverSourceAddr ? normalizeMoveAddress(intent.solverSourceAddr) : null;
-      const tsMs = Number(txBlock.timestampMs || 0);
-      const minTsMs = Math.max(0, Number(intent.createdTimestampMs || 0) - 60000);
-      if (!expectedSender || sender !== expectedSender || tsMs < minTsMs) return null;
-    }
+    if (!memoMatches) return null;
 
     const coinSuffix = this.chain === 'IOTA' ? '::iota::IOTA' : '::sui::SUI';
     let total = 0n;
@@ -4944,10 +5001,11 @@ class MoveRpcAdapter {
 }
 
 class KaspaRestAdapter {
-  constructor({ apiUrl = null, apiUrls = null, rpcUrl = null, vaultAddress = null, indexFilePath = null, timeoutMs = 6000 } = {}) {
+  constructor({ apiUrl = null, apiUrls = null, rpcUrl = null, vaultAddress = null, indexFilePath = null, config = null, timeoutMs = 6000 } = {}) {
     this.urls = normalizeEndpointList(apiUrls, apiUrl || rpcUrl);
     this.vaultAddress = vaultAddress || null;
     this.cacheFile = indexFilePath;
+    this.config = config;
     this.timeoutMs = timeoutMs;
     this.seenTxs = {};
     if (this.cacheFile && fs.existsSync(this.cacheFile)) {
@@ -5001,15 +5059,19 @@ class KaspaRestAdapter {
     for (const tx of txs) {
       const txid = String(tx?.transaction_id || '').toLowerCase();
       if (!txid || tx.is_accepted !== true || this.seenTxs[txid]) continue;
-      const confs = tipBlue > 0 && Number(tx.accepting_block_blue_score || 0) > 0
+      const rawConfs = tipBlue > 0 && Number(tx.accepting_block_blue_score || 0) > 0
         ? Math.max(1, tipBlue - Number(tx.accepting_block_blue_score) + 1)
         : 1;
       const memo = tx.payload ? Buffer.from(String(tx.payload), 'hex').toString('utf8').trim() : null;
       const senderAddr = tx.inputs?.[0]?.previous_outpoint_address || null;
+      let maxAmt = 0n;
       for (const out of tx.outputs || []) {
         if (out?.script_public_key_address !== this.vaultAddress) continue;
         const amt = BigInt(out.amount || 0);
         if (amt <= 0n) continue;
+        if (amt > maxAmt) maxAmt = amt;
+        const outReq = getRequiredConfirmations(this.config, 'KAS', amt);
+        const outConfs = rawConfs >= outReq ? outReq : 1;
         observations.push({
           type: 'l1_deposit',
           chain: 'KAS',
@@ -5017,15 +5079,18 @@ class KaspaRestAdapter {
           txid,
           vout: Number(out.index ?? 0),
           amountAtomic: amt.toString(),
-          confirmations: confs,
+          confirmations: outConfs,
           blockHeight: Number(tx.accepting_block_blue_score || 0),
           scriptPubKeyHex: String(out.script_public_key || vaultSpkHex).toLowerCase(),
           senderAddr,
           memo,
         });
       }
-      this.seenTxs[txid] = 1;
-      dirty = true;
+      const stdReq = getRequiredConfirmations(this.config, 'KAS', maxAmt);
+      if (rawConfs >= stdReq) {
+        this.seenTxs[txid] = 1;
+        dirty = true;
+      }
     }
     if (dirty) this._saveCache();
     return observations;
@@ -5171,14 +5236,19 @@ class PolkadotRpcAdapter {
       const blkNum = Number(BigInt(blkRes?.block?.header?.number || '0x0'));
       const finNum = Number(BigInt(finHdr?.number || '0x0'));
       if (blkNum <= 0 || finNum < blkNum) return null;
+      const canonicalHash = await this._rpc('chain_getBlockHash', [blkNum]);
+      if (!canonicalHash || String(canonicalHash).toLowerCase() !== blkHash.toLowerCase()) return null;
       const confs = finNum - blkNum + 1;
       if (confs < requiredConfs) return { verified: false, pendingSeen: true, txid, confirmations: confs };
 
+      const SYSTEM_EVENTS_KEY = '0x26aa394eea5630e07c48ae0c9558cef780d41e5e16056765bc8461851072c9d7';
+      const eventsHex = await this._rpc('state_getStorage', [SYSTEM_EVENTS_KEY, blkHash]);
       const extrinsics = Array.isArray(blkRes?.block?.extrinsics) ? blkRes.block.extrinsics : [];
       for (let i = 0; i < extrinsics.length; i++) {
         try {
           const dec = decodePolkadotTransferExtrinsic(extrinsics[i]);
           if (dec.extrinsicHashHex.toLowerCase() !== txid) continue;
+          if (!verifyPolkadotExtrinsicSuccessInEvents(eventsHex, i)) return null;
           if (dec.destPubHex !== destPubHex) return null;
           if (dec.amountPlanck < requiredAmt) return null;
           if (String(dec.memo || '').trim() !== expectedMemo) return null;
@@ -5214,6 +5284,45 @@ class PolkadotRpcAdapter {
       }
     }
     return null;
+  }
+
+  async observeDeposits() {
+    if (!this.vaultAddress || this.subscanUrls.length === 0) return [];
+    const obs = [];
+    for (const base of this.subscanUrls) {
+      try {
+        const res = await httpRequest(`${base}/api/v2/scan/transfers`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ address: this.vaultAddress, row: 25, page: 0, direction: 'received' }),
+          timeoutMs: this.timeoutMs,
+        });
+        if (res.statusCode !== 200) continue;
+        const parsed = JSON.parse(res.text || '{}');
+        for (const t of parsed?.data?.transfers || []) {
+          if (!t || t.success !== true || t.finalized !== true) continue;
+          if (String(t.to || '').trim() !== this.vaultAddress) continue;
+          const amtStr = t.amount_v2 || '0';
+          if (BigInt(amtStr) <= 0n) continue;
+          obs.push({
+            type: 'l1_deposit',
+            chain: 'DOT',
+            asset: 'DOT',
+            txid: normalizeChainTxid('DOT', t.hash || ''),
+            vout: 0,
+            amountAtomic: String(amtStr),
+            confirmations: 2,
+            blockHeight: Number(t.block_num || 0),
+            senderAddr: t.from || null,
+            memo: null,
+          });
+        }
+        break;
+      } catch {
+        // try next subscan URL
+      }
+    }
+    return obs;
   }
 }
 
@@ -5288,22 +5397,34 @@ class ProtonAntelopeAdapter {
     }
     if (!data) return null;
     if (data.executed === false) return null;
+    if (data.trx?.receipt?.status && data.trx.receipt.status !== 'executed') return null;
     const lib = Number(data.last_irreversible_block ?? data.lib ?? 0);
     const blkNum = Number(data.block_num ?? data.actions?.[0]?.block_num ?? 0);
-    if (blkNum <= 0) return null;
-    if (lib > 0 && lib < blkNum && requiredConfs > 1) {
+    if (blkNum <= 0 || lib <= 0) return null;
+    if (lib < blkNum) {
       return { verified: false, pendingSeen: true, txid, confirmations: 1 };
     }
 
-    const actions = Array.isArray(data.actions)
-      ? data.actions.map((a) => a.act || a)
+    const rawActions = Array.isArray(data.actions)
+      ? data.actions
       : Array.isArray(data.trx?.trx?.actions)
         ? data.trx.trx.actions
         : [];
+    const seenSeq = new Set();
     let total = 0n;
     let matchedIdx = -1;
-    for (let i = 0; i < actions.length; i++) {
-      const act = actions[i];
+    for (let i = 0; i < rawActions.length; i++) {
+      const wrap = rawActions[i];
+      if (!wrap) continue;
+      if (wrap.receipt?.receiver && wrap.receipt.receiver !== 'eosio.token') continue;
+      const gSeq = wrap.global_sequence ?? wrap.receipt?.global_sequence;
+      const aOrd = wrap.action_ordinal;
+      const dedupKey = gSeq !== undefined ? `g:${gSeq}` : (aOrd !== undefined ? `a:${aOrd}` : null);
+      if (dedupKey) {
+        if (seenSeq.has(dedupKey)) continue;
+        seenSeq.add(dedupKey);
+      }
+      const act = wrap.act || wrap;
       if (!act || act.account !== 'eosio.token' || act.name !== 'transfer') continue;
       const d = act.data || {};
       if (String(d.to || '').trim() !== intent.destAddr) continue;

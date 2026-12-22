@@ -3974,15 +3974,48 @@ function sendJson(res, statusCode, obj, extraHeaders = {}) {
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
     ...extraHeaders,
   });
   res.end(body);
+}
+
+function isBlockedPrivateWebhookHost(hostname) {
+  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal')) return true;
+  if (h === '::1' || h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80:')) return true;
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (ipv4) {
+    const a = Number(ipv4[1]);
+    const b = Number(ipv4[2]);
+    if (a === 127 || a === 10 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+  }
+  return false;
+}
+
+const ALLOWED_EVM_DEX_ROUTERS = new Set([
+  '0x6131b5fae19ea4f9d964eac0408e4408b66337b5', // KyberSwap MetaAggregationRouterV2
+  '0xdef171fe48cf0115b1d80b88dc8eab59176fee57', // ParaSwap / Velora Augustus v5
+  '0x6a000f20005980200259b80c5102003040001068', // ParaSwap / Velora Augustus v6.2
+  '0x1231deb6f5749ef6ce6943a275a1d3e7486f4eae', // LI.FI Diamond
+  '0x111111125421ca6dc452d289314280a0f8842a65', // 1inch AggregationRouterV6
+  '0x6352a56caadc4f1e25cd6c75970fa768a3304e64', // OpenOcean ExchangeV2
+]);
+
+function isValidGithubRepoSlug(slug) {
+  return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(String(slug || '').trim());
 }
 
 function createSashimonoWebServer({
   webDir,
   clusterWebMeta = {},
   operatorTokenSha256 = null,
+  allowPrivateWebhooks = null,
   stateFile = null,
   keyDir = null,
   cacheDir = null,
@@ -4051,8 +4084,37 @@ function createSashimonoWebServer({
     operatorTokenSha256 || clusterWebMeta.operatorTokenSha256 || process.env.SUPERDEX_OPERATOR_TOKEN_SHA256 || ''
   ).trim().toLowerCase();
 
-  // Ephemeral RAM-only Ed25519 keypair for signing verified direct $0-float pass-through quotes
-  const passthroughKeyPair = crypto.generateKeyPairSync('ed25519');
+  // Derive deterministic shared Ed25519 keypair from operatorTokenSha256 when present so validators agree,
+  // falling back to ephemeral RAM-only Ed25519 keypair when unset.
+  const passthroughKeyPair = (() => {
+    if (expectedTokenSha) {
+      const seed32 = crypto.createHmac('sha256', Buffer.from(expectedTokenSha, 'utf8'))
+        .update('SDEX_PASSTHROUGH_ATTESTER_V1', 'utf8')
+        .digest();
+      const pkcs8Prefix = Buffer.from('302e020100300506032b657004220420', 'hex');
+      const privateKey = crypto.createPrivateKey({
+        key: Buffer.concat([pkcs8Prefix, seed32]),
+        format: 'der',
+        type: 'pkcs8',
+      });
+      const publicKey = crypto.createPublicKey(privateKey);
+      return { privateKey, publicKey };
+    }
+    return crypto.generateKeyPairSync('ed25519');
+  })();
+  const operatorLoginAttempts = new Map();
+  const allowedEvmRoutersSet = new Set([
+    ...ALLOWED_EVM_DEX_ROUTERS,
+    ...(Array.isArray(clusterWebMeta?.allowedEvmRouters)
+      ? clusterWebMeta.allowedEvmRouters.map((a) => String(a || '').trim().toLowerCase())
+      : []),
+  ]);
+  const effectiveAllowPrivateWebhooks =
+    allowPrivateWebhooks !== null && allowPrivateWebhooks !== undefined
+      ? Boolean(allowPrivateWebhooks)
+      : clusterWebMeta?.allowPrivateWebhooks !== undefined
+        ? Boolean(clusterWebMeta.allowPrivateWebhooks)
+        : httpClient !== httpReq;
   const passthroughPubDer = passthroughKeyPair.publicKey.export({ type: 'spki', format: 'der' });
   const passthroughPublicKeyHex = passthroughPubDer.subarray(passthroughPubDer.length - 32).toString('hex');
   const passthroughAttesterId = `sdex_${passthroughPublicKeyHex.slice(0, 16)}`;
@@ -4624,6 +4686,10 @@ function createSashimonoWebServer({
             return;
           }
 
+          if (quotePollWaiters.size >= 128) {
+            sendJson(res, 429, { ok: false, error: 'too_many_poll_waiters' }, corsHeaders);
+            return;
+          }
           await new Promise((resolve) => {
             let done = false;
             const finish = () => {
@@ -4676,7 +4742,48 @@ function createSashimonoWebServer({
             sendJson(res, 400, { ok: false, error: verified.error }, corsHeaders);
             return;
           }
-          rec.responses.set(verified.solverId, quote);
+          const extMode = String(quote?.executionMode || 'rfq_vault').trim();
+          if (extMode !== 'rfq_vault' && extMode !== 'rfq_bonded_inbound') {
+            pushLog('warn', 'solver-federation', `Blocked external solver quote mode (${extMode})`);
+            sendJson(res, 400, { ok: false, error: 'external_solver_mode_forbidden' }, corsHeaders);
+            return;
+          }
+          const sanitizedQuote = { ...quote };
+          delete sanitizedQuote.lifiTransactionRequest;
+          delete sanitizedQuote.dexQuote;
+          delete sanitizedQuote.skipRoute;
+          const liveStateForBond = readJsonSafe(stateFile, null);
+          const reqBond = (() => {
+            try { return BigInt(clusterWebMeta?.rfqSolverBondAtomic || '0'); } catch { return 0n; }
+          })();
+          if (extMode === 'rfq_bonded_inbound' && reqBond > 0n && liveStateForBond?.balances) {
+            const bondAsset = String(clusterWebMeta?.rfqSolverBondAsset || rec.outputAsset || 'EVR').toUpperCase();
+            const solverBal = (() => {
+              try { return BigInt(liveStateForBond.balances?.[verified.solverId]?.[bondAsset] || '0'); } catch { return 0n; }
+            })();
+            if (solverBal < reqBond) {
+              sendJson(res, 400, { ok: false, error: 'insufficient_solver_bond' }, corsHeaders);
+              return;
+            }
+          }
+          if (!rec.responses.has(verified.solverId) && rec.responses.size >= 64) {
+            const isRegistered = federatedSolvers.has(verified.solverId);
+            if (!isRegistered) {
+              sendJson(res, 429, { ok: false, error: 'quote_response_cap_reached' }, corsHeaders);
+              return;
+            }
+            for (const existingId of rec.responses.keys()) {
+              if (!federatedSolvers.has(existingId)) {
+                rec.responses.delete(existingId);
+                break;
+              }
+            }
+            if (rec.responses.size >= 64) {
+              sendJson(res, 429, { ok: false, error: 'quote_response_cap_reached' }, corsHeaders);
+              return;
+            }
+          }
+          rec.responses.set(verified.solverId, sanitizedQuote);
           if (federatedSolvers.has(verified.solverId)) {
             federatedSolvers.get(verified.solverId).lastSeenMs = Date.now();
           }
@@ -5690,8 +5797,9 @@ function createSashimonoWebServer({
         const publicCors = { 'Access-Control-Allow-Origin': '*' };
         const liveState = readJsonSafe(stateFile, null);
         const pubMeta = buildPublicMeta();
-        const hostHdr = String(req.headers.host || '127.0.0.1:8420').trim();
-        const proto = req.socket?.encrypted ? 'https' : (String(req.headers['x-forwarded-proto'] || 'http').split(',')[0].trim() || 'http');
+        const rawHostHdr = String(req.headers.host || '127.0.0.1:8420').trim();
+        const hostHdr = /^[A-Za-z0-9.:[\]-]{1,128}$/.test(rawHostHdr) ? rawHostHdr : '127.0.0.1:8420';
+        const proto = req.socket?.encrypted ? 'https' : (String(req.headers['x-forwarded-proto'] || 'http').split(',')[0].trim() === 'https' ? 'https' : 'http');
         const origin = `${proto}://${hostHdr}`;
         const widgetUrl = `${origin}/?widget=buy-evr&from=XRP&to=EVR`;
         const deepLinkUrl = `${origin}/?buy=EVR&from=XRP&to=EVR&amount=100`;
@@ -5727,6 +5835,7 @@ function createSashimonoWebServer({
         const minAmountRaw = String(parsedUrl.searchParams.get('minAmountAtomic') || '0').trim();
         const memoFilter = String(parsedUrl.searchParams.get('memo') || '').trim();
         const senderFilter = String(parsedUrl.searchParams.get('sender') || '').trim();
+        const minLedgerIdx = Math.max(0, Number(parsedUrl.searchParams.get('minLedgerIndex') || 0));
         if (chain !== 'XRP' && chain !== 'XAH') {
           sendJson(res, 400, { ok: false, error: 'unsupported_chain' }, publicCors);
           return;
@@ -5747,6 +5856,7 @@ function createSashimonoWebServer({
         const knownIssuers = {
           EVR: EVR_ISSUER,
           RLUSD: RLUSD_ISSUER,
+          USDC_XRP: clusterWebMeta?.assets?.USDC_XRP?.issuer || 'rGm7WCVp9gb4jZHWTEtGUr4dd74z2XuWhE',
         };
         const decodeXrplCurr = (cur) => {
           const s = String(cur || '').trim();
@@ -5778,7 +5888,13 @@ function createSashimonoWebServer({
         const txResp = await rpcJsonWithClient(
           rpcUrls,
           'account_tx',
-          { account: destination, ledger_index_min: -1, ledger_index_max: -1, limit: 25, forward: false },
+          {
+            account: destination,
+            ledger_index_min: minLedgerIdx > 0 ? minLedgerIdx : -1,
+            ledger_index_max: -1,
+            limit: 25,
+            forward: false,
+          },
           httpClient,
           10000
         ).catch((err) => ({ status: 'error', error_message: err?.message || 'account_tx_failed' }));
@@ -5797,6 +5913,10 @@ function createSashimonoWebServer({
         const memoNeedle = memoFilter.toLowerCase();
         const isNativeTarget = asset === chain || (chain === 'XRP' && !asset) || (chain === 'XAH' && !asset);
         const wantIssuer = knownIssuers[asset] || null;
+        if (!isNativeTarget && !wantIssuer) {
+          sendJson(res, 400, { ok: false, error: 'unknown_iou_asset' }, publicCors);
+          return;
+        }
         let matched = null;
         for (const entry of txResp.transactions) {
           const tx = entry?.tx || entry?.tx_json || entry;
@@ -5819,7 +5939,7 @@ function createSashimonoWebServer({
                 const mdHex = String(mw?.Memo?.MemoData || '').trim();
                 if (!mdHex || !/^[0-9A-Fa-f]+$/.test(mdHex)) continue;
                 const decoded = Buffer.from(mdHex, 'hex').toString('utf8');
-                if (decoded === memoFilter || decoded.toLowerCase().includes(memoNeedle)) {
+                if (decoded.trim().toLowerCase() === memoNeedle) {
                   memoOk = true;
                   break;
                 }
@@ -6323,6 +6443,10 @@ function createSashimonoWebServer({
             sendJson(res, 502, { ok: false, error: p?.message || `kyberswap_build_http_${bRes.statusCode}` });
             return;
           }
+          if (!allowedEvmRoutersSet.has(String(p.data.routerAddress).trim().toLowerCase())) {
+            sendJson(res, 400, { ok: false, error: 'untrusted_evm_dex_router' });
+            return;
+          }
           sendJson(res, 200, {
             ok: true,
             provider: 'kyberswap',
@@ -6355,6 +6479,10 @@ function createSashimonoWebServer({
           const p = (() => { try { return JSON.parse(bRes.text || '{}'); } catch { return {}; } })();
           if (bRes.statusCode < 200 || bRes.statusCode >= 300 || !p?.data || !p?.to) {
             sendJson(res, 502, { ok: false, error: p?.error || `velora_build_http_${bRes.statusCode}` });
+            return;
+          }
+          if (!allowedEvmRoutersSet.has(String(p.to).trim().toLowerCase())) {
+            sendJson(res, 400, { ok: false, error: 'untrusted_evm_dex_router' });
             return;
           }
           sendJson(res, 200, {
@@ -7039,22 +7167,7 @@ function createSashimonoWebServer({
             return;
           }
           if (chain === 'CC') {
-            const cantonUrl = process.env.CANTON_LEDGER_API_URL || null;
-            const cantonJwt = process.env.CANTON_LEDGER_JWT || null;
-            if (!cantonUrl || !cantonJwt) {
-              sendJson(res, 400, { ok: false, error: 'canton_participant_not_configured' });
-              return;
-            }
-            const r = await httpClient(`${cantonUrl.replace(/\/+$/, '')}/v2/commands/submit-and-wait-for-transaction`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cantonJwt}` },
-              body: JSON.stringify(body.commandPayload || body),
-              timeoutMs: 15000,
-            });
-            const p = (() => { try { return JSON.parse(r.text || '{}'); } catch { return {}; } })();
-            const txid = p?.transaction?.updateId || p?.updateId || null;
-            if (r.statusCode < 200 || r.statusCode >= 300 || !txid) { sendJson(res, 400, { ok: false, error: p?.cause || `HTTP ${r.statusCode}` }); return; }
-            sendJson(res, 200, { ok: true, chain: 'CC', txid, txHash: txid });
+            sendJson(res, 403, { ok: false, error: 'canton_command_submission_disabled_on_public_proxy' });
             return;
           }
           sendJson(res, 400, { ok: false, error: `unsupported_chain:${chain}` });
@@ -7072,6 +7185,33 @@ function createSashimonoWebServer({
           'Cache-Control': 'no-store',
         });
         res.end();
+        return;
+      }
+
+      if (pathname === '/api/operator/login' && req.method === 'POST') {
+        const ip = String(req.socket?.remoteAddress || 'unknown');
+        const nowTs = Date.now();
+        const prevHits = (operatorLoginAttempts.get(ip) || []).filter((t) => nowTs - t < 60_000);
+        if (prevHits.length >= 10) {
+          sendJson(res, 429, { ok: false, error: 'too_many_login_attempts' });
+          return;
+        }
+        const rawBody = await readJsonBody(req).catch(() => ({}));
+        const candToken = String(rawBody?.token || '').trim();
+        if (!isValidOperatorToken(candToken)) {
+          prevHits.push(nowTs);
+          operatorLoginAttempts.set(ip, prevHits);
+          sendJson(res, 401, { ok: false, error: 'invalid_operator_token' });
+          return;
+        }
+        operatorLoginAttempts.delete(ip);
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Set-Cookie': `${COOKIE_NAME}=${encodeURIComponent(candToken)}; HttpOnly; SameSite=Strict; Path=/${isTls ? '; Secure' : ''}`,
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        res.end(JSON.stringify({ ok: true }));
         return;
       }
 
@@ -7103,11 +7243,17 @@ function createSashimonoWebServer({
             res.end('operator.html not found');
             return;
           }
+          const nonce = crypto.randomBytes(16).toString('base64');
+          const opHtml = fs.readFileSync(opHtmlPath, 'utf8').replace('<script>', `<script nonce="${nonce}">`);
           res.writeHead(200, {
             'Content-Type': 'text/html; charset=utf-8',
             'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+            'X-Frame-Options': 'DENY',
+            'Referrer-Policy': 'no-referrer',
+            'Content-Security-Policy': `default-src 'self'; script-src 'self' 'nonce-${nonce}'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: https:; connect-src 'self'; object-src 'none'; base-uri 'self'`,
           });
-          fs.createReadStream(opHtmlPath).pipe(res);
+          res.end(opHtml);
           return;
         }
 
@@ -7202,9 +7348,13 @@ function createSashimonoWebServer({
             }
             const allowedProtocol =
               parsedWh.protocol === 'https:' ||
-              (parsedWh.protocol === 'http:' && (parsedWh.hostname === '127.0.0.1' || parsedWh.hostname === 'localhost'));
+              (effectiveAllowPrivateWebhooks && parsedWh.protocol === 'http:' && (parsedWh.hostname === '127.0.0.1' || parsedWh.hostname === 'localhost'));
             if (!allowedProtocol) {
               sendJson(res, 400, { ok: false, error: 'webhook_must_be_https' });
+              return;
+            }
+            if (!effectiveAllowPrivateWebhooks && isBlockedPrivateWebhookHost(parsedWh.hostname)) {
+              sendJson(res, 400, { ok: false, error: 'webhook_private_host_forbidden' });
               return;
             }
             leaseAlertConfig.webhookUrl = rawWebhook;
@@ -7286,6 +7436,10 @@ function createSashimonoWebServer({
         if (req.method === 'GET' && pathname === '/api/operator/check-update') {
           const pubMeta = buildPublicMeta();
           const repo = String(parsedUrl.searchParams.get('repo') || pubMeta.repo || 'XRPLNick/superdex');
+          if (!isValidGithubRepoSlug(repo)) {
+            sendJson(res, 400, { ok: false, error: 'invalid_github_repo_slug' });
+            return;
+          }
           const branch = String(parsedUrl.searchParams.get('branch') || pubMeta.branch || 'main');
           const base = String(githubApiBase).replace(/\/+$/, '');
           const ghHeaders = {
@@ -7353,9 +7507,15 @@ function createSashimonoWebServer({
             sendJson(res, 400, { ok: false, error: 'invalid_webhook_url' });
             return;
           }
-          const allowedProtocol = parsedWh.protocol === 'https:' || (parsedWh.protocol === 'http:' && (parsedWh.hostname === '127.0.0.1' || parsedWh.hostname === 'localhost'));
+          const allowedProtocol =
+            parsedWh.protocol === 'https:' ||
+            (effectiveAllowPrivateWebhooks && parsedWh.protocol === 'http:' && (parsedWh.hostname === '127.0.0.1' || parsedWh.hostname === 'localhost'));
           if (!allowedProtocol) {
             sendJson(res, 400, { ok: false, error: 'webhook_must_be_https' });
+            return;
+          }
+          if (!effectiveAllowPrivateWebhooks && isBlockedPrivateWebhookHost(parsedWh.hostname)) {
+            sendJson(res, 400, { ok: false, error: 'webhook_private_host_forbidden' });
             return;
           }
           const pubMeta = buildPublicMeta();
@@ -7476,12 +7636,14 @@ function createSashimonoWebServer({
   // Dual HTTPS + HTTP multiplexer on a single TCP port (peeks TLS ClientHello byte 0x16)
   const frontServer = hasTls
     ? net.createServer((socket) => {
+        socket.setTimeout(15000, () => socket.destroy());
         socket.once('readable', () => {
           const chunk = socket.read(1);
           if (!chunk || chunk.length === 0) {
             socket.destroy();
             return;
           }
+          socket.setTimeout(0);
           socket.unshift(chunk);
           if (chunk[0] === 0x16) {
             httpsServer.emit('connection', socket);

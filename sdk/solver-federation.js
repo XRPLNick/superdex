@@ -1411,6 +1411,9 @@ class FederatedSolverMesh {
     createQuorumClient = null,
     minRemoteQuorumThreshold = 3,
     allowedCodeHashes = null,
+    allowUntrustedRemoteClusters = false,
+    trustedClusterIds = null,
+    trustedOperatorPubKeys = null,
     maxProtocolFeeBps = 100,
     maxIntentAtomicByAsset = {},
     minEdgeBps = 15,
@@ -1469,6 +1472,13 @@ class FederatedSolverMesh {
     this.minRemoteQuorumThreshold = Math.max(1, Number(minRemoteQuorumThreshold || 3));
     this.allowedCodeHashes = allowedCodeHashes
       ? new Set([...allowedCodeHashes].map((h) => String(h).trim().toLowerCase()).filter(Boolean))
+      : null;
+    this.allowUntrustedRemoteClusters = Boolean(allowUntrustedRemoteClusters);
+    this.trustedClusterIds = trustedClusterIds
+      ? new Set([...trustedClusterIds].map((c) => String(c).trim()).filter(Boolean))
+      : null;
+    this.trustedOperatorPubKeys = trustedOperatorPubKeys
+      ? new Set([...trustedOperatorPubKeys].map((k) => String(k).trim().toLowerCase()).filter(Boolean))
       : null;
     this.maxProtocolFeeBps = Math.max(0, Number(maxProtocolFeeBps ?? 100));
     this.maxIntentAtomicByAsset = { ...maxIntentAtomicByAsset };
@@ -1726,11 +1736,25 @@ class FederatedSolverMesh {
         reason: `remote_quorum_below_minimum:${qt}<${this.minRemoteQuorumThreshold}`,
       };
     }
-    if (this.allowedCodeHashes && this.allowedCodeHashes.size > 0) {
-      const ch = String(cluster.codeHash || '').trim().toLowerCase();
-      if (!ch || !this.allowedCodeHashes.has(ch)) {
-        return { ok: false, reason: 'remote_code_hash_not_allowlisted' };
-      }
+    const explicitPeerSet = new Set([
+      ...this.peerUrls,
+      ...this.staticClusters.map((c) => normalizePeerUrl(c.webUrl)).filter(Boolean),
+    ]);
+    const isExplicitPeer = Boolean(cluster.webUrl && explicitPeerSet.has(normalizePeerUrl(cluster.webUrl)));
+    const isStaticCluster = this.staticClusters.some((c) => this._clusterKey(c) === this._clusterKey(cluster));
+    const isTrustedId = Boolean(this.trustedClusterIds && cluster.clusterId && this.trustedClusterIds.has(String(cluster.clusterId)));
+    const isTrustedOp = Boolean(this.trustedOperatorPubKeys && cluster.operatorPubKey && this.trustedOperatorPubKeys.has(String(cluster.operatorPubKey).toLowerCase()));
+    const isAllowedHash = Boolean(
+      this.allowedCodeHashes &&
+      this.allowedCodeHashes.size > 0 &&
+      cluster.codeHash &&
+      this.allowedCodeHashes.has(String(cluster.codeHash).trim().toLowerCase())
+    );
+    if (this.allowedCodeHashes && this.allowedCodeHashes.size > 0 && !isAllowedHash) {
+      return { ok: false, reason: 'remote_code_hash_not_allowlisted' };
+    }
+    if (!this.allowUntrustedRemoteClusters && !isExplicitPeer && !isStaticCluster && !isTrustedId && !isTrustedOp && !isAllowedHash) {
+      return { ok: false, reason: 'untrusted_discovered_cluster' };
     }
     const fee = Number(cluster.rfqProtocolFeeBps ?? 25);
     if (fee > this.maxProtocolFeeBps) {
@@ -1905,10 +1929,10 @@ class FederatedSolverMesh {
         });
       }
 
-      // Zero-trust BFT quorum ownership verification before sending native L1 funds
+      // Zero-trust BFT quorum ownership verification before sending native L1 funds (fail closed!)
       const verifyRes = await this._queryCluster(client, { type: 'rfq_intent', intentId: intent.id }).catch(() => null);
       const lockedIntent = verifyRes?.intent || null;
-      if (lockedIntent && lockedIntent.winningSolver !== this.trader) {
+      if (!lockedIntent || lockedIntent.winningSolver !== this.trader) {
         if (intent.quoteId && this.quoteResponder) {
           await this.quoteResponder.completeIntentReservation(intent.id, {
             clusterId: clusterKey,
@@ -1919,7 +1943,21 @@ class FederatedSolverMesh {
           clusterId: clusterKey,
           intentId: intent.id,
           status: 'skipped',
-          reason: `lost_federated_lock_race:${lockedIntent.winningSolver || 'none'}`,
+          reason: lockedIntent
+            ? `lost_federated_lock_race:${lockedIntent.winningSolver || 'none'}`
+            : 'lost_or_unverified_federated_lock',
+        });
+        continue;
+      }
+      const auctionEnd = Number(lockedIntent.auctionEndsAtRound || 0);
+      const curRoundCheck = Number(verifyRes?.lastRound ?? currentRound ?? 0);
+      if (auctionEnd > 0 && curRoundCheck <= auctionEnd) {
+        actions.push({
+          clusterId: clusterKey,
+          intentId: intent.id,
+          status: 'awaiting_auction_close',
+          auctionEndsAtRound: auctionEnd,
+          currentRound: curRoundCheck,
         });
         continue;
       }
@@ -3211,7 +3249,7 @@ class SolverQuoteResponder {
         this.logger(`[quote-responder] Request ${reqObj?.requestId || '?'} warning: ${err?.message || err}`);
       }
     }
-    return { ok: true, answered };
+    return { ok: true, answered, requestsCount: requests.length };
   }
 
   _spawnPeerLoop(base) {
@@ -3221,13 +3259,20 @@ class SolverQuoteResponder {
 
     const run = async () => {
       while (this._running && this._peerUrls.has(base)) {
+        const startedAt = Date.now();
         let backoffMs = 0;
+        let sawRequests = false;
         try {
           const pollRes = await this.pollPeerOnce(base);
+          sawRequests = Number(pollRes?.requestsCount || pollRes?.answered || 0) > 0;
           if (pollRes?.paused) backoffMs = 1000;
           else if (pollRes && pollRes.ok === false) backoffMs = 300;
         } catch {
           backoffMs = 300;
+        }
+        const elapsed = Date.now() - startedAt;
+        if (!sawRequests && elapsed < 250 && backoffMs < 250 - elapsed) {
+          backoffMs = 250 - elapsed;
         }
         if (backoffMs > 0 && this._running) {
           await new Promise((resolve) => {

@@ -461,15 +461,21 @@ function toKaspaRpcTransactionJson(signedTx) {
         sequence: Number(inp.sequence ?? 0),
         sigOpCount: Number(inp.sigOpCount ?? 1),
       })),
-      outputs: (signedTx.outputs || []).map((out) => ({
-        amount: Number(out.amountSompi ?? out.amount),
-        scriptPublicKey: {
-          version: Number(out.scriptPubKeyVersion ?? 0),
-          scriptPublicKey: Buffer.isBuffer(out.scriptPubKey)
-            ? out.scriptPubKey.toString('hex')
-            : String(out.scriptPubKey),
-        },
-      })),
+      outputs: (signedTx.outputs || []).map((out) => {
+        const amtBi = BigInt(out.amountSompi ?? out.amount);
+        if (amtBi < 0n || amtBi > BigInt(Number.MAX_SAFE_INTEGER)) {
+          throw new Error(`Kaspa output amount exceeds safe JSON integer range: ${amtBi}`);
+        }
+        return {
+          amount: Number(amtBi),
+          scriptPublicKey: {
+            version: Number(out.scriptPubKeyVersion ?? 0),
+            scriptPublicKey: Buffer.isBuffer(out.scriptPubKey)
+              ? out.scriptPubKey.toString('hex')
+              : String(out.scriptPubKey),
+          },
+        };
+      }),
       lockTime: Number(signedTx.lockTime ?? 0),
       subnetworkId: (signedTx.subnetworkId || KASPA_SUBNETWORK_NATIVE).toString('hex'),
       gas: Number(signedTx.gas ?? 0),

@@ -1875,6 +1875,14 @@ function prepareUnsignedMoneroRingCtTx({
     outAmounts.push(d.amountPiconero);
     outPk.push(commit);
 
+    let encryptedPid8 = null;
+    if (d.decoded.isIntegrated && d.decoded.paymentId8Hex) {
+      const pidKey = cnFastHash(Buffer.concat([derivation, Buffer.from([0x8d])])).subarray(0, 8);
+      const pidRaw = Buffer.from(d.decoded.paymentId8Hex, 'hex');
+      encryptedPid8 = Buffer.alloc(8);
+      for (let k = 0; k < 8; k++) encryptedPid8[k] = pidRaw[k] ^ pidKey[k];
+    }
+
     outputMeta.push({
       vout: i,
       address: d.address,
@@ -1887,13 +1895,21 @@ function prepareUnsignedMoneroRingCtTx({
       commitmentHex: commit.toString('hex'),
       subaddrMajor: 0,
       subaddrMinor: 0,
+      ...(encryptedPid8 ? { encryptedPaymentId8Hex: encryptedPid8.toString('hex') } : {}),
     });
   }
 
-  // Construct tx_extra: 0x01 || txPubKey [+ 0x04 || count || additionalTxPubKeys]
+  // Construct tx_extra: 0x01 || txPubKey [+ 0x04 || count || additionalTxPubKeys] [+ 0x02 || 9 || 0x01 || encPid8]
   const extraParts = [Buffer.from([0x01]), txPubKey];
   if (needAdditionalTxKeys) {
     extraParts.push(Buffer.from([0x04]), encodeVarint(additionalTxPubKeys.length), ...additionalTxPubKeys);
+  }
+  const firstEncPid = outputMeta.find((m) => m.encryptedPaymentId8Hex);
+  if (firstEncPid) {
+    extraParts.push(
+      Buffer.from([0x02, 0x09, 0x01]),
+      Buffer.from(firstEncPid.encryptedPaymentId8Hex, 'hex')
+    );
   }
   const extra = Buffer.concat(extraParts);
 
@@ -2247,7 +2263,7 @@ function verifyMoneroDirectDelivery({
       : pointToBytes(mulBase(r));
 
     const mainTxPub = tx.extraParsed?.txPubKey || null;
-    const addTxPubs = Array.isArray(tx.extraParsed?.additionalPubKeys) ? tx.extraParsed.additionalPubKeys : [];
+    const addTxPubs = Array.isArray(tx.extraParsed?.additionalTxPubKeys) ? tx.extraParsed.additionalTxPubKeys : [];
 
     const candidateIndices = vout !== null && vout !== undefined
       ? [Number(vout)]
@@ -2366,7 +2382,11 @@ function signSingleKeyMoneroRingCtTx({
 
   const prfKey32 = prfSeed32
     ? toBuf(prfSeed32, 32, 'prfSeed32')
-    : crypto.createHmac('sha256', spendPrivBuf).update(viewPrivBuf).digest();
+    : crypto
+        .createHmac('sha256', spendPrivBuf)
+        .update(viewPrivBuf)
+        .update(intentId ? Buffer.from(String(intentId), 'utf8') : crypto.randomBytes(32))
+        .digest();
 
   const singleSignerId = scalarToBytesLE(1n).toString('hex');
   const selectedIds = [singleSignerId];
@@ -2404,10 +2424,13 @@ function signSingleKeyMoneroRingCtTx({
 
   let resolvedExplicitTxKey = explicitTxKeyScalar;
   let txKeyNonceHex = null;
-  if (intentId && txKeyNonce32) {
+  if (txKeyNonce32) {
     const nonceBuf = toBuf(txKeyNonce32, 32, 'txKeyNonce32');
     txKeyNonceHex = nonceBuf.toString('hex');
-    resolvedExplicitTxKey = deriveIntentBoundMoneroTxKey(intentId, nonceBuf).scalar;
+    resolvedExplicitTxKey = intentId
+      ? deriveIntentBoundMoneroTxKey(intentId, nonceBuf).scalar
+      : bytesLEToScalar(scReduce32(cnFastHash(Buffer.concat([Buffer.from('SDEX_XMR_TXKEY'), nonceBuf]))));
+    if (resolvedExplicitTxKey === 0n) resolvedExplicitTxKey = 1n;
   }
 
   const prepared = prepareUnsignedMoneroRingCtTx({

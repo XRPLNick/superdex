@@ -169,20 +169,39 @@ class BitcoinVaultIndexer {
     return { indexedHeight: height, addedDeposits: addedDepositKeys.length };
   }
 
-  getDepositObservations(currentTipHeight) {
-    return this.state.deposits.map((d) => ({
-      type: 'l1_deposit',
-      chain: this.chain,
-      asset: this.asset,
-      txid: d.txid,
-      vout: d.vout,
-      amountAtomic: d.amountAtomic,
-      confirmations: Math.max(0, currentTipHeight - d.blockHeight + 1),
-      blockHeight: d.blockHeight,
-      memo: d.memo,
-      senderAddr: d.senderAddr,
-      scriptPubKeyHex: d.scriptPubKeyHex,
-    }));
+  getDepositObservations(currentTipHeight, { processedSet = null, pruneFinalized = false, maxBatch = 80 } = {}) {
+    if (pruneFinalized && processedSet && processedSet.size > 0) {
+      const safeDepth = Math.max(this.maxReorgDepth * 2, 12);
+      const beforeLen = this.state.deposits.length;
+      this.state.deposits = this.state.deposits.filter((d) => {
+        const key = `${this.chain}:${String(d.txid || '').toLowerCase()}:${d.vout}`;
+        const confs = Math.max(0, currentTipHeight - d.blockHeight + 1);
+        return !(confs >= safeDepth && processedSet.has(key));
+      });
+      if (this.state.deposits.length !== beforeLen) {
+        this.saveAtomic();
+      }
+    }
+    const list = [];
+    for (const d of this.state.deposits) {
+      const key = `${this.chain}:${String(d.txid || '').toLowerCase()}:${d.vout}`;
+      if (processedSet && processedSet.has(key)) continue;
+      list.push({
+        type: 'l1_deposit',
+        chain: this.chain,
+        asset: this.asset,
+        txid: d.txid,
+        vout: d.vout,
+        amountAtomic: d.amountAtomic,
+        confirmations: Math.max(0, currentTipHeight - d.blockHeight + 1),
+        blockHeight: d.blockHeight,
+        memo: d.memo,
+        senderAddr: d.senderAddr,
+        scriptPubKeyHex: d.scriptPubKeyHex,
+      });
+      if (maxBatch > 0 && list.length >= maxBatch) break;
+    }
+    return list;
   }
 }
 
@@ -226,10 +245,38 @@ function parseXrplDepositObservation({ chain = 'XAH', vaultAccount, tx, meta, va
  * Safely parses validated Xahau / XRPL `PaymentChannelCreate` or `PaymentChannelFund`
  * transactions targeting `vaultAccount` into deterministic BFT `paychannel_state` observations.
  */
-function parseXrplPayChannelObservation({ chain = 'XAH', vaultAccount, tx, meta, validated = true }) {
+function parseXrplPayChannelObservation({
+  chain = 'XAH',
+  vaultAccount,
+  tx,
+  meta,
+  validated = true,
+  requireSettleDelay = false,
+  minSettleDelaySec = 3600,
+  nowUnixSec = null,
+  minRemainingSec = 3600,
+}) {
   if (!validated || !tx || !meta) return null;
   if (meta.TransactionResult !== 'tesSUCCESS') return null;
   const txType = tx.TransactionType;
+
+  // Detect PayChannel closure / deletion on ledger so closed channels cannot be credited off-chain
+  if (txType === 'PaymentChannelClaim') {
+    for (const entry of meta.AffectedNodes || []) {
+      const del = entry.DeletedNode;
+      if (del && del.LedgerEntryType === 'PayChannel') {
+        const df = del.FinalFields || {};
+        if (df.Destination === vaultAccount) {
+          const chId = String(del.LedgerIndex || tx.Channel || '').trim().toUpperCase();
+          if (/^[0-9A-F]{64}$/.test(chId)) {
+            return { type: 'paychannel_closed', channelIdHex: chId, chain };
+          }
+        }
+      }
+    }
+    return null;
+  }
+
   if (txType !== 'PaymentChannelCreate' && txType !== 'PaymentChannelFund') return null;
 
   let chNode = null;
@@ -253,6 +300,24 @@ function parseXrplPayChannelObservation({ chain = 'XAH', vaultAccount, tx, meta,
   const publicKeyHex = String(fields.PublicKey || tx.PublicKey || '').trim().toUpperCase();
   if (!account || !publicKeyHex) return null;
 
+  const rawSettleDelay = fields.SettleDelay ?? tx.SettleDelay;
+  if (txType === 'PaymentChannelCreate') {
+    if (rawSettleDelay !== undefined && rawSettleDelay !== null) {
+      if (Number(rawSettleDelay) < Number(minSettleDelaySec ?? 3600)) return null;
+    } else if (requireSettleDelay) {
+      return null;
+    }
+  }
+
+  const expCands = [fields.Expiration, fields.CancelAfter, tx.CancelAfter]
+    .filter((x) => x !== undefined && x !== null)
+    .map((x) => Number(x) + 946684800)
+    .filter((x) => Number.isFinite(x));
+  const minExpUnixSec = expCands.length > 0 ? Math.min(...expCands) : null;
+  if (minExpUnixSec !== null && nowUnixSec !== null && minExpUnixSec <= Number(nowUnixSec) + Number(minRemainingSec ?? 3600)) {
+    return null;
+  }
+
   const rawAmt = fields.Amount ?? tx.Amount;
   if (typeof rawAmt !== 'string' && typeof rawAmt !== 'number' && typeof rawAmt !== 'bigint') return null;
   let capacity;
@@ -271,7 +336,7 @@ function parseXrplPayChannelObservation({ chain = 'XAH', vaultAccount, tx, meta,
     if (m) trader = m[1];
   }
 
-  return {
+  const obs = {
     type: 'paychannel_state',
     channelIdHex,
     chain,
@@ -281,6 +346,16 @@ function parseXrplPayChannelObservation({ chain = 'XAH', vaultAccount, tx, meta,
     publicKeyHex,
     capacityAtomic: capacity.toString(),
   };
+  if (minExpUnixSec !== null) obs.expirationMs = minExpUnixSec * 1000;
+  if (fields.Balance !== undefined && fields.Balance !== null) {
+    try {
+      const bal = BigInt(String(fields.Balance));
+      if (bal > 0n) obs.alreadyClaimedAtomic = bal.toString();
+    } catch {
+      // ignore unparseable balance
+    }
+  }
+  return obs;
 }
 
 /**

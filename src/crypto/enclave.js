@@ -417,7 +417,10 @@ function readSealedJson(filePath, enclaveOpts = {}) {
     }
   }
 
-  // Plaintext JSON on disk: reject if requireKek is enforced without auto-migration, or auto-seal when KEK is mounted!
+  // Plaintext JSON on disk: reject when rejectUnsealedOnDisk is explicitly set, or auto-seal when KEK is mounted
+  if (enclaveOpts.rejectUnsealedOnDisk === true) {
+    throw new Error(`enclave_unsealed_plaintext_rejected:${expectedLabel}`);
+  }
   const kek = loadEnclaveKek(enclaveOpts);
   try {
     if (kek && enclaveOpts.autoSealPlaintext !== false) {
@@ -853,7 +856,7 @@ function provisionValidatorRamKek({
   if (payloadNodePub !== cleanNodePub) {
     throw new Error('enclave_kek_node_mismatch');
   }
-  if (expectedContractId && payload.contractId && String(payload.contractId) !== String(expectedContractId)) {
+  if (expectedContractId && String(payload.contractId || '') !== String(expectedContractId)) {
     throw new Error('enclave_kek_contract_mismatch');
   }
   const ts = Number(payload.timestampMs || 0);
@@ -874,6 +877,16 @@ function provisionValidatorRamKek({
   })) {
     throw new Error('enclave_ram_tmpfs_unavailable');
   }
+  if (fs.existsSync(ramPath) && enclaveOpts.rotateExisting !== true && payload.rotateExisting !== true) {
+    throw new Error('enclave_kek_already_provisioned');
+  }
+  const tsTrackPath = `${ramPath}.last_ts`;
+  if (fs.existsSync(tsTrackPath)) {
+    const prevTs = Number(fs.readFileSync(tsTrackPath, 'utf8').trim() || 0);
+    if (Number.isFinite(prevTs) && ts <= prevTs) {
+      throw new Error('enclave_kek_timestamp_not_monotonic');
+    }
+  }
 
   const priv32 = extractRawEd25519NodePriv32(nodePrivateKey);
   let decoded = null;
@@ -884,6 +897,7 @@ function provisionValidatorRamKek({
       throw new Error('enclave_kek_too_weak');
     }
     writeFileAtomic0600(ramPath, decoded.key.toString('hex'));
+    writeFileAtomic0600(tsTrackPath, String(ts));
     return {
       ok: true,
       kekSource: 'ram_tmpfs',

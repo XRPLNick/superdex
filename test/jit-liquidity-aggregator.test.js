@@ -2153,7 +2153,8 @@ describe('Universal 10-Chain / 16-Asset Zero-Prefund JIT Liquidity Aggregator', 
     assert.equal(zcashDash.isValidZcashAddress(zecDestWallet.address), true);
     assert.equal(zcashDash.isValidZcashAddress(zecT3), true);
     assert.equal(zcashDash.isValidZcashAddress(zecTex1), true);
-    assert.equal(zcashDash.isValidZcashAddress(zecU1), true);
+    // HIGH-06: ZIP-316 u1... Unified Addresses rejected until F4Jumble TLV transparent-receiver extraction exists
+    assert.equal(zcashDash.isValidZcashAddress(zecU1), false);
     assert.equal(isValidChainAddress('ZEC', zecDestWallet.address), true);
     assert.equal(zcashDash.isValidZcashAddress(zecDestWallet.address.slice(0, -1) + (zecDestWallet.address.endsWith('1') ? '2' : '1')), false);
 
@@ -5613,7 +5614,7 @@ describe('Universal 10-Chain / 16-Asset Zero-Prefund JIT Liquidity Aggregator', 
       ATOM: 'cosmos1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqnrql8a',
       DOT: '15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5',
       FLR: '0x71C7656EC7ab88b098defB751B7401B5f6d8976F',
-      NIGHT: 'mn_addr1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0ac2de',
+      NIGHT: 'addr1vxsw85yqhkrcqavcgy96s2sc455rm84hln29vnc5k03tgjgjcxues',
       VET: '0x71C7656EC7ab88b098defB751B7401B5f6d8976F',
       KAS: 'kaspa:qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqkx9awp4e',
       IOTA: '0x71c7656ec7ab88b098defb751b7401b5f6d8976f71c7656ec7ab88b098defb76',

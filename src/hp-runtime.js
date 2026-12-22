@@ -1024,13 +1024,19 @@ function ensureEmbeddedWebDaemon(stateDir, keyDir = null) {
   ].join('\n');
 
   const basePath = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+  const cleanEnv = { ...process.env };
+  for (const k of Object.keys(cleanEnv)) {
+    if (k === 'SUPERDEX_KEY_DIR' || k.startsWith('SUPERDEX_ENCLAVE_')) {
+      delete cleanEnv[k];
+    }
+  }
   const sp = spawnSync(shellBin, ['-c', launcherScript], {
     cwd: targetDir,
     stdio: ['ignore', 'ignore', 'pipe'],
     encoding: 'utf8',
     timeout: 5000,
     env: {
-      ...process.env,
+      ...cleanEnv,
       PATH: process.env.PATH ? `${basePath}:${process.env.PATH}` : basePath,
       CONTRACT_DIR: contractRoot,
       SUPERDEX_STATE_FILE: resolvedStateFile,
@@ -1039,7 +1045,6 @@ function ensureEmbeddedWebDaemon(stateDir, keyDir = null) {
       SUPERDEX_DAEMON_ENTRY: daemonEntry,
       SUPERDEX_WEB_LOG: logFile,
       SUPERDEX_WEB_PID: pidFile,
-      ...(keyDir ? { SUPERDEX_KEY_DIR: keyDir } : {}),
     },
   });
 

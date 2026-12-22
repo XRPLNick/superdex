@@ -17,7 +17,9 @@ const {
 const {
   isValidZcashAddress,
   isValidDashAddress,
+  isValidDogecoinAddress,
 } = require('../chains/zcash-dash');
+const { isValidCosmosAddress } = require('../chains/cosmos');
 const { isValidSolanaAddress } = require('../chains/solana');
 const { isValidAlgorandAddress } = require('../chains/algorand');
 const { isValidNearAccountId } = require('../chains/near');
@@ -136,7 +138,7 @@ function isValidChainAddress(chain, address) {
       return /^[a-z1-5](?:[a-z1-5.]{0,10}[a-z1-5])?$/.test(addr) && !addr.includes('..');
     }
     if (normChain === 'DOGE') {
-      return /^[DA9][1-9A-HJ-NP-Za-km-z]{32,33}$/.test(addr);
+      return isValidDogecoinAddress(addr);
     }
     if (normChain === 'CC') {
       return /^[a-zA-Z0-9._-]{1,64}::[0-9a-fA-F]{64,72}$/.test(addr);
@@ -145,13 +147,13 @@ function isValidChainAddress(chain, address) {
       return /^0x[0-9a-fA-F]{64}$/.test(addr);
     }
     if (normChain === 'ATOM') {
-      return /^cosmos1[ac-hj-np-z02-9]{38,58}$/.test(addr);
+      return isValidCosmosAddress(addr, 'cosmos');
     }
     if (normChain === 'DOT') {
-      return /^[15][1-9A-HJ-NP-Za-km-z]{45,47}$/.test(addr);
+      return isValidPolkadotAddress(addr);
     }
     if (normChain === 'NIGHT') {
-      if (/^mn_[a-z0-9_-]{1,32}1[ac-hj-np-z02-9]{32,120}$/.test(addr)) return true;
+      // Only Cardano Shelley/Enterprise addresses are currently verifiable on-chain until Midnight L1 RPC launches
       rawAddressBytesFromCardanoBech32(addr);
       return true;
     }
@@ -159,7 +161,8 @@ function isValidChainAddress(chain, address) {
       return isValidKaspaAddress(addr);
     }
     if (normChain === 'IOTA') {
-      return /^0x[0-9a-fA-F]{64}$/.test(addr) || /^iota1[ac-hj-np-z02-9]{58,64}$/.test(addr);
+      // Require 32-byte 0x hex Move address matching normalizeMoveAddress (avoid Phase-2 crash on iota1...)
+      return /^0x[0-9a-fA-F]{64}$/.test(addr);
     }
     return false;
   } catch {
@@ -167,7 +170,7 @@ function isValidChainAddress(chain, address) {
   }
 }
 
-const CASE_SENSITIVE_TXID_CHAINS = new Set(['SOL', 'ALGO', 'NEAR', 'SUI', 'IOTA']);
+const CASE_SENSITIVE_TXID_CHAINS = new Set(['SOL', 'ALGO', 'NEAR', 'SUI', 'IOTA', 'CC']);
 
 function normalizeChainTxid(chain, txid) {
   const normChain = String(chain || '').toUpperCase();
@@ -334,7 +337,12 @@ function computeTotalLiabilities(state, asset) {
     if (s.outputAsset === asset) sum += BigInt(s.totalOut || '0');
   }
   for (const d of state.delayedWithdrawals || []) {
-    if (d.asset === asset) sum += BigInt(d.amount || '0');
+    if (d.asset === asset && d.alreadyAccountedInVault !== false) sum += BigInt(d.amount || '0');
+  }
+  for (const s of Object.values(state.ilpStreams || {})) {
+    if (s && !s.creditInternal && s.outputAsset === asset && s.accruedOutAtomic) {
+      sum += BigInt(s.accruedOutAtomic);
+    }
   }
   for (const rfq of Object.values(state.rfqIntents || {})) {
     if (!rfq || (rfq.status !== 'open' && rfq.status !== 'locked' && rfq.status !== 'delivery_submitted' && rfq.status !== 'awaiting_inbound')) continue;

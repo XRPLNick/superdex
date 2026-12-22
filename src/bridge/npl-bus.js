@@ -429,23 +429,62 @@ async function ensureClusterXmrViewKey({
 
   const sessionId = `xmr-vk-${ctx.lclSeqNo}-${membersHash.slice(0, 8)}`;
 
-  // Generate random non-zero local contribution a_i and commitment A_i = a_i * G
+  // Generate random non-zero local contribution a_i, commitment A_i = a_i * G, and Schnorr PoK
   let myShareScalar = 0n;
   while (myShareScalar === 0n) myShareScalar = bytesLEToScalar(crypto.randomBytes(32));
   const myShareBytes = scalarToBytesLE(myShareScalar);
-  const myCommitHex = pointToBytes(ed25519.Point.BASE.multiply(myShareScalar)).toString('hex');
+  const myCommitBytes = pointToBytes(ed25519.Point.BASE.multiply(myShareScalar));
+  const myCommitHex = myCommitBytes.toString('hex');
+  let myPokNonce = 0n;
+  while (myPokNonce === 0n) myPokNonce = bytesLEToScalar(crypto.randomBytes(32));
+  const myPokRBytes = pointToBytes(ed25519.Point.BASE.multiply(myPokNonce));
+  const pokChallenge = (senderPub, commitBuf, rBuf) => {
+    const h = crypto.createHash('sha256')
+      .update('SDEX_XMR_VK_POK:')
+      .update(String(sessionId))
+      .update(':')
+      .update(String(senderPub))
+      .update(commitBuf)
+      .update(rBuf)
+      .digest();
+    const s = bytesLEToScalar(h);
+    return s === 0n ? 1n : s;
+  };
+  const myPokC = pokChallenge(ctx.publicKey, myCommitBytes, myPokRBytes);
+  const myPokS = Fn.add(myPokNonce, Fn.mul(myPokC, myShareScalar));
   const eph = generateEphemeralX25519KeyPair();
 
   const v1 = await broker.vote(
     `xmr-vk1-${sessionId}`,
-    { commitHex: myCommitHex, x25519PubHex: toHex(eph.publicKey) },
+    {
+      commitHex: myCommitHex,
+      x25519PubHex: toHex(eph.publicKey),
+      pokRHex: myPokRBytes.toString('hex'),
+      pokSHex: scalarToBytesLE(myPokS).toString('hex'),
+    },
     { expected: n, timeoutMs, requireAll: true }
   );
   const r1ByMember = new Map();
   for (const v of v1) {
-    if (!v.data?.commitHex || !v.data?.x25519PubHex) continue;
+    if (!v.data?.commitHex || !v.data?.x25519PubHex || !v.data?.pokRHex || !v.data?.pokSHex) continue;
+    const commitHex = String(v.data.commitHex).toLowerCase();
+    const commitPt = pointFromBytes(commitHex);
+    if (!isPrimeSubgroupPoint(commitPt)) {
+      throw new Error(`XMR view-key commitment not in prime subgroup from ${v.sender.slice(0, 10)}`);
+    }
+    const rPt = pointFromBytes(String(v.data.pokRHex).toLowerCase());
+    if (!isPrimeSubgroupPoint(rPt)) {
+      throw new Error(`XMR view-key PoK R not in prime subgroup from ${v.sender.slice(0, 10)}`);
+    }
+    const c = pokChallenge(v.sender, Buffer.from(commitHex, 'hex'), Buffer.from(String(v.data.pokRHex).toLowerCase(), 'hex'));
+    const s = bytesLEToScalar(Buffer.from(String(v.data.pokSHex).toLowerCase(), 'hex'));
+    const lhs = ed25519.Point.BASE.multiply(s);
+    const rhs = rPt.add(commitPt.multiply(c));
+    if (!lhs.equals(rhs)) {
+      throw new Error(`XMR view-key Schnorr PoK invalid from ${v.sender.slice(0, 10)}`);
+    }
     r1ByMember.set(v.sender, {
-      commitHex: String(v.data.commitHex).toLowerCase(),
+      commitHex,
       x25519Pub: toU8(v.data.x25519PubHex),
     });
   }
@@ -492,10 +531,20 @@ async function ensureClusterXmrViewKey({
     }
     sumScalar = Fn.add(sumScalar, peerScalar);
   }
-  if (sumScalar === 0n) sumScalar = 1n;
+  if (sumScalar === 0n) {
+    throw new Error('xmr_view_key_sum_is_zero');
+  }
 
   const viewPrivHex = scalarToBytesLE(sumScalar).toString('hex');
   const viewPubHex = pointToBytes(ed25519.Point.BASE.multiply(sumScalar)).toString('hex');
+  const v3 = await broker.vote(
+    `xmr-vk3-${sessionId}`,
+    { viewPubHex },
+    { expected: n, timeoutMs, requireAll: true }
+  );
+  if (v3.length !== n || v3.some((m) => String(m?.data?.viewPubHex || '').toLowerCase() !== viewPubHex)) {
+    throw new Error('xmr_view_key_final_confirm_mismatch');
+  }
   const rec = { membersHash, viewPrivHex, viewPubHex };
   writeSealedJsonAtomic(viewFile, rec, { ...enclaveOpts, label: 'xmr-view.json' });
   return rec;
@@ -789,6 +838,28 @@ async function ensureClusterFrostKeys({ ctx, broker, keyDir, config, sealedVault
     DOT: dotVaultAddress,
   };
 
+  const dkgConfirmPayload = {
+    btcVaultAddress,
+    edGroupPubHex: edPkg.groupPubKey.toString('hex'),
+    xmrViewPubHex: xmrView.viewPubHex,
+  };
+  const dkgConfirmVotes = await broker.vote(
+    `dkg-final-confirm-${sessionTag}`,
+    dkgConfirmPayload,
+    { expected: broker.members.length, timeoutMs, requireAll: true }
+  );
+  if (
+    dkgConfirmVotes.length !== broker.members.length ||
+    dkgConfirmVotes.some(
+      (v) =>
+        v?.data?.btcVaultAddress !== dkgConfirmPayload.btcVaultAddress ||
+        v?.data?.edGroupPubHex !== dkgConfirmPayload.edGroupPubHex ||
+        v?.data?.xmrViewPubHex !== dkgConfirmPayload.xmrViewPubHex
+    )
+  ) {
+    throw new Error('dkg_final_confirm_mismatch');
+  }
+
   saveKeyShareAtomic(keyDir, 'btc-schnorr.json', btcPkg, enclaveOpts);
   saveKeyShareAtomic(keyDir, 'ed25519.json', edPkg, enclaveOpts);
   const nextMeta = {
@@ -886,6 +957,26 @@ async function signFrostOverNpl({
     }
 
     const commitmentList = selectedIds.map((id) => commitById.get(id));
+
+    // Exchange 1B: BFT agreement barrier over (selectedIds, commitmentList, msg) to prevent honest share equivocation
+    const commitmentListDigest = crypto.createHash('sha256')
+      .update(canonicalStringify(commitmentList.map((c) => [c.identifier, toHex(c.hiding), toHex(c.binding)])))
+      .digest('hex');
+    const msgDigest = crypto.createHash('sha256').update(msgBytes).digest('hex');
+    const v1b = await broker.vote(
+      `frost-s1b-${tag}-${attempt}`,
+      { selectedIds, commitmentListDigest, msgDigest },
+      { expected: n, quorum: min, timeoutMs }
+    );
+    const r1bAgree = (v1b || []).filter(
+      (v) =>
+        canonicalStringify(v?.data?.selectedIds) === canonicalStringify(selectedIds) &&
+        v?.data?.commitmentListDigest === commitmentListDigest &&
+        v?.data?.msgDigest === msgDigest
+    ).length;
+    if (r1bAgree < min) {
+      return { ok: false, error: 'frost_round1b_disagreement', signature: null, blamedSigners };
+    }
 
     // Exchange 2: Only selected signers emit partial signature shares; others send null so election resolves fast
     let payload2 = { id: myId, shareHex: null };
@@ -1136,6 +1227,27 @@ async function signMoneroFrostClsagOverNpl({
       commitsByInputKey,
       selectedIds,
     });
+
+    // Exchange 1B: BFT agreement barrier over selectedIds + commitments + keyImages before emitting Round-2 CLSAG shares
+    const xmrCommitListDigest = crypto.createHash('sha256')
+      .update(canonicalStringify(inputs.map((inp) => [
+        inp.key,
+        selectedIds.map((id) => [id, validR1ById.get(id)[inp.key].partialKeyImageHex, validR1ById.get(id)[inp.key].commit]),
+      ])))
+      .digest('hex');
+    const xmrV1b = await broker.vote(
+      `xmr-s1b-${tag}-${attempt}`,
+      { selectedIds, commitmentListDigest: xmrCommitListDigest },
+      { expected: n, quorum: min, timeoutMs }
+    );
+    const xmrR1bAgree = (xmrV1b || []).filter(
+      (v) =>
+        canonicalStringify(v?.data?.selectedIds) === canonicalStringify(selectedIds) &&
+        v?.data?.commitmentListDigest === xmrCommitListDigest
+    ).length;
+    if (xmrR1bAgree < min) {
+      return { ok: false, error: 'xmr_frost_round1b_disagreement', blamedSigners };
+    }
 
     // Exchange 2: Partial FROST-CLSAG shares for each input
     let payload2 = { id: myId, shares: null };

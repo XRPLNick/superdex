@@ -1151,6 +1151,9 @@ function xdrAsset(asset) {
     return xdrU32(0); // ASSET_TYPE_NATIVE
   }
   const code = Buffer.from(asset.code, 'ascii');
+  if (code.length === 0 || code.length > 12) {
+    throw new Error(`Invalid Stellar asset code length (must be 1..12): ${asset.code}`);
+  }
   const issuer = xdrMuxedEd25519(asset.issuer);
   if (code.length <= 4) {
     const code4 = Buffer.alloc(4);

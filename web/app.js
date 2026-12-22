@@ -584,7 +584,22 @@
   // -------------------------------------------------------------------------
   // State
   // -------------------------------------------------------------------------
-  const traderIdentity = client.generateTraderIdentity();
+  const traderIdentity = (() => {
+    try {
+      const saved = sessionStorage.getItem('superdex_trader_identity_v1');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && /^[0-9a-f]{64}$/i.test(String(parsed.secretKeyHex || '')) && parsed.traderId) {
+          return parsed;
+        }
+      }
+    } catch { /* ignore storage errors */ }
+    const fresh = client.generateTraderIdentity();
+    try {
+      sessionStorage.setItem('superdex_trader_identity_v1', JSON.stringify(fresh));
+    } catch { /* ignore storage errors */ }
+    return fresh;
+  })();
   let traderNonce = 0;
   let currentMode = 'sandbox';
   let activeExecTab = 'ultra'; // 'ultra' | 'limit' | 'stream' | 'rfq'
@@ -2026,10 +2041,24 @@
     else if (len > 10) node.classList.add('size-md');
   }
 
+  function escapeHtml(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
   function showToast(message, isError = false) {
     const item = document.createElement('div');
     item.className = `toast-item${isError ? ' error' : ''}`;
-    item.innerHTML = `<span class="status-dot ${isError ? 'crimson' : 'emerald'}"></span><span>${message}</span>`;
+    const dot = document.createElement('span');
+    dot.className = `status-dot ${isError ? 'crimson' : 'emerald'}`;
+    const txt = document.createElement('span');
+    txt.textContent = String(message == null ? '' : message);
+    item.appendChild(dot);
+    item.appendChild(txt);
     el.toastStack.appendChild(item);
     setTimeout(() => {
       item.style.opacity = '0';
@@ -2068,6 +2097,9 @@
     if (!solverQuote || typeof solverQuote !== 'object') {
       return { ok: false, error: 'missing_solver_quote' };
     }
+    const trustedAttesterKeys = hostedClusterMeta?.passthroughAttesterPublicKeyHex
+      ? [hostedClusterMeta.passthroughAttesterPublicKeyHex]
+      : null;
     return client.verifyExecutableSolverQuote(solverQuote, {
       expectedClusterId: hostedClusterMeta?.clusterId || null,
       expectedInputAsset: fromAsset,
@@ -2075,8 +2107,10 @@
       expectedAmountInAtomic: amtInStr,
       expectedActivateXahAccount: Boolean(wantActivateXah && toAsset === 'EVR'),
       expectedDestAddr,
+      requireBoundDestAddr: Boolean(expectedDestAddr),
       requireDepositAddress,
       minRemainingTtlMs,
+      trustedAttesterPublicKeys: trustedAttesterKeys,
     });
   }
 
@@ -6890,6 +6924,7 @@
       try {
         const qs = new URLSearchParams({ chain, destination: ck.depositAddr, asset, minAmountAtomic });
         if (memo) qs.set('memo', memo);
+        if (ck.startLedgerIndex && Number(ck.startLedgerIndex) > 0) qs.set('minLedgerIndex', String(ck.startLedgerIndex));
         const r = await fetch(`/api/l1/detect-inbound-tx?${qs.toString()}`, { cache: 'no-store' });
         if (!r.ok) return;
         const d = await r.json();
@@ -8065,10 +8100,10 @@
     stopLiveRfqPolling();
     const fromMeta = client.SUPERDEX_COMPLIANT_CATALOG[quote.fromAsset];
     const toMeta = client.SUPERDEX_COMPLIANT_CATALOG[quote.toAsset];
-    if (!destAddr || destAddr === SAMPLE_DEST_ADDRESSES[toMeta.chain]) {
+    if (!destAddr || destAddr === SAMPLE_DEST_ADDRESSES[toMeta.chain] || !client.isValidChainAddress(toMeta.chain, destAddr)) {
       setDepositDrawerOpen(true);
       el.depositDestAddr.focus();
-      showFeedback(el.swapFeedback, `Enter your real ${toMeta.chain} receiving address in Recipient L1 address before broadcasting on Mainnet.`, true);
+      showFeedback(el.swapFeedback, `Enter a valid ${toMeta.chain} receiving address in Recipient L1 address before broadcasting on Mainnet.`, true);
       return;
     }
     if (generatedXahWallet && destAddr === generatedXahWallet.address && el.chkXahSeedSaved && !el.chkXahSeedSaved.checked) {
@@ -8423,9 +8458,13 @@
         if (!res.ok || !Array.isArray(res.value?.intents)) return;
         const match = res.value.intents.find(
           (it) =>
-            it.inputAsset === checkout.quote.fromAsset &&
-            it.outputAsset === checkout.quote.toAsset &&
-            it.destAddr === checkout.destAddr
+            it &&
+            (checkout.intentId
+              ? it.id === checkout.intentId
+              : (it.inputAsset === checkout.quote.fromAsset &&
+                 it.outputAsset === checkout.quote.toAsset &&
+                 it.destAddr === checkout.destAddr &&
+                 (!depositTxid || !it.inboundTxid || String(it.inboundTxid).toLowerCase() === String(depositTxid).toLowerCase())))
         );
         if (match) {
           renderPollLine(match);
@@ -10489,6 +10528,8 @@
           loadedLocalSigner = null;
           el.l1WalletFileStatus.textContent = `Invalid signer JSON: ${err.message}`;
           el.btnL1SignBroadcast.disabled = true;
+        } finally {
+          if (el.l1WalletFile) el.l1WalletFile.value = '';
         }
       });
     }

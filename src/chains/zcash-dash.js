@@ -443,10 +443,9 @@ function isValidZcashAddress(address) {
     const bytes = convertBits(dec.words, 5, 8, false);
     return Boolean(bytes && bytes.length === 20);
   }
-  // 3. ZIP-316 Bech32m Unified Address (u1... / utest1...)
-  if ((dec.hrp === 'u' || dec.hrp === 'utest') && dec.encoding === 'bech32m') {
-    const bytes = convertBits(dec.words, 5, 8, false);
-    return Boolean(bytes && bytes.length >= 48);
+  // 3. ZIP-316 Bech32m Unified Address (u1... / utest1...) rejected until full TLV receiver decoder is wired
+  if (dec.hrp === 'u' || dec.hrp === 'utest') {
+    return false;
   }
   return false;
 }
@@ -596,6 +595,70 @@ function parseRawZcashTransparentTx(rawHexOrBuf) {
     return parseRawBitcoinTx(buf);
   }
   const version = header & 0x7fffffff;
+  if (version === 5) {
+    // ZIP-225 NU5 v5 transparent parsing
+    let off = 4;
+    const versionGroupId = buf.readUInt32LE(off);
+    off += 4;
+    if (versionGroupId !== 0x26a7270a) {
+      throw new Error(`Unsupported Zcash v5 versionGroupId: 0x${versionGroupId.toString(16)}`);
+    }
+    const consensusBranchId = buf.readUInt32LE(off);
+    off += 4;
+    const locktime = buf.readUInt32LE(off);
+    off += 4;
+    const expiryHeight = buf.readUInt32LE(off);
+    off += 4;
+    const inCount = readVarInt(buf, off);
+    off += inCount.size;
+    const inputs = [];
+    for (let i = 0n; i < inCount.value; i++) {
+      const prevTxid = Buffer.from(buf.subarray(off, off + 32)).reverse().toString('hex');
+      off += 32;
+      const vout = buf.readUInt32LE(off);
+      off += 4;
+      const scriptLen = readVarInt(buf, off);
+      off += scriptLen.size;
+      const scriptSig = buf.subarray(off, off + Number(scriptLen.value));
+      off += Number(scriptLen.value);
+      const sequence = buf.readUInt32LE(off);
+      off += 4;
+      inputs.push({ txid: prevTxid, vout, scriptSigHex: scriptSig.toString('hex'), sequence });
+    }
+    const outCount = readVarInt(buf, off);
+    off += outCount.size;
+    const outputs = [];
+    const opReturns = [];
+    for (let i = 0n; i < outCount.value; i++) {
+      const valueSats = buf.readBigUInt64LE(off);
+      off += 8;
+      const spkLen = readVarInt(buf, off);
+      off += spkLen.size;
+      const scriptPubKey = buf.subarray(off, off + Number(spkLen.value));
+      off += Number(spkLen.value);
+      const opRet = extractOpReturnPayload(scriptPubKey);
+      if (opRet) opReturns.push(opRet);
+      outputs.push({
+        vout: Number(i),
+        valueSats,
+        scriptPubKey,
+        scriptPubKeyHex: scriptPubKey.toString('hex'),
+      });
+    }
+    const txid = Buffer.from(sha256d(buf)).reverse().toString('hex');
+    return {
+      version: 5,
+      isOverwintered: true,
+      versionGroupId,
+      consensusBranchId,
+      inputs,
+      outputs,
+      opReturns,
+      locktime,
+      expiryHeight,
+      txid,
+    };
+  }
   if (version !== 4) {
     throw new Error(`Unsupported Overwintered Zcash tx version: ${version}`);
   }

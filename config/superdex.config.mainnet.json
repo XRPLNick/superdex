@@ -16,6 +16,7 @@
   "evrTreasuryReserveTargetAtomic": "5000000000",
   "evrBuybackMaxPerRoundAtomic": "25000000",
   "rfqSolverBondAtomic": "0",
+  "rfqSolverBondAsset": "EVR",
   "rfqDefaultTtlRounds": 350,
   "rfqDefaultTtlRoundsByChain": {
     "BTC": 5400,

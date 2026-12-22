@@ -426,7 +426,12 @@ function encodeQrMatrix(text) {
 
 function renderQrSvg(text, { size = 160, margin = 2, fg = '#0B0F0E', bg = '#FFFFFF', label = 'Payment QR Code' } = {}) {
   const qr = encodeQrMatrix(text);
-  const m = Math.max(1, Math.floor(Number(margin) || 2));
+  const sNum = Number(size);
+  const safeSize = Number.isFinite(sNum) ? Math.min(1024, Math.max(64, Math.floor(sNum))) : 160;
+  const m = Math.min(16, Math.max(0, Math.floor(Number(margin) || 2)));
+  const colorRe = /^(#[0-9a-fA-F]{3,8}|[a-zA-Z]{3,24}|rgba?\([0-9., %\t]+\))$/;
+  const safeFg = colorRe.test(String(fg || '')) ? String(fg) : '#0B0F0E';
+  const safeBg = colorRe.test(String(bg || '')) ? String(bg) : '#FFFFFF';
   const total = qr.size + m * 2;
   const parts = [];
   for (let r = 0; r < qr.size; r++) {
@@ -442,12 +447,12 @@ function renderQrSvg(text, { size = 160, margin = 2, fg = '#0B0F0E', bg = '#FFFF
       }
     }
   }
-  const safeLabel = String(label).replace(/["&<>]/g, '');
+  const safeLabel = String(label).replace(/["'&<>]/g, '');
   return (
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" ` +
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${safeSize}" height="${safeSize}" ` +
     `viewBox="0 0 ${total} ${total}" shape-rendering="crispEdges" role="img" aria-label="${safeLabel}">` +
-    `<rect width="${total}" height="${total}" fill="${bg}"/>` +
-    `<path d="${parts.join('')}" fill="${fg}"/>` +
+    `<rect width="${total}" height="${total}" fill="${safeBg}"/>` +
+    `<path d="${parts.join('')}" fill="${safeFg}"/>` +
     `</svg>`
   );
 }

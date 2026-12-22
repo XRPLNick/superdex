@@ -77,11 +77,38 @@ function canonicalStringify(value) {
   return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalStringify(value[k])}`).join(',')}}`;
 }
 
+function consumeVerifiedSolverQuote(state, qCheck, nowMs = 0) {
+  if (!qCheck || !qCheck.solverId || !qCheck.quoteId) return;
+  if (!state.usedSolverQuotes || typeof state.usedSolverQuotes !== 'object') {
+    state.usedSolverQuotes = {};
+  }
+  const refNow = Number(nowMs || state.lastTimestampMs || 0);
+  if (refNow > 0) {
+    for (const [k, exp] of Object.entries(state.usedSolverQuotes)) {
+      if (Number(exp || 0) > 0 && Number(exp) < refNow) {
+        delete state.usedSolverQuotes[k];
+      }
+    }
+  }
+  const keys = Object.keys(state.usedSolverQuotes);
+  if (keys.length >= 4096) {
+    keys.sort((a, b) => Number(state.usedSolverQuotes[a] || 0) - Number(state.usedSolverQuotes[b] || 0));
+    for (let i = 0; i <= keys.length - 4096; i++) {
+      delete state.usedSolverQuotes[keys[i]];
+    }
+  }
+  state.usedSolverQuotes[`${qCheck.solverId}:${qCheck.quoteId}`] = Number(qCheck.expiresAtMs || 0);
+}
+
 function recordBoundedReplay(list, key, maxEntries) {
-  if (list.includes(key)) return false;
+  if (list.includes(key)) return { added: false, evicted: null };
   list.push(key);
-  while (list.length > maxEntries) list.shift();
-  return true;
+  let evicted = null;
+  if (list.length > maxEntries) {
+    evicted = list.shift();
+    while (list.length > maxEntries) list.shift();
+  }
+  return { added: true, evicted };
 }
 
 function createInitialState(config = {}, {
@@ -145,6 +172,9 @@ function createInitialState(config = {}, {
     processedTxs: [],
     processedDirectFills: [],
     processedNonces: [],
+    usedSolverQuotes: {},
+    maxSeenHeightByChain: {},
+    minDepositHeightByChain: {},
     userNonces: {},
     heir: null,
     lastWillActive: false,
@@ -216,8 +246,12 @@ function verifySignedExecutableSolverQuote(
       return { ok: false, error: 'solver_quote_id_mismatch' };
     }
 
-    if (signedQuote.clusterId && state?.clusterId && signedQuote.clusterId !== state.clusterId) {
+    const strictClusterBind = config?.requireExecutableSolverQuote === true || signedQuote.executionMode === 'rfq_bonded_inbound';
+    if (state?.clusterId && (signedQuote.clusterId ? signedQuote.clusterId !== state.clusterId : strictClusterBind)) {
       return { ok: false, error: 'solver_quote_cluster_mismatch' };
+    }
+    if (state?.usedSolverQuotes && state.usedSolverQuotes[`${expectedSolverId}:${quoteId}`]) {
+      return { ok: false, error: 'solver_quote_already_used' };
     }
 
     const inAsset = String(inputAsset || '').trim().toUpperCase();
@@ -440,6 +474,7 @@ function enqueueRfqIntent(state, config, outputs, {
 }
 
 function refundRfqInput(state, config, intents, outputs, intent, round, reason) {
+  if (intent?.fundedFromSolverInbound) return;
   const amt = BigInt(intent.amountIn || '0');
   if (amt <= 0n) return;
   if (!intent.fundedFromVault || !intent.refundAddr) {
@@ -452,11 +487,12 @@ function refundRfqInput(state, config, intents, outputs, intent, round, reason) 
 
   // On UTXO/enote chains, deduct L1 refund miner fee from the refund itself so unfulfilled
   // RFQ refund spam can never drain other vault liabilities (`vaultTotals >= computeTotalLiabilities`).
-  if (rChain === 'BTC' || rChain === 'LTC' || rChain === 'ADA' || rChain === 'XMR') {
+  if (rChain === 'BTC' || rChain === 'LTC' || rChain === 'ADA' || rChain === 'XMR' || rChain === 'KAS') {
     const hasVaultChangeAddr =
       rChain === 'BTC' ? Boolean(state.vaultScriptPubKeyHex) :
       rChain === 'LTC' ? Boolean(state.vaultLtcScriptPubKeyHex || state.vaultScriptPubKeyHex) :
       rChain === 'ADA' ? Boolean(state.vaultAdaAddressHex) :
+      rChain === 'KAS' ? Boolean(state.vaultAddresses?.KAS) :
       Boolean(state.vaultAddresses?.XMR);
     if (!hasVaultChangeAddr) {
       creditBalance(state, intent.trader, intent.inputAsset, amt);
@@ -476,6 +512,9 @@ function refundRfqInput(state, config, intents, outputs, intent, round, reason) 
         BigInt(config?.adaBaseFeeLovelace ?? 160_000) +
         BigInt(config?.adaFeePerByteLovelace ?? 45) * BigInt(140 + 4 * 42 + 3 * 68);
       minOut = BigInt(config?.adaMinUtxoLovelace ?? 1_000_000);
+    } else if (rChain === 'KAS') {
+      feeBuf = BigInt(config?.kasFeeBufSompi ?? 25_000);
+      minOut = BigInt(config?.kasMinUtxoSompi ?? 100_000);
     } else if (rChain === 'XMR') {
       feeBuf = estimateMoneroFeePiconero(2, 3);
       minOut = BigInt(config?.xmrDustLimitPiconero ?? 1_000_000_000);
@@ -759,7 +798,7 @@ function verifySignedUserAction(state, config, input) {
     }
     const replayKey = `${traderId}:${nonceNum}`;
     const maxNonces = config.maxProcessedNonces ?? 10000;
-    if (!recordBoundedReplay(state.processedNonces, replayKey, maxNonces)) {
+    if (!recordBoundedReplay(state.processedNonces, replayKey, maxNonces).added) {
       return { ok: false, error: 'duplicate_nonce' };
     }
     state.userNonces[traderId] = nonceNum;
@@ -813,6 +852,7 @@ function emitOutboundPayoutOrDelay(state, config, intents, outputs, {
       reason,
       trader,
       queuedAtMs: timestampMs,
+      alreadyAccountedInVault: Boolean(alreadyAccountedInVault),
     };
     state.delayedWithdrawals.push(queued);
     outputs.push({
@@ -844,6 +884,7 @@ function emitOutboundPayoutOrDelay(state, config, intents, outputs, {
         reason: `${reason}:${sel.error}`,
         trader,
         queuedAtMs: timestampMs,
+        alreadyAccountedInVault: Boolean(alreadyAccountedInVault),
       };
       state.delayedWithdrawals.push(queued);
       outputs.push({ type: 'btc_payout_deferred', id: queued.id, error: sel.error });
@@ -887,6 +928,7 @@ function emitOutboundPayoutOrDelay(state, config, intents, outputs, {
         reason: `${reason}:${sel.error}`,
         trader,
         queuedAtMs: timestampMs,
+        alreadyAccountedInVault: Boolean(alreadyAccountedInVault),
       };
       state.delayedWithdrawals.push(queued);
       outputs.push({ type: 'ada_payout_deferred', id: queued.id, error: sel.error });
@@ -929,6 +971,7 @@ function emitOutboundPayoutOrDelay(state, config, intents, outputs, {
         reason: `${reason}:${sel.error}`,
         trader,
         queuedAtMs: timestampMs,
+        alreadyAccountedInVault: Boolean(alreadyAccountedInVault),
       };
       state.delayedWithdrawals.push(queued);
       outputs.push({ type: 'ltc_payout_deferred', id: queued.id, error: sel.error });
@@ -971,6 +1014,7 @@ function emitOutboundPayoutOrDelay(state, config, intents, outputs, {
         reason: `${reason}:${sel.error}`,
         trader,
         queuedAtMs: timestampMs,
+        alreadyAccountedInVault: Boolean(alreadyAccountedInVault),
       };
       state.delayedWithdrawals.push(queued);
       outputs.push({ type: 'xmr_payout_deferred', id: queued.id, error: sel.error });
@@ -1013,6 +1057,7 @@ function emitOutboundPayoutOrDelay(state, config, intents, outputs, {
         reason: `${reason}:${sel.error}`,
         trader,
         queuedAtMs: timestampMs,
+        alreadyAccountedInVault: Boolean(alreadyAccountedInVault),
       };
       state.delayedWithdrawals.push(queued);
       outputs.push({ type: 'kas_payout_deferred', id: queued.id, error: sel.error });
@@ -1232,11 +1277,26 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
 
   const safeRefundOrCredit = (targetAddr, refundAmt, reason, alreadyAccounted) => {
     if (targetAddr && isValidChainAddress(chain, targetAddr)) {
+      let netRefund = BigInt(refundAmt);
+      if (chain === 'BTC' || chain === 'LTC' || chain === 'ADA' || chain === 'XMR' || chain === 'KAS') {
+        const feeBuf = chain === 'BTC' ? BigInt(11 + 4 * 58 + 3 * 43) * BigInt(config?.btcFeeRateSatPerVb ?? 10)
+          : chain === 'LTC' ? BigInt(11 + 4 * 58 + 3 * 43) * BigInt(config?.ltcFeeRateSatPerVb ?? 2)
+          : chain === 'ADA' ? BigInt(config?.adaBaseFeeLovelace ?? 160_000) + BigInt(config?.adaFeePerByteLovelace ?? 45) * BigInt(140 + 4 * 42 + 3 * 68)
+          : chain === 'KAS' ? BigInt(config?.kasFeeBufSompi ?? 25_000)
+          : estimateMoneroFeePiconero(2, 3);
+        const minOut = chain === 'BTC' ? BigInt(config?.btcDustLimitSats ?? 546)
+          : chain === 'LTC' ? BigInt(config?.ltcDustLimitSats ?? 5460)
+          : chain === 'ADA' ? BigInt(config?.adaMinUtxoLovelace ?? 1_000_000)
+          : chain === 'KAS' ? BigInt(config?.kasMinUtxoSompi ?? 100_000)
+          : BigInt(config?.xmrDustLimitPiconero ?? 1_000_000_000);
+        if (netRefund <= feeBuf + minOut) return false;
+        netRefund -= feeBuf;
+      }
       emitOutboundPayoutOrDelay(state, config, intents, outputs, {
         asset,
         destChain: chain,
         destAddr: targetAddr,
-        amount: refundAmt,
+        amount: netRefund,
         timestampMs: round.timestampMs,
         reason,
         bypassCircuitBreaker: true,
@@ -1316,6 +1376,14 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
   if (parsed.action === 'CREDIT') {
     creditBalance(state, parsed.trader, asset, amount);
     outputs.push({ type: 'deposit_credited', txid, owner: parsed.trader, asset, amount: amount.toString() });
+    return;
+  }
+
+  // Defensive recovery if a solver or user mistakenly delivers SDEX1:FILL:<id> straight into the cluster vault
+  if (parsed.action === 'FILL') {
+    const targetOwner = state.rfqIntents?.[parsed.intentId]?.trader || depositTrader;
+    creditBalance(state, targetOwner, asset, amount);
+    outputs.push({ type: 'deposit_credited', txid, owner: targetOwner, asset, amount: amount.toString(), reason: 'rfq_fill_sent_to_vault' });
     return;
   }
 
@@ -1418,7 +1486,7 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
       return;
     }
 
-    if (parsed.slices > 1) {
+    if (parsed.slices > 1 && amount >= BigInt(Math.max(2, Number(parsed.slices)))) {
       state.nextStreamSeq = (state.nextStreamSeq || 0) + 1;
       const stream = enqueueStreamingSwap(state, config, {
         id: `stream-${state.nextStreamSeq}`,
@@ -1764,22 +1832,32 @@ function finalizeHeirOrLastWill(state, config, intents, outputs, round) {
   if (state.heir && state.heir.status === 'notice_period' && round.timestampMs >= state.heir.effectiveAtMs) {
     const cancelledOrders = cancelAllOrders(state);
 
-    // Abort & refund any in-flight streaming swaps before sweeping
+    // Abort & refund any in-flight streaming swaps before sweeping (settle already-filled totalOut too)
     for (const s of state.streamingSwaps) {
-      const rem = BigInt(s.remainingIn);
-      if (rem > 0n && !s.fundedFromVault) creditBalance(state, s.trader, s.inputAsset, rem);
+      const rem = BigInt(s.remainingIn || '0');
+      if (rem > 0n && !s.fundedFromVault && !s.fundedFromSolverInbound) {
+        creditBalance(state, s.trader, s.inputAsset, rem);
+      }
+      const filledOut = BigInt(s.totalOut || '0');
+      if (filledOut > 0n && s.creditInternal !== false) {
+        creditBalance(state, s.trader, s.outputAsset, filledOut);
+      }
     }
     state.streamingSwaps = [];
 
-    // Refund any open/locked JIT RFQ intents & return solver bonds cleanly before sweeping
+    // Refund any open/locked/awaiting_inbound JIT RFQ intents & return solver bonds cleanly before sweeping
     for (const intent of Object.values(state.rfqIntents || {})) {
-      if (!intent || (intent.status !== 'open' && intent.status !== 'locked' && intent.status !== 'delivery_submitted')) continue;
+      if (!intent || !['awaiting_inbound', 'open', 'locked', 'delivery_submitted'].includes(intent.status)) continue;
       const bondAmt = BigInt(intent.solverBondAmount || '0');
-      if (bondAmt > 0n && intent.winningSolver && intent.solverBondAsset) {
-        creditBalance(state, intent.winningSolver, intent.solverBondAsset, bondAmt);
+      const bondOwner = intent.winningSolver || intent.reservedSolver;
+      if (bondAmt > 0n && bondOwner && intent.solverBondAsset) {
+        creditBalance(state, bondOwner, intent.solverBondAsset, bondAmt);
         intent.solverBondAmount = '0';
+        intent.solverBondAsset = null;
       }
-      refundRfqInput(state, config, intents, outputs, intent, round, `heir_rfq_refund:${intent.id}`);
+      if (!intent.fundedFromSolverInbound) {
+        refundRfqInput(state, config, intents, outputs, intent, round, `heir_rfq_refund:${intent.id}`);
+      }
       intent.status = 'cancelled';
       intent.closedRound = round.lclSeqNo;
     }
@@ -1896,9 +1974,31 @@ function finalizeHeirOrLastWill(state, config, intents, outputs, round) {
       }
     }
 
+    // Sweep Kaspa UTXOs directly to heir's Kaspa vault address
+    if (state.heir.vaultAddresses?.KAS) {
+      const kasSweep = buildKasSweepSelection(state, config, {
+        destinationAddress: state.heir.vaultAddresses.KAS,
+      });
+      if (kasSweep.ok) {
+        state.vaultTotals.KAS = '0';
+        intents.push({
+          id: makeIntentId(state, 'heir-kas-sweep'),
+          type: 'kas_frost_sweep',
+          chain: 'KAS',
+          asset: 'KAS',
+          destAddr: state.heir.vaultAddresses.KAS,
+          amount: kasSweep.sweepSompi,
+          feeSompi: kasSweep.feeSompi,
+          inputs: kasSweep.inputs,
+          outputs: kasSweep.outputs,
+          reason: 'heir_succession_kas_sweep',
+        });
+      }
+    }
+
     // Sweep account-based chain vaults (tokens first so native gas coins pay L1 fees before sweeping)
     const acctAssets = Object.entries(state.vaultTotals)
-      .filter(([asset]) => asset !== 'BTC' && asset !== 'LTC' && asset !== 'ADA' && asset !== 'XMR')
+      .filter(([asset]) => asset !== 'BTC' && asset !== 'LTC' && asset !== 'ADA' && asset !== 'XMR' && asset !== 'KAS')
       .sort(([a], [b]) => {
         const ca = config?.assets?.[a] || {};
         const cb = config?.assets?.[b] || {};
@@ -1964,13 +2064,17 @@ function finalizeHeirOrLastWill(state, config, intents, outputs, round) {
       }
       // Refund any active JIT RFQ intents and return solver bonds cleanly on Last Will wind-down
       for (const intent of Object.values(state.rfqIntents || {})) {
-        if (!intent || (intent.status !== 'open' && intent.status !== 'locked' && intent.status !== 'delivery_submitted')) continue;
+        if (!intent || !['awaiting_inbound', 'open', 'locked', 'delivery_submitted'].includes(intent.status)) continue;
         const bondAmt = BigInt(intent.solverBondAmount || '0');
-        if (bondAmt > 0n && intent.winningSolver && intent.solverBondAsset) {
-          creditBalance(state, intent.winningSolver, intent.solverBondAsset, bondAmt);
+        const bondOwner = intent.winningSolver || intent.reservedSolver;
+        if (bondAmt > 0n && bondOwner && intent.solverBondAsset) {
+          creditBalance(state, bondOwner, intent.solverBondAsset, bondAmt);
           intent.solverBondAmount = '0';
+          intent.solverBondAsset = null;
         }
-        creditBalance(state, intent.trader, intent.inputAsset, BigInt(intent.amountIn || '0'));
+        if (!intent.fundedFromSolverInbound && !intent.fundedFromVault) {
+          creditBalance(state, intent.trader, intent.inputAsset, BigInt(intent.amountIn || '0'));
+        }
         intent.status = 'cancelled';
         intent.closedRound = round.lclSeqNo;
       }
@@ -2001,6 +2105,9 @@ function processRound(prevState, config, round) {
   if (!state.processedDirectFills) state.processedDirectFills = [];
   if (!state.ilpStreams) state.ilpStreams = {};
   if (!state.everlinkPeers) state.everlinkPeers = {};
+  if (!state.usedSolverQuotes) state.usedSolverQuotes = {};
+  if (!state.maxSeenHeightByChain) state.maxSeenHeightByChain = {};
+  if (!state.minDepositHeightByChain) state.minDepositHeightByChain = {};
   ensureEvrFlywheelStats(state);
   state.lastRound = Number(round.lclSeqNo);
   state.lastTimestampMs = Number(round.timestampMs);
@@ -2042,6 +2149,18 @@ function processRound(prevState, config, round) {
       const txKey = `${obs.chain}:${normTxid}:${obs.vout ?? 0}`;
       if (state.processedTxs.includes(txKey)) continue;
 
+      const obsHeight = Number(obs.blockHeight || 0);
+      const minDepositHeight = Number(state.minDepositHeightByChain[obs.chain] || 0);
+      if (obsHeight > 0 && minDepositHeight > 0 && obsHeight < minDepositHeight) {
+        outputs.push({
+          type: 'deposit_rejected_below_height_floor',
+          txKey,
+          blockHeight: obsHeight,
+          minDepositHeight,
+        });
+        continue;
+      }
+
       const normObs = { ...obs, txid: normTxid };
       const requiredConfs = getRequiredConfirmations(config, obs.chain, obs.amountAtomic);
       const confs = Number(obs.confirmations ?? 0);
@@ -2064,8 +2183,34 @@ function processRound(prevState, config, round) {
       }
 
       delete state.pendingDeposits[txKey];
-      recordBoundedReplay(state.processedTxs, txKey, maxProcessedTxs);
-      handleConfirmedDeposit(state, config, intents, outputs, normObs, round);
+      const recRes = recordBoundedReplay(state.processedTxs, txKey, maxProcessedTxs);
+      if (obsHeight > 0) {
+        const prevMax = Number(state.maxSeenHeightByChain[obs.chain] || 0);
+        if (obsHeight > prevMax) state.maxSeenHeightByChain[obs.chain] = obsHeight;
+      }
+      if (recRes.evicted) {
+        const evChain = String(recRes.evicted).split(':')[0];
+        const maxSeen = Number(state.maxSeenHeightByChain[evChain] || 0);
+        if (maxSeen > 0 && maxSeen > Number(state.minDepositHeightByChain[evChain] || 0)) {
+          state.minDepositHeightByChain[evChain] = maxSeen;
+        }
+      }
+      const preDepSnapshot = cloneState(state);
+      const preDepIntentsLen = intents.length;
+      const preDepOutputsLen = outputs.length;
+      try {
+        handleConfirmedDeposit(state, config, intents, outputs, normObs, round);
+      } catch (depErr) {
+        for (const k of Object.keys(state)) delete state[k];
+        Object.assign(state, preDepSnapshot);
+        intents.length = preDepIntentsLen;
+        outputs.length = preDepOutputsLen;
+        outputs.push({
+          type: 'deposit_processing_failed',
+          txKey,
+          error: depErr?.message || String(depErr),
+        });
+      }
     } else if (obs.type === 'xmr_change_matured') {
       const reqConfs = getRequiredConfirmations(config, 'XMR', obs.amountAtomic || '0');
       const confs = Number(obs.confirmations ?? 0);
@@ -2094,6 +2239,12 @@ function processRound(prevState, config, round) {
       };
     } else if (obs.type === 'paychannel_state') {
       const existing = state.payChannels[obs.channelIdHex] || {};
+      const obsAlreadyClaimed = obs.alreadyClaimedAtomic !== undefined && obs.alreadyClaimedAtomic !== null
+        ? toBigInt(obs.alreadyClaimedAtomic, 'alreadyClaimedAtomic')
+        : null;
+      const nextCredited = obsAlreadyClaimed !== null && obsAlreadyClaimed > BigInt(existing.creditedAtomic || '0')
+        ? obsAlreadyClaimed.toString()
+        : (existing.creditedAtomic || '0');
       state.payChannels[obs.channelIdHex] = {
         channelIdHex: obs.channelIdHex,
         chain: obs.chain || 'XAH',
@@ -2102,12 +2253,23 @@ function processRound(prevState, config, round) {
         account: obs.account,
         publicKeyHex: obs.publicKeyHex,
         capacityAtomic: toBigInt(obs.capacityAtomic, 'capacityAtomic').toString(),
-        creditedAtomic: existing.creditedAtomic || '0',
+        creditedAtomic: nextCredited,
         sweptOnLedgerAtomic: existing.sweptOnLedgerAtomic || '0',
         boundPeerKey: existing.boundPeerKey || null,
         lastSignatureHex: existing.lastSignatureHex || null,
-        expirationMs: obs.expirationMs || null,
+        expirationMs: obs.expirationMs || existing.expirationMs || null,
+        closed: Boolean(existing.closed || obs.closed),
       };
+    } else if (obs.type === 'paychannel_closed') {
+      const ch = state.payChannels[obs.channelIdHex];
+      if (ch) {
+        ch.closed = true;
+        outputs.push({
+          type: 'paychannel_closed',
+          channelIdHex: obs.channelIdHex,
+          chain: obs.chain || ch.chain,
+        });
+      }
     } else if (obs.type === 'rfq_delivery_seen') {
       const intentId = String(obs.intentId || '').trim();
       const intent = state.rfqIntents?.[intentId];
@@ -2142,7 +2304,7 @@ function processRound(prevState, config, round) {
       if (receivedIn < BigInt(intent.amountIn)) continue;
 
       const inKey = `IN:${intent.inputChain}:${normTxid}:${Number(obs.vout ?? 0)}`;
-      if (!recordBoundedReplay(state.processedDirectFills, inKey, maxProcessedTxs)) continue;
+      if (!recordBoundedReplay(state.processedDirectFills, inKey, maxProcessedTxs).added) continue;
 
       intent.inboundVerifiedTxid = normTxid;
       intent.inboundVerifiedVout = Number(obs.vout ?? 0);
@@ -2196,7 +2358,7 @@ function processRound(prevState, config, round) {
       if (deliveredOut < requiredOut) continue;
 
       const fillKey = `${obs.destChain}:${normTxid}:${Number(obs.vout ?? 0)}`;
-      if (!recordBoundedReplay(state.processedDirectFills, fillKey, maxProcessedTxs)) continue;
+      if (!recordBoundedReplay(state.processedDirectFills, fillKey, maxProcessedTxs).added) continue;
 
       // Refund solver bond
       const bondAmt = BigInt(intent.solverBondAmount || '0');
@@ -2276,11 +2438,34 @@ function processRound(prevState, config, round) {
     } else if (obs.type === 'propose_heir') {
       // Quorum-voted successor cluster handover ONLY — zero code hot-swap!
       if (!state.heir || state.heir.status === 'cancelled') {
+        const rawVaults = obs.vaultAddresses && typeof obs.vaultAddresses === 'object' ? obs.vaultAddresses : {};
+        const hasBtcTaprootUtxos = Object.values(state.btcUtxos || {}).some((u) => u && u.status === 'available');
+        const hasLtcTaprootUtxos = Object.values(state.ltcUtxos || {}).some((u) => u && u.status === 'available');
+        let validVaults = true;
+        for (const [chainKey, addr] of Object.entries(rawVaults)) {
+          const ch = String(chainKey || '').trim().toUpperCase();
+          if (!addr || !isValidChainAddress(ch, String(addr))) {
+            validVaults = false;
+            break;
+          }
+          if (ch === 'BTC' && hasBtcTaprootUtxos && !/^(bc1p|tb1p|bcrt1p)/i.test(String(addr))) {
+            validVaults = false;
+            break;
+          }
+          if (ch === 'LTC' && hasLtcTaprootUtxos && !/^(ltc1p|tltc1p|rltc1p)/i.test(String(addr))) {
+            validVaults = false;
+            break;
+          }
+        }
+        if (!validVaults) {
+          outputs.push({ type: 'heir_proposal_rejected', reason: 'invalid_heir_vault_addresses' });
+          continue;
+        }
         const noticeMs = Number(config.heirNoticeWindowMs ?? 604800000); // 7 days
         state.heir = {
           heirClusterId: obs.heirClusterId,
           heirPubKeyHex: obs.heirPubKeyHex,
-          vaultAddresses: { ...(obs.vaultAddresses || {}) },
+          vaultAddresses: { ...rawVaults },
           proposedAtMs: round.timestampMs,
           effectiveAtMs: round.timestampMs + noticeMs,
           status: 'notice_period',
@@ -2316,6 +2501,11 @@ function processRound(prevState, config, round) {
           : Object.keys(state.payChannels).find((k) => k.toLowerCase() === rawChId.toLowerCase());
         const ch = chKey ? state.payChannels[chKey] : null;
         if (!ch) throw new Error('unknown_paychannel');
+        if (ch.closed) throw new Error('paychannel_closed');
+        const safetyMarginMs = Number(config.payChannelSafetyMarginMs ?? 600000);
+        if (ch.expirationMs && Number(round.timestampMs || 0) >= Number(ch.expirationMs) - safetyMarginMs) {
+          throw new Error('paychannel_expiring_or_expired');
+        }
         const claimAmt = toBigInt(input.amountDrops ?? input.amt, 'amountDrops');
         const capacity = BigInt(ch.capacityAtomic);
         const prevCredited = BigInt(ch.creditedAtomic || '0');
@@ -2459,11 +2649,23 @@ function processRound(prevState, config, round) {
         if (existing && existing.status === 'open' && existing.owner !== input.trader) {
           throw new Error('ilp_stream_already_exists');
         }
+        if (existing && existing.owner === input.trader) {
+          const prevAccrued = BigInt(existing.accruedOutAtomic || '0');
+          if (prevAccrued > 0n && !existing.creditInternal) {
+            creditBalance(state, existing.owner, existing.outputAsset, prevAccrued);
+            existing.accruedOutAtomic = '0';
+          }
+        }
 
-        // Prune zero-accrual expired or closed streams to keep state bounded without losing funds
+        // Flush accrued balances on expired/closed streams before pruning so state stays bounded without losing funds
         for (const [sid, s] of Object.entries(state.ilpStreams)) {
           const isStale = s.status === 'closed' || Number(s.expiresAtRound || 0) < state.lastRound;
-          if (isStale && BigInt(s.accruedOutAtomic || '0') === 0n && sid !== sessionId) {
+          if (isStale && sid !== sessionId) {
+            const staleAccrued = BigInt(s.accruedOutAtomic || '0');
+            if (staleAccrued > 0n && !s.creditInternal) {
+              creditBalance(state, s.owner, s.outputAsset, staleAccrued);
+              s.accruedOutAtomic = '0';
+            }
             delete state.ilpStreams[sid];
           }
         }
@@ -2656,6 +2858,9 @@ function processRound(prevState, config, round) {
           if (!liveSession.creditInternal) {
             debitBalance(state, input.trader, liveSession.outputAsset, swapRes.amountOut);
             liveSession.accruedOutAtomic = (BigInt(liveSession.accruedOutAtomic) + swapRes.amountOut).toString();
+          } else if (input.trader !== liveSession.owner) {
+            debitBalance(state, input.trader, liveSession.outputAsset, swapRes.amountOut);
+            creditBalance(state, liveSession.owner, liveSession.outputAsset, swapRes.amountOut);
           }
           liveSession.totalInAtomic = (BigInt(liveSession.totalInAtomic) + swapRes.amountInUsed).toString();
           liveSession.totalOutAtomic = (BigInt(liveSession.totalOutAtomic) + swapRes.amountOut).toString();
@@ -2913,6 +3118,7 @@ function processRound(prevState, config, round) {
                 nowMs: round.timestampMs || state.lastTimestampMs || 0,
               });
               if (!qCheck.ok) throw new Error(qCheck.error);
+              consumeVerifiedSolverQuote(state, qCheck, round.timestampMs || state.lastTimestampMs || 0);
               solverQuoteMeta = qCheck;
             }
             const rfqRes = enqueueRfqIntent(state, config, outputs, {
@@ -2980,10 +3186,35 @@ function processRound(prevState, config, round) {
           nowMs: round.timestampMs || state.lastTimestampMs || 0,
         });
         if (!qCheck.ok) throw new Error(qCheck.error);
+        if (qCheck.executionMode !== 'rfq_bonded_inbound') {
+          throw new Error('bonded_inbound_quote_mode_required');
+        }
         const inChain = chainForAsset(config, inAsset);
-        const inboundDepositAddr = String(qCheck.depositAddress || input.inboundDepositAddr || '').trim();
+        const inboundDepositAddr = String(qCheck.depositAddress || '').trim();
         if (!inboundDepositAddr || !isValidChainAddress(inChain, inboundDepositAddr)) {
           throw new Error(`invalid_bonded_inbound_address:${inChain}`);
+        }
+        const vaultAddrSet = new Set(
+          Object.values(state.vaultAddresses || {}).filter(Boolean).map((a) => String(a).trim().toLowerCase())
+        );
+        const xmrPoolAddrSet = new Set(
+          Object.values(state.xmrSubaddressPool || {}).filter(Boolean).map((v) => String(typeof v === 'string' ? v : (v?.address || '')).trim().toLowerCase())
+        );
+        if (
+          vaultAddrSet.has(inboundDepositAddr.toLowerCase()) ||
+          xmrPoolAddrSet.has(inboundDepositAddr.toLowerCase())
+        ) {
+          throw new Error('bonded_inbound_address_cannot_be_vault');
+        }
+        if (qCheck.depositMemo && !String(qCheck.depositMemo).startsWith('SDEX1:IN:')) {
+          throw new Error('invalid_bonded_inbound_memo');
+        }
+        const bondAmt = toBigInt(config.rfqSolverBondAtomic ?? '0', 'rfqSolverBondAtomic');
+        const bondAsset = bondAmt > 0n
+          ? String(config.rfqSolverBondAsset || outAsset).trim().toUpperCase()
+          : null;
+        if (bondAmt > 0n && getBalance(state, qCheck.solverId, bondAsset) < bondAmt) {
+          throw new Error(`insufficient_solver_bond:${bondAsset}`);
         }
         const rfqRes = enqueueRfqIntent(state, config, outputs, {
           trader: input.trader,
@@ -3002,6 +3233,7 @@ function processRound(prevState, config, round) {
           solverQuoteMeta: qCheck,
         });
         if (!rfqRes.ok) throw new Error(rfqRes.error);
+        consumeVerifiedSolverQuote(state, qCheck, round.timestampMs || state.lastTimestampMs || 0);
         const intent = rfqRes.intent;
         intent.status = 'awaiting_inbound';
         intent.fundedFromSolverInbound = true;
@@ -3009,15 +3241,11 @@ function processRound(prevState, config, round) {
         intent.expectedInboundMemo = qCheck.depositMemo || `SDEX1:IN:${qCheck.quoteId}`;
         intent.reservedSolver = qCheck.solverId;
         intent.inboundClaim = null;
-        // Pre-lock solver bond from the quoting solver's cluster balance if bond > 0 and solver holds collateral
-        const bondAmt = toBigInt(config.rfqSolverBondAtomic ?? '0', 'rfqSolverBondAtomic');
+        // Pre-lock solver bond from the quoting solver's cluster balance (fail closed if insufficient)
         if (bondAmt > 0n) {
-          const bondAsset = String(input.bondAsset || config.rfqSolverBondAsset || outAsset).trim().toUpperCase();
-          if (getBalance(state, qCheck.solverId, bondAsset) >= bondAmt) {
-            debitBalance(state, qCheck.solverId, bondAsset, bondAmt);
-            intent.solverBondAsset = bondAsset;
-            intent.solverBondAmount = bondAmt.toString();
-          }
+          debitBalance(state, qCheck.solverId, bondAsset, bondAmt);
+          intent.solverBondAsset = bondAsset;
+          intent.solverBondAmount = bondAmt.toString();
         }
         outputs.push({
           type: 'rfq_bonded_inbound_opened',
@@ -3081,6 +3309,7 @@ function processRound(prevState, config, round) {
             nowMs: round.timestampMs || state.lastTimestampMs || 0,
           });
           if (!qCheck.ok) throw new Error(qCheck.error);
+          consumeVerifiedSolverQuote(state, qCheck, round.timestampMs || state.lastTimestampMs || 0);
           solverQuoteMeta = qCheck;
         }
         if (getBalance(state, input.trader, inAsset) < amtIn) {
@@ -3184,11 +3413,24 @@ function processRound(prevState, config, round) {
         if (solverSourceAddr && !isValidChainAddress(intent.destChain, solverSourceAddr)) {
           throw new Error(`invalid_solver_source_addr:${intent.destChain}`);
         }
+        if (solverSourceAddr) {
+          const dupLock = Object.values(state.rfqIntents || {}).some(
+            (other) =>
+              other &&
+              other.id !== intent.id &&
+              (other.status === 'locked' || other.status === 'delivery_submitted') &&
+              other.destChain === intent.destChain &&
+              other.solverSourceAddr &&
+              other.solverSourceAddr.toLowerCase() === solverSourceAddr.toLowerCase() &&
+              other.winningSolver !== input.trader
+          );
+          if (dupLock) throw new Error('solver_source_addr_in_use_by_other_solver');
+        }
 
         const bondAmt = toBigInt(config.rfqSolverBondAtomic ?? '0', 'rfqSolverBondAtomic');
         let bondAsset = null;
         if (bondAmt > 0n) {
-          bondAsset = String(input.bondAsset || config.rfqSolverBondAsset || intent.inputAsset).trim().toUpperCase();
+          bondAsset = String(config.rfqSolverBondAsset || intent.inputAsset).trim().toUpperCase();
           debitBalance(state, input.trader, bondAsset, bondAmt);
         }
         if (isOutbid) {
@@ -3267,6 +3509,9 @@ function processRound(prevState, config, round) {
         const intentId = String(input.intentId || '').trim();
         const intent = state.rfqIntents?.[intentId];
         if (!intent) throw new Error('unknown_rfq_intent');
+        if (intent.fundedFromSolverInbound) {
+          throw new Error('bonded_inbound_rfq_requires_direct_l1_delivery');
+        }
         if (intent.status !== 'open' && !(intent.status === 'locked' && intent.winningSolver === input.trader)) {
           throw new Error(`rfq_intent_cannot_internal_fill:${intent.status}`);
         }
@@ -3702,7 +3947,7 @@ function processRound(prevState, config, round) {
       reason: `delayed_release:${d.reason}`,
       trader: d.trader,
       bypassCircuitBreaker: true,
-      alreadyAccountedInVault: true,
+      alreadyAccountedInVault: d.alreadyAccountedInVault !== false,
     });
     if (res.emitted) {
       outputs.push({ type: 'delayed_withdrawal_released', id: d.id, asset: d.asset, amount: d.amount });
@@ -3733,6 +3978,26 @@ function processRound(prevState, config, round) {
         error: r.error || null,
         round: next.lastRound,
       };
+
+      if (r.type === 'xrpl_paychannel_claim' || r.type === 'xahau_paychannel_claim') {
+        const ch = next.payChannels?.[r.channelIdHex];
+        if (ch && (r.status === 'failed' || r.status === 'rejected_pre_broadcast')) {
+          const claimed = BigInt(r.balanceDrops || r.amountDrops || '0');
+          const credited = BigInt(ch.creditedAtomic || '0');
+          const prevSwept = BigInt(ch.sweptOnLedgerAtomic || '0');
+          ch.closed = true;
+          if (claimed > 0n && prevSwept >= claimed) {
+            const clawback = claimed < credited ? claimed : credited;
+            if (clawback > 0n) {
+              const target = ch.boundPeerKey || ch.trader;
+              const bal = getBalance(next, target, ch.asset);
+              const debit = bal < clawback ? bal : clawback;
+              if (debit > 0n) debitBalance(next, target, ch.asset, debit);
+              ch.creditedAtomic = (credited - clawback).toString();
+            }
+          }
+        }
+      }
 
       if (r.type === 'btc_taproot_payout' || r.type === 'btc_taproot_sweep') {
         if (r.status === 'submitted' || r.status === 'confirmed') {

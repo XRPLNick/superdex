@@ -285,6 +285,7 @@ function buildSashimonoBundle({
     installLines.push(
       'if [ -f ./.superdex-web/sashimono-web-daemon.js ]; then',
       '  mkdir -p /contract/web-terminal /contract/cache',
+      '  if [ -f /contract/web-terminal/web-daemon.pid ]; then OLD_PID=$(cat /contract/web-terminal/web-daemon.pid 2>/dev/null || true); if [ -n "$OLD_PID" ]; then kill "$OLD_PID" 2>/dev/null || true; fi; rm -f /contract/web-terminal/web-daemon.pid; fi',
       '  cp -r ./.superdex-web/* /contract/web-terminal/',
       '  if [ -x /bin/bash ]; then',
       '    /bin/bash -c \'cd /contract/web-terminal && if [ -d /proc/$$/fd ]; then for p in /proc/$$/fd/*; do fd=${p##*/}; case "$fd" in ""|*[!0-9]*) continue ;; esac; [ "$fd" -gt 2 ] && eval "exec ${fd}>&-" 2>/dev/null || true; done; else for ((fd=3; fd<128; fd++)); do eval "exec ${fd}>&-" 2>/dev/null || true; done; fi; if [ -x /usr/bin/setsid ]; then /usr/bin/setsid /usr/bin/node /contract/web-terminal/sashimono-web-daemon.js >>/contract/cache/web-daemon.log 2>&1 </dev/null & else nohup /usr/bin/node /contract/web-terminal/sashimono-web-daemon.js >>/contract/cache/web-daemon.log 2>&1 </dev/null & fi; echo $! > /contract/web-terminal/web-daemon.pid\'',
@@ -372,15 +373,23 @@ async function uploadSashimonoBundle({
   timeoutMs = 45000,
 }) {
   const HotPocket = require('hotpocket-js-client');
-  process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
-  const hpKeys = await HotPocket.generateKeys(ownerPrivateKeyHex);
-  const client = await HotPocket.createClient([wsUrl], hpKeys, {
-    protocol: HotPocket.protocols.bson,
-    connectionTimeoutMs: 15000,
-    ...(contractId ? { contractId } : {}),
-    ...(nodePubKey ? { trustedServerKeys: [nodePubKey] } : {}),
-  });
-  const ok = await client.connect();
+  const prevTls = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+  if (nodePubKey) process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+  let client;
+  let ok;
+  try {
+    const hpKeys = await HotPocket.generateKeys(ownerPrivateKeyHex);
+    client = await HotPocket.createClient([wsUrl], hpKeys, {
+      protocol: HotPocket.protocols.bson,
+      connectionTimeoutMs: 15000,
+      ...(contractId ? { contractId } : {}),
+      ...(nodePubKey ? { trustedServerKeys: [nodePubKey] } : {}),
+    });
+    ok = await client.connect();
+  } finally {
+    if (prevTls === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+    else process.env.NODE_TLS_REJECT_UNAUTHORIZED = prevTls;
+  }
   if (!ok) throw new Error(`Failed to connect to Sashimono bootstrap contract at ${wsUrl}`);
 
   try {

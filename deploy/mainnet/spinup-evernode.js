@@ -132,7 +132,9 @@ const DEFAULT_LEASE_MOMENTS = 336; // 14 days (2 weeks) at 1 moment = 1 hour on 
 const MAX_LEASE_MOMENTS = 4320;    // 180 days max per spin-up or extension call
 const EVERNODE_MOMENT_BASE_IDX = 1702531862;
 const EVERNODE_MOMENT_SIZE_SEC = 3600;
-const ALL_VAULT_CHAINS = Object.freeze(['BTC', 'LTC', 'XMR', 'ADA', 'SOL', 'ALGO', 'NEAR', 'XAH', 'XRP', 'XLM']);
+const CORE_VAULT_CHAINS = Object.freeze(['BTC', 'LTC', 'XMR', 'ADA', 'SOL', 'ALGO', 'NEAR', 'XAH', 'XRP', 'XLM']);
+const EXTENDED_FROST_VAULT_CHAINS = Object.freeze(['KAS', 'SUI', 'IOTA', 'DOT']);
+const ALL_VAULT_CHAINS = Object.freeze([...CORE_VAULT_CHAINS, ...EXTENDED_FROST_VAULT_CHAINS]);
 const HPCORE_066_IMAGE = 'ghcr.io/evrpanel/hpcore:0.6.6-ubt.24-njs.20';
 const SASHIMONO_065_FALLBACK_IMAGE = 'evernode/sashimono:hp.0.6.5-beta-ubt.20.04-njs.20';
 
@@ -908,12 +910,14 @@ async function fetchHostPublicApiTelemetry(domain) {
 }
 
 async function queryBootstrapNodeStatus(wsUrl, nodePubKey = null, timeoutMs = 7000) {
-  process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+  const prevTls = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+  if (nodePubKey) process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+  try {
   const hpKeys = await HotPocket.generateKeys();
   const client = await HotPocket.createClient([wsUrl], hpKeys, {
     protocol: HotPocket.protocols.json,
     connectTimeoutMs: timeoutMs,
-    serverPubKey: nodePubKey || undefined,
+    ...(nodePubKey ? { trustedServerKeys: [nodePubKey] } : {}),
   });
   try {
     if (!(await client.connect())) return null;
@@ -929,6 +933,10 @@ async function queryBootstrapNodeStatus(wsUrl, nodePubKey = null, timeoutMs = 70
   } finally {
     await client.close().catch(() => {});
   }
+  } finally {
+    if (prevTls === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+    else process.env.NODE_TLS_REJECT_UNAUTHORIZED = prevTls;
+  }
 }
 
 function peerListMatchesNode(peerList, targetNode) {
@@ -939,12 +947,15 @@ function peerListMatchesNode(peerList, targetNode) {
   });
 }
 
-async function sendReadJson(wsUrl, queryObj, timeoutMs = 8000) {
-  process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+async function sendReadJson(wsUrl, queryObj, timeoutMs = 8000, nodePubKey = null) {
+  const prevTls = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+  if (nodePubKey) process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+  try {
   const hpKeys = await HotPocket.generateKeys();
   const client = await HotPocket.createClient([wsUrl], hpKeys, {
     protocol: HotPocket.protocols.json,
     connectTimeoutMs: timeoutMs,
+    ...(nodePubKey ? { trustedServerKeys: [nodePubKey] } : {}),
   });
   try {
     if (!(await client.connect())) throw new Error(`connect failed: ${wsUrl}`);
@@ -955,6 +966,10 @@ async function sendReadJson(wsUrl, queryObj, timeoutMs = 8000) {
     return typeof raw === 'string' ? JSON.parse(raw) : raw;
   } finally {
     await client.close().catch(() => {});
+  }
+  } finally {
+    if (prevTls === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+    else process.env.NODE_TLS_REJECT_UNAUTHORIZED = prevTls;
   }
 }
 
@@ -2133,7 +2148,10 @@ async function retireAndVerifyAllApplicableVaults({
   const minSigners = Math.max(2, Number(targetClusterSize || nodes.length));
   const refStatus = finalStatuses[0];
   const refVaults = refStatus?.vaultAddresses || {};
-  for (const chain of ALL_VAULT_CHAINS) {
+  const activeVaultChains = ALL_VAULT_CHAINS.filter(
+    (c) => CORE_VAULT_CHAINS.includes(c) || Boolean(refVaults[c]) || Boolean(configuredVaultAccounts?.[c])
+  );
+  for (const chain of activeVaultChains) {
     if (!refVaults[chain] || typeof refVaults[chain] !== 'string') {
       throw new Error(`Missing cluster vault address for ${chain} after DKG lock`);
     }
@@ -2148,7 +2166,7 @@ async function retireAndVerifyAllApplicableVaults({
   }
   for (let i = 1; i < finalStatuses.length; i++) {
     const peerVaults = finalStatuses[i]?.vaultAddresses || {};
-    for (const chain of ALL_VAULT_CHAINS) {
+    for (const chain of activeVaultChains) {
       if (peerVaults[chain] !== refVaults[chain]) {
         throw new Error(
           `Cluster vault address mismatch on ${chain} between validator #1 (${refVaults[chain]}) and validator #${i + 1} (${peerVaults[chain]})`
@@ -2279,7 +2297,7 @@ async function retireAndVerifyAllApplicableVaults({
   }
 
   const custodyModelByChain = {};
-  for (const chain of ALL_VAULT_CHAINS) {
+  for (const chain of activeVaultChains) {
     const addr = refVaults[chain];
     if (operatorControlledAddresses.has(addr)) {
       throw new Error(
@@ -2302,7 +2320,7 @@ async function retireAndVerifyAllApplicableVaults({
   }
 
   const retiredList = Object.keys(retiredProofs);
-  const masterlessList = ALL_VAULT_CHAINS.filter((c) => custodyModelByChain[c] === 'frost_dkg_masterless');
+  const masterlessList = activeVaultChains.filter((c) => custodyModelByChain[c] === 'frost_dkg_masterless');
   logger(
     `  [Vault Lock] All 10/10 chain vaults verified zero-operator-custody ` +
     `(retired=[${retiredList.join(', ') || 'none'}], masterlessFrost=[${masterlessList.join(', ')}], scrubbed=[${scrubbedChains.join(', ') || 'none'}])`
@@ -3527,6 +3545,7 @@ async function spinupEvernode({
       },
       safeEnclave: {
         requireKek: true,
+        rejectUnsealedOnDisk: true,
         kekPath: '/run/secrets/superdex_kek',
         rpcSecretsPath: '/run/secrets/superdex_rpc',
       },

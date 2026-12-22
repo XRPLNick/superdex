@@ -769,6 +769,10 @@ function parseRawBitcoinBlock(rawBlockHexOrBuf) {
   if (offset !== buf.length) {
     throw new Error(`Trailing bytes in raw Bitcoin block (offset=${offset}, len=${buf.length})`);
   }
+  const expectedMerkle = Buffer.from(computeBitcoinMerkleRoot(txs.map((t) => t.txid))).reverse().toString('hex');
+  if (merkleRoot !== expectedMerkle) {
+    throw new Error(`Invalid Bitcoin block merkleRoot: header=${merkleRoot} computed=${expectedMerkle}`);
+  }
   return { hash, prevHash, merkleRoot, version, timestamp, bits, nonce, txs, rawTxs };
 }
 

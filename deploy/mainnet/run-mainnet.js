@@ -838,15 +838,22 @@ function computeBidirectionalPeerDegrees(nodes, peerListsByIndex) {
 }
 
 async function queryBootstrapNodeStatus(wsUrl, nodePubKey, timeoutMs = 8000) {
-  process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+  const prevTls = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+  if (nodePubKey) process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
   HotPocket.setLogLevel(1);
   const keys = await HotPocket.generateKeys();
-  const hpc = await HotPocket.createClient([wsUrl], keys, {
-    protocol: HotPocket.protocols.bson,
-    connectionTimeoutMs: timeoutMs,
-    ...(nodePubKey ? { trustedServerKeys: [nodePubKey] } : {}),
-  });
-  if (!(await hpc.connect())) return null;
+  let hpc;
+  try {
+    hpc = await HotPocket.createClient([wsUrl], keys, {
+      protocol: HotPocket.protocols.bson,
+      connectionTimeoutMs: timeoutMs,
+      ...(nodePubKey ? { trustedServerKeys: [nodePubKey] } : {}),
+    });
+    if (!(await hpc.connect())) return null;
+  } finally {
+    if (prevTls === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+    else process.env.NODE_TLS_REJECT_UNAUTHORIZED = prevTls;
+  }
   try {
     const st = await hpc.getStatus();
     if (!st) return null;
@@ -1176,7 +1183,15 @@ async function stageDeploy(opts) {
   let cumulativeEvrSpent = 0;
 
   const saveClusterCheckpoint = (extra = {}) => {
-    const data = {
+      const secretsFile = `${CLUSTER_FILE}.secrets.json`;
+      writeJsonAtomic(secretsFile, {
+        ownerPrivateKey: ownerKeys.privateKeyHex,
+        ownerRawPrivHex: ownerKeys.rawPrivHex,
+        enclaveKeksByPubKey: Object.fromEntries(
+          nodes.filter((n) => n.enclaveKekHex).map((n) => [n.nodePublicKey, n.enclaveKekHex])
+        ),
+      }, 0o600);
+      const data = {
       createdAt: new Date().toISOString(),
       network: 'mainnet',
       image: deployImage,
@@ -1184,10 +1199,9 @@ async function stageDeploy(opts) {
       secLevel: opts.safeEnclave ? (opts.secLevel || 'high') : null,
       contractId: sharedContractId,
       ownerPublicKey: ownerKeys.publicKeyHex,
-      ownerPrivateKey: ownerKeys.privateKeyHex,
-      ownerRawPrivHex: ownerKeys.rawPrivHex,
+      secretsFile,
       unl: nodes.map((n) => n.nodePublicKey).sort(),
-      nodes,
+      nodes: nodes.map(({ enclaveKekHex: _dropKek, ...pubNode }) => pubNode),
       cumulativeEvrSpent,
       ...extra,
     };
@@ -1426,6 +1440,7 @@ async function stageDeploy(opts) {
         ? {
             safeEnclave: {
               requireKek: (opts.secLevel || 'high') !== 'none',
+              rejectUnsealedOnDisk: (opts.secLevel || 'high') !== 'none',
               kekPath: '/run/secrets/superdex_kek',
               rpcSecretsPath: '/run/secrets/superdex_rpc',
             },

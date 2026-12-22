@@ -7594,8 +7594,16 @@ class SuperDexJitSolver {
         }
       }
 
-      // Re-verify consensus state: confirm this solver actually owns the lock AND any auction window has closed
+      // Re-verify consensus state: confirm this solver actually owns the lock AND any auction window has closed (fail closed!)
       const verifyState = await this._query({ type: 'rfq_intents' }).catch(() => null);
+      if (!verifyState || !Array.isArray(verifyState.intents)) {
+        actions.push({
+          intentId: intent.id,
+          status: 'lock_unverified',
+          reason: 'quorum_verify_unavailable',
+        });
+        continue;
+      }
       if (verifyState && Array.isArray(verifyState.intents)) {
         const liveIntent = verifyState.intents.find((x) => x && x.id === intent.id);
         if (!liveIntent || liveIntent.status !== 'locked' || liveIntent.winningSolver !== this.trader) {

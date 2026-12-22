@@ -202,11 +202,15 @@ function rlpDecodeAt(buf, offset = 0) {
     const start = offset + 1;
     const end = start + len;
     if (end > buf.length) throw new RangeError('Truncated RLP short string');
+    if (len === 1 && buf[start] < 0x80) throw new Error('Non-canonical RLP single byte');
     return { value: Buffer.from(buf.subarray(start, end)), nextOffset: end };
   }
   if (prefix <= 0xbf) {
     const lenOfLen = prefix - 0xb7;
-    const len = Number(bytesToBigInt(buf.subarray(offset + 1, offset + 1 + lenOfLen)));
+    const lenBytes = buf.subarray(offset + 1, offset + 1 + lenOfLen);
+    if (lenBytes.length === 0 || lenBytes[0] === 0) throw new Error('Non-canonical RLP string length');
+    const len = Number(bytesToBigInt(lenBytes));
+    if (len < 56) throw new Error('Non-canonical RLP long string length < 56');
     const start = offset + 1 + lenOfLen;
     const end = start + len;
     if (end > buf.length) throw new RangeError('Truncated RLP long string');
@@ -226,7 +230,10 @@ function rlpDecodeAt(buf, offset = 0) {
     return { value: items, nextOffset: end };
   }
   const lenOfLen = prefix - 0xf7;
-  const len = Number(bytesToBigInt(buf.subarray(offset + 1, offset + 1 + lenOfLen)));
+  const lenBytes = buf.subarray(offset + 1, offset + 1 + lenOfLen);
+  if (lenBytes.length === 0 || lenBytes[0] === 0) throw new Error('Non-canonical RLP list length');
+  const len = Number(bytesToBigInt(lenBytes));
+  if (len < 56) throw new Error('Non-canonical RLP long list length < 56');
   const start = offset + 1 + lenOfLen;
   const end = start + len;
   if (end > buf.length) throw new RangeError('Truncated RLP long list');
@@ -416,8 +423,17 @@ function pad32(buf) {
 }
 
 function recoverEvmSenderFromSig(signingHash, yParity, rBuf, sBuf) {
+  if (yParity !== 0 && yParity !== 1) throw new Error(`Invalid EVM yParity: ${yParity}`);
+  if (rBuf.length > 0 && rBuf[0] === 0) throw new Error('Non-canonical EVM signature r');
+  if (sBuf.length > 0 && sBuf[0] === 0) throw new Error('Non-canonical EVM signature s');
+  const SECP256K1_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+  const SECP256K1_HALF_N = SECP256K1_N >> 1n;
+  const rVal = bytesToBigInt(rBuf);
+  const sVal = bytesToBigInt(sBuf);
+  if (rVal <= 0n || rVal >= SECP256K1_N) throw new Error('EVM signature r out of range');
+  if (sVal <= 0n || sVal > SECP256K1_HALF_N) throw new Error('EVM signature violates EIP-2 low-S');
   const recSig = new Uint8Array(65);
-  recSig[0] = Number(yParity) & 1;
+  recSig[0] = Number(yParity);
   recSig.set(pad32(rBuf), 1);
   recSig.set(pad32(sBuf), 33);
   const pubCompressed = secp256k1.recoverPublicKey(recSig, Uint8Array.from(signingHash), { prehash: false });
@@ -578,8 +594,8 @@ function verifyVechainThorTransaction(rawHexOrBuf) {
     throw new Error(`Invalid VeChain Thor signature length: ${sig65Rsv?.length}`);
   }
   const signingHash = blake2b256(rlpEncode(unsignedFields));
-  const r = sig65Rsv.subarray(0, 32);
-  const s = sig65Rsv.subarray(32, 64);
+  const r = intToMinimalBytes(bytesToBigInt(sig65Rsv.subarray(0, 32)));
+  const s = intToMinimalBytes(bytesToBigInt(sig65Rsv.subarray(32, 64)));
   const yParity = sig65Rsv[64];
   const from = recoverEvmSenderFromSig(signingHash, yParity, r, s);
   const txHash = `0x${blake2b256(Buffer.concat([signingHash, toBytes(from.toLowerCase())])).toString('hex')}`;

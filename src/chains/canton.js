@@ -119,13 +119,16 @@ function verifyCantonTransactionTree({
   let matchedMemo = !expectedMemo;
   if (expectedMemo) {
     const cmdId = String(tree.commandId || '').trim();
-    if (cmdId === expectedMemo || cmdId.includes(expectedMemo)) matchedMemo = true;
+    if (cmdId === String(expectedMemo).trim()) matchedMemo = true;
   }
 
   let totalDelivered = 0n;
+  const ALLOWED_CHOICES = new Set(['AmuletRules_Transfer', 'Transfer', 'TransferFactory_Transfer']);
   for (const ev of events) {
     const exercised = ev?.ExercisedTreeEvent || ev?.exercised || null;
     if (exercised) {
+      const choice = String(exercised.choice || '').trim();
+      if (choice && !ALLOWED_CHOICES.has(choice)) continue;
       const arg = exercised.choiceArgument || exercised.argument || {};
       const memoVal = arg?.metadata?.values?.['superdex.memo'] || arg?.memo || arg?.reason || '';
       if (expectedMemo && String(memoVal).trim() === String(expectedMemo).trim()) {
@@ -133,11 +136,17 @@ function verifyCantonTransactionTree({
       }
       const outputs = arg?.transfer?.outputs;
       const sender = arg?.transfer?.sender || null;
+      const feeRatioRaw = arg?.transfer?.outputs ? Number(arg?.receiverFeeRatio ?? 0) : 0;
       if (Array.isArray(outputs) && (!expectedSenderParty || sender === expectedSenderParty)) {
         for (const out of outputs) {
-          if (out?.receiver === expectedReceiverParty) {
-            const parsed = parseCantonDecimalToAtomic(out.amount, decimals);
-            if (parsed !== null && parsed > 0n) totalDelivered += parsed;
+          if (out?.receiver !== expectedReceiverParty) continue;
+          if (out?.lock !== undefined && out?.lock !== null) continue;
+          const parsed = parseCantonDecimalToAtomic(out.amount, decimals);
+          if (parsed !== null && parsed > 0n) {
+            const effRatio = Number(out.receiverFeeRatio ?? feeRatioRaw ?? 0);
+            const feeBps = Number.isFinite(effRatio) && effRatio > 0 && effRatio <= 1 ? BigInt(Math.round(effRatio * 10000)) : 0n;
+            const net = parsed - (parsed * feeBps) / 10000n;
+            if (net > 0n) totalDelivered += net;
           }
         }
       }
@@ -146,7 +155,7 @@ function verifyCantonTransactionTree({
     if (created && totalDelivered === 0n) {
       const tpl = String(created.templateId || '');
       const payload = created.createArgument || created.payload || {};
-      if (tpl.includes('Amulet') && payload.owner === expectedReceiverParty) {
+      if (tpl.includes(':Splice.Amulet:Amulet') && payload.owner === expectedReceiverParty && !payload.lock) {
         const amtStr = payload?.amount?.initialAmount ?? payload?.amount ?? null;
         const parsed = amtStr !== null ? parseCantonDecimalToAtomic(amtStr, decimals) : null;
         if (parsed !== null && parsed > 0n) totalDelivered += parsed;

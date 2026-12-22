@@ -15,6 +15,45 @@
 
 const { ed25519 } = require('@noble/curves/ed25519.js');
 const { keccak_256 } = require('@noble/hashes/sha3.js');
+const { sha256 } = require('@noble/hashes/sha2.js');
+
+const ALLOWED_EVM_ROUTERS = new Set([
+  '0x6131b5fae19ea4f9d964eac0408e4408b66337b5',
+  '0xdef171fe48cf0115b1d80b88dc8eab59176fee57',
+  '0x6a000f20005980200259b80c5102003040001068',
+  '0x1231deb6f5749ef6ce6943a275a1d3e7486f4eae',
+  '0x111111125421ca6dc452d289314280a0f8842a65',
+  '0x6352a56caadc4f1e25cd6c75970fa768a3304e64',
+]);
+
+function decodeBase58CheckBytes(str) {
+  const s = String(str || '').trim();
+  if (!s) return null;
+  let num = 0n;
+  for (let i = 0; i < s.length; i++) {
+    const idx = XMR_B58_ALPHABET.indexOf(s[i]);
+    if (idx < 0) return null;
+    num = num * 58n + BigInt(idx);
+  }
+  const bytes = [];
+  while (num > 0n) {
+    bytes.push(Number(num & 0xffn));
+    num >>= 8n;
+  }
+  bytes.reverse();
+  let leadingZeros = 0;
+  while (leadingZeros < s.length && s[leadingZeros] === '1') leadingZeros++;
+  const raw = new Uint8Array(leadingZeros + bytes.length);
+  raw.set(bytes, leadingZeros);
+  if (raw.length < 5) return null;
+  const payload = raw.subarray(0, raw.length - 4);
+  const checksum = raw.subarray(raw.length - 4);
+  const h = sha256(sha256(payload));
+  for (let i = 0; i < 4; i++) {
+    if (checksum[i] !== h[i]) return null;
+  }
+  return payload;
+}
 
 const SUPPORTED_CHAINS = [
   'BTC', 'LTC', 'XMR', 'ZEC', 'DASH', 'SOL', 'ALGO', 'NEAR', 'ADA', 'XRP', 'XAH', 'XLM',
@@ -83,7 +122,8 @@ function isValidChainAddress(chain, address) {
     return /^[a-z1-5](?:[a-z1-5.]{0,10}[a-z1-5])?$/.test(s) && !s.includes('..');
   }
   if (c === 'DOGE') {
-    return /^[DA9][1-9A-HJ-NP-Za-km-z]{32,33}$/.test(s);
+    const payload = decodeBase58CheckBytes(s);
+    return Boolean(payload && payload.length === 21 && (payload[0] === 0x1e || payload[0] === 0x16));
   }
   if (c === 'CC') {
     return /^[a-zA-Z0-9._-]{1,64}::[0-9a-fA-F]{64,72}$/.test(s);
@@ -98,13 +138,13 @@ function isValidChainAddress(chain, address) {
     return /^[15][1-9A-HJ-NP-Za-km-z]{45,47}$/.test(s);
   }
   if (c === 'NIGHT') {
-    return /^mn_[a-z0-9_-]{1,32}1[ac-hj-np-z02-9]{32,120}$/.test(s) || /^(addr1|addr_test1)[02-9ac-hj-np-z]{40,120}$/i.test(s);
+    return /^(addr1|addr_test1)[02-9ac-hj-np-z]{40,120}$/i.test(s);
   }
   if (c === 'KAS') {
     return /^kaspa:[qp][ac-hj-np-z02-9]{58,64}$/.test(s);
   }
   if (c === 'IOTA') {
-    return /^0x[0-9a-fA-F]{64}$/.test(s) || /^iota1[ac-hj-np-z02-9]{58,64}$/.test(s);
+    return /^0x[0-9a-fA-F]{64}$/.test(s);
   }
   return false;
 }
@@ -852,7 +892,10 @@ function verifyExecutableSolverQuote(
     expectedAmountInAtomic = null,
     expectedActivateXahAccount = null,
     expectedDestAddr = null,
+    requireBoundDestAddr = false,
     requireDepositAddress = false,
+    trustedAttesterPublicKeys = null,
+    allowedEvmRouters = null,
   } = {}
 ) {
   try {
@@ -904,7 +947,7 @@ function verifyExecutableSolverQuote(
       return { ok: false, error: 'solver_quote_expired' };
     }
 
-    if (expectedClusterId && signedQuote.clusterId && signedQuote.clusterId !== expectedClusterId) {
+    if (expectedClusterId && (!signedQuote.clusterId || signedQuote.clusterId !== expectedClusterId)) {
       return { ok: false, error: 'cluster_id_mismatch' };
     }
     if (expectedInputAsset && String(signedQuote.inputAsset || '').toUpperCase() !== String(expectedInputAsset).toUpperCase()) {
@@ -928,9 +971,58 @@ function verifyExecutableSolverQuote(
     if (!VALID_EXECUTION_MODES.has(executionMode)) {
       return { ok: false, error: 'invalid_execution_mode' };
     }
+    const venueRaw = String(signedQuote.venue || 'direct_l1_solver').trim();
+    if (!/^[A-Za-z0-9_+.:/-]{1,160}$/.test(venueRaw)) {
+      return { ok: false, error: 'invalid_quote_venue' };
+    }
+    if (signedQuote.subVenue !== undefined && signedQuote.subVenue !== null && !/^[A-Za-z0-9_+.:/-]{1,64}$/.test(String(signedQuote.subVenue).trim())) {
+      return { ok: false, error: 'invalid_quote_sub_venue' };
+    }
+    if (signedQuote.bridgeTool !== undefined && signedQuote.bridgeTool !== null && !/^[A-Za-z0-9_+.:/-]{1,64}$/.test(String(signedQuote.bridgeTool).trim())) {
+      return { ok: false, error: 'invalid_quote_bridge_tool' };
+    }
+    if (Array.isArray(signedQuote.route)) {
+      if (signedQuote.route.length < 2 || signedQuote.route.length > 8) {
+        return { ok: false, error: 'invalid_quote_route_length' };
+      }
+      for (const hopSym of signedQuote.route) {
+        const hs = String(hopSym || '').trim().toUpperCase();
+        if (!/^[A-Z0-9_]{2,16}$/.test(hs)) {
+          return { ok: false, error: 'invalid_quote_route_asset' };
+        }
+      }
+    }
+    if (
+      Array.isArray(trustedAttesterPublicKeys) &&
+      trustedAttesterPublicKeys.length > 0 &&
+      (executionMode === 'passthrough_upstream' || executionMode === 'native_l1_dex' || executionMode === 'multihop_auto_relay')
+    ) {
+      const trustedSet = new Set(trustedAttesterPublicKeys.map((k) => String(k || '').trim().toLowerCase()).filter(Boolean));
+      if (!trustedSet.has(pubHex)) {
+        return { ok: false, error: 'untrusted_passthrough_attester' };
+      }
+    }
     if (expectedDestAddr && signedQuote.boundDestAddr) {
       if (String(signedQuote.boundDestAddr).trim() !== String(expectedDestAddr).trim()) {
         return { ok: false, error: 'dest_addr_mismatch' };
+      }
+    }
+    if (
+      requireBoundDestAddr &&
+      expectedDestAddr &&
+      (executionMode === 'passthrough_upstream' || executionMode === 'multihop_auto_relay') &&
+      (!signedQuote.boundDestAddr || String(signedQuote.boundDestAddr).trim() !== String(expectedDestAddr).trim())
+    ) {
+      return { ok: false, error: 'missing_bound_dest_addr' };
+    }
+    if (signedQuote.lifiTransactionRequest && signedQuote.lifiTransactionRequest.to) {
+      const routerSet = new Set([
+        ...ALLOWED_EVM_ROUTERS,
+        ...(Array.isArray(allowedEvmRouters) ? allowedEvmRouters.map((a) => String(a || '').trim().toLowerCase()) : []),
+      ]);
+      const lifiTo = String(signedQuote.lifiTransactionRequest.to).trim().toLowerCase();
+      if (!routerSet.has(lifiTo)) {
+        return { ok: false, error: 'untrusted_lifi_router' };
       }
     }
     if (requireDepositAddress && executionMode === 'passthrough_upstream') {
@@ -1001,6 +1093,7 @@ function buildSwapMemo({
   slices = 1,
   route = null,
   activateXahAccount = false,
+  strictAddress = false,
 }) {
   const targetSpec = Array.isArray(route) && route.length >= 2
     ? route.map((a) => String(a).trim().toUpperCase()).join('>')
@@ -1017,7 +1110,14 @@ function buildSwapMemo({
   }
 
   const cleanDest = String(destAddr || '').trim();
-  if (!cleanDest || cleanDest.length < 2 || cleanDest.length > 160) {
+  if (
+    !cleanDest ||
+    cleanDest.length < 2 ||
+    cleanDest.length > 160 ||
+    /[\r\n\0\s<>'"?#@&]/.test(cleanDest) ||
+    (cleanDest.includes(':') && chain !== 'KAS' && chain !== 'CC') ||
+    (strictAddress && !isValidChainAddress(chain, cleanDest))
+  ) {
     throw new Error('Invalid destination address');
   }
   const minOutStr = typeof minOutAtomic === 'bigint' ? minOutAtomic.toString() : String(minOutAtomic ?? '0').trim();
@@ -1050,6 +1150,7 @@ function buildRfqMemo({
   minOutAtomic,
   ttlRounds = null,
   activateXahAccount = false,
+  strictAddress = false,
 }) {
   const out = String(outputAsset || '').trim().toUpperCase();
   if (!/^[A-Z0-9_]{2,16}$/.test(out)) throw new Error(`Invalid outputAsset: ${outputAsset}`);
@@ -1059,7 +1160,14 @@ function buildRfqMemo({
     throw new Error(`activateXahAccount (XLS-55d Remit) is only supported for XAH destination chain (got ${chain})`);
   }
   const cleanDest = String(destAddr || '').trim();
-  if (!cleanDest || cleanDest.length < 2 || cleanDest.length > 160) {
+  if (
+    !cleanDest ||
+    cleanDest.length < 2 ||
+    cleanDest.length > 160 ||
+    /[\r\n\0\s<>'"?#@&]/.test(cleanDest) ||
+    (cleanDest.includes(':') && chain !== 'KAS' && chain !== 'CC') ||
+    (strictAddress && !isValidChainAddress(chain, cleanDest))
+  ) {
     throw new Error('Invalid destination address');
   }
   const minOutStr = typeof minOutAtomic === 'bigint' ? minOutAtomic.toString() : String(minOutAtomic ?? '0').trim();
@@ -1107,13 +1215,22 @@ function buildL1DepositUri({
   amountDecimal = '',
   memo = '',
   assetConfig = null,
+  strictAddress = false,
 }) {
   const normChain = String(chain || '').toUpperCase();
   if (!SUPPORTED_CHAINS.includes(normChain)) {
     throw new Error(`Unsupported L1 chain: ${normChain}`);
   }
   const addr = String(vaultAddress || '').trim();
-  if (!addr) throw new Error('vaultAddress is required');
+  if (
+    !addr ||
+    addr.length < 2 ||
+    addr.length > 160 ||
+    /[\r\n\0\s<>'"?#@&]/.test(addr) ||
+    (strictAddress && !isValidChainAddress(normChain, addr))
+  ) {
+    throw new Error(`Invalid ${normChain} vaultAddress`);
+  }
   const amt = String(amountDecimal ?? '').trim();
   const cleanMemo = String(memo || '').trim();
   const memoHex = bytesToHex(utf8ToBytes(cleanMemo)).toUpperCase();
@@ -1821,7 +1938,7 @@ class SuperDexQuorumClient {
           accepted.push({ endpoint: ep, response: resp });
           return {
             ok: true,
-            acceptedCount: this.quorumThreshold,
+            acceptedCount: accepted.length,
             requiredQuorum: this.quorumThreshold,
             signedPayload: signed,
             accepted,

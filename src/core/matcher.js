@@ -334,6 +334,7 @@ function executeHybridSwap(state, config, {
   takerSide,
   amountIn,
   minOut = 0n,
+  maxOut = null,
   limitPriceScaled = null,
   useBalance = true,
   allowClob = true,
@@ -344,6 +345,7 @@ function executeHybridSwap(state, config, {
   const outputAsset = takerSide === 'sell' ? quoteAsset : baseAsset;
   const totalIn = toBigInt(amountIn, 'amountIn');
   const minOutBig = toBigInt(minOut, 'minOut');
+  const maxOutBig = maxOut !== null && maxOut !== undefined ? toBigInt(maxOut, 'maxOut') : null;
   const limitPrice = limitPriceScaled !== null && limitPriceScaled !== undefined
     ? toBigInt(limitPriceScaled, 'limitPriceScaled')
     : null;
@@ -371,6 +373,8 @@ function executeHybridSwap(state, config, {
   const fills = [];
 
   for (let iter = 0; iter < 256 && remainingIn > 0n; iter++) {
+    if (maxOutBig !== null && totalOut >= maxOutBig) break;
+    const outCapLeft = maxOutBig !== null ? (maxOutBig - totalOut) : null;
     const restingRef = allowClob ? peekBestOppositeOrder(working, pair, takerSide, trader) : null;
     const pool = allowAmm ? working.pools[pair] : null;
 
@@ -414,6 +418,7 @@ function executeHybridSwap(state, config, {
         // Buying base with quote against resting ask
         const maxBaseAffordable = baseForQuoteFloor(remainingIn, clobPrice);
         fillBase = maxBaseAffordable < orderRemBase ? maxBaseAffordable : orderRemBase;
+        if (outCapLeft !== null && fillBase > outCapLeft) fillBase = outCapLeft;
         if (fillBase <= 0n) break;
         fillQuote = quoteForBaseFloor(fillBase, clobPrice);
         if (fillQuote <= 0n) fillQuote = 1n;
@@ -484,6 +489,18 @@ function executeHybridSwap(state, config, {
 
     const q = quoteAmmSwap(pool, inputAsset, sliceIn, config);
     if (q.amountOut <= 0n) break;
+    // If maxOut cap would be exceeded by this AMM slice, binary-search exact input hitting <= outCapLeft
+    if (outCapLeft !== null && q.amountOut > outCapLeft) {
+      let lo = 0n;
+      let hi = sliceIn;
+      while (lo < hi) {
+        const mid = (lo + hi + 1n) / 2n;
+        if (quoteAmmSwap(pool, inputAsset, mid, config).amountOut <= outCapLeft) lo = mid;
+        else hi = mid - 1n;
+      }
+      if (lo <= 0n) break;
+      sliceIn = lo;
+    }
     const applied = applyAmmSwap(working, pair, inputAsset, sliceIn, config);
     remainingIn -= sliceIn;
     totalOut += applied.amountOut;
@@ -584,7 +601,7 @@ function executeHybridOrder(state, config, {
     return { ok: true, filledBase: 0n, filledQuote: 0n, fills: [], restingOrder: resting };
   }
 
-  // First execute crossing portion against CLOB + AMM within limitPriceScaled
+  // First execute crossing portion against CLOB + AMM within limitPriceScaled (capping buy output at baseAmt)
   const maxInput = side === 'sell' ? baseAmt : (baseAmt * price + PRICE_SCALE - 1n) / PRICE_SCALE;
   const exec = executeHybridSwap(state, config, {
     trader: owner,
@@ -592,6 +609,7 @@ function executeHybridOrder(state, config, {
     takerSide: side,
     amountIn: maxInput,
     minOut: 0n,
+    maxOut: side === 'buy' ? baseAmt : null,
     limitPriceScaled: price,
     useBalance: true,
   });

@@ -388,7 +388,6 @@ async function retireStellarMasterKey({
 }
 
 if (require.main === module) {
-  process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
   const clusterPath = process.argv[2] || path.join(__dirname, '..', '..', '.local-cluster', 'cluster.json');
   const chain = (process.argv[3] || 'XRP').toUpperCase();
   const masterSecret = process.env.SUPERDEX_MASTER_SECRET || process.env.SUPERDEX_MASTER_PRIV_HEX;

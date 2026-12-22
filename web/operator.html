@@ -1466,7 +1466,13 @@
           .replace(/&/g, '&amp;')
           .replace(/</g, '&lt;')
           .replace(/>/g, '&gt;')
-          .replace(/"/g, '&quot;');
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+      }
+
+      function safeHttpUrl(u) {
+        var s = String(u || '').trim();
+        return /^https?:\/\//i.test(s) ? s : '#';
       }
 
       function shortHex(v, n) {
@@ -1970,7 +1976,7 @@
               '<div class="rw-panel" style="padding:12px;">' +
                 '<div class="rw-panel-head"><h4 class="rw-panel-title">Validator Networking &amp; Lease</h4></div>' +
                 '<div style="border:1px solid var(--rw-border);border-radius:8px;overflow:hidden;">' +
-                  '<div class="rw-kv-row"><span class="rw-kv-key">Public HTTPS</span><span class="rw-kv-val mono"><a class="rw-link" href="' + esc(nd.webUrl || '#') + '" target="_blank" rel="noopener">' + esc(nd.webUrl || '—') + '</a></span></div>' +
+                  '<div class="rw-kv-row"><span class="rw-kv-key">Public HTTPS</span><span class="rw-kv-val mono"><a class="rw-link" href="' + esc(safeHttpUrl(nd.webUrl)) + '" target="_blank" rel="noopener">' + esc(nd.webUrl || '—') + '</a></span></div>' +
                   '<div class="rw-kv-row"><span class="rw-kv-key">HotPocket WSS</span><span class="rw-kv-val mono">' + esc(nd.wsUrl || '—') + '</span></div>' +
                   '<div class="rw-kv-row"><span class="rw-kv-key">BGP ASN / Country</span><span class="rw-kv-val mono">' + esc((nd.asn || '—') + ' / ' + (nd.country || '--')) + '</span></div>' +
                   '<div class="rw-kv-row"><span class="rw-kv-key">Shutoff Date / Time</span><span class="rw-kv-val mono">' + esc(shutoffStr) + '</span></div>' +

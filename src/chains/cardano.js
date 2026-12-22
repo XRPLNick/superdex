@@ -230,8 +230,12 @@ function decodeCborAt(buf, offset = 0) {
     len = BigInt(buf.readUInt32BE(offset));
     offset += 4;
   } else if (info === 27) {
+    if (offset + 8 > buf.length) throw new Error('Truncated CBOR uint64');
     len = buf.readBigUInt64BE(offset);
     offset += 8;
+    if (len > BigInt(buf.length) && major !== 0 && major !== 1) {
+      throw new Error('CBOR uint64 length exceeds buffer');
+    }
   } else if (info === 31) {
     indef = true;
   } else {
@@ -651,7 +655,16 @@ function parseRawCardanoTx(rawHexOrBuf) {
 
   const feeLovelace = BigInt(bodyMap.get(2n) || 0n);
   const isValid = top.value.length >= 4 && typeof top.value[2] === 'boolean' ? top.value[2] : true;
-  const auxVal = top.value.length >= 4 ? top.value[3] : top.value[2];
+  const auxIdx = top.value.length >= 4 ? 3 : 2;
+  const auxVal = top.value[auxIdx];
+  const expectedAuxHash = bodyMap.get(7n);
+  if (expectedAuxHash && Buffer.isBuffer(expectedAuxHash) && expectedAuxHash.length === 32 && top.items[auxIdx]) {
+    const auxSlice = buf.subarray(top.items[auxIdx].start, top.items[auxIdx].off);
+    const actualAuxHash = blake2b256(auxSlice);
+    if (!actualAuxHash.equals(expectedAuxHash)) {
+      throw new Error('Cardano auxiliary_data_hash mismatch');
+    }
+  }
   const memo = extractCip20MemoFromAux(auxVal);
 
   const witnessSet = top.value[1];

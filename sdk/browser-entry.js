@@ -32,32 +32,32 @@ const aggregator = require('./aggregator-browser');
 const qr = require('./qrcode-svg');
 
 // Expose signSolanaWireTransaction on txCodecs as well for direct compatibility with web/app.js
-const txCodecs = {
+const txCodecs = Object.freeze({
   ...txCodecsBase,
   signSolanaWireTransaction: solana.signSolanaWireTransaction,
-};
+});
 
-module.exports = {
-  amounts,
-  amm,
-  orderbook,
-  matcher,
+module.exports = Object.freeze({
+  amounts: Object.freeze(amounts),
+  amm: Object.freeze(amm),
+  orderbook: Object.freeze(orderbook),
+  matcher: Object.freeze(matcher),
   txCodecs,
-  taproot,
-  solana,
-  algorand,
-  cardano,
-  near,
-  evm,
-  cosmos,
-  suiIota,
-  zcashDash,
-  monero,
-  kaspa,
-  polkadot,
-  proton,
-  canton,
-  client,
-  aggregator,
-  qr,
-};
+  taproot: Object.freeze(taproot),
+  solana: Object.freeze(solana),
+  algorand: Object.freeze(algorand),
+  cardano: Object.freeze(cardano),
+  near: Object.freeze(near),
+  evm: Object.freeze(evm),
+  cosmos: Object.freeze(cosmos),
+  suiIota: Object.freeze(suiIota),
+  zcashDash: Object.freeze(zcashDash),
+  monero: Object.freeze(monero),
+  kaspa: Object.freeze(kaspa),
+  polkadot: Object.freeze(polkadot),
+  proton: Object.freeze(proton),
+  canton: Object.freeze(canton),
+  client: Object.freeze(client),
+  aggregator: Object.freeze(aggregator),
+  qr: Object.freeze(qr),
+});
