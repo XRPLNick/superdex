@@ -1369,6 +1369,12 @@ async function probeNear1ClickLive({ near1ClickBase, inputAsset, outputAsset, am
  * Opt-in browser-native live venue probing across CORS-accessible public APIs.
  * Never throws on unreachable venues; aggregates direct 1-leg & 2..4-hop multi-venue live quotes.
  */
+function resolveEffectiveProtocolFeeBps(outputAsset, protocolFeeBps = 25, { zeroFeeEvrXah = true } = {}) {
+  const out = String(outputAsset || '').trim().toUpperCase();
+  if (zeroFeeEvrXah && (out === 'EVR' || out === 'XAH')) return 0;
+  return Math.max(0, Number(protocolFeeBps ?? 25));
+}
+
 async function quoteLiveMatrix({
   inputAsset,
   outputAsset,
@@ -1378,6 +1384,7 @@ async function quoteLiveMatrix({
   timeoutMs = 4500,
   protocolFeeBps = 20,
   solverSpreadBps = 25,
+  zeroFeeEvrXah = true,
   pivotAssets = DEFAULT_PIVOT_ASSETS,
   allowTwoLeg = true,
   maxHops = null,
@@ -1410,7 +1417,7 @@ async function quoteLiveMatrix({
     krakenBase: String(endpoints.krakenBase || 'https://api.kraken.com').replace(/\/+$/, ''),
   };
 
-  const protoBps = BigInt(protocolFeeBps);
+  const protoBps = BigInt(resolveEffectiveProtocolFeeBps(outAsset, protocolFeeBps, { zeroFeeEvrXah }));
   const spreadBps = BigInt(solverSpreadBps);
   const netIn = (amtIn * (BPS_DENOM - protoBps)) / BPS_DENOM;
   if (netIn <= 0n) return { ok: false, best: null, candidates: [], probedVenues: [] };
@@ -1598,6 +1605,7 @@ module.exports = {
   estimateVenueLegFeeBps,
   computeXahActivationBundle,
   findTopVenuePaths,
+  resolveEffectiveProtocolFeeBps,
   quoteDeterministicMatrix,
   quoteLiveMatrix,
 };

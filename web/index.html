@@ -242,6 +242,79 @@ wss://node-5.superdex.evernode.local:8081</textarea>
             <select id="swap-from-asset" class="sr-only" aria-label="Input asset"></select>
             <select id="swap-to-asset" class="sr-only" aria-label="Output asset"></select>
 
+            <!-- Zero-to-EVR Onboarding & Quick-Buy Panel (Shown when Buying EVR or XAH) -->
+            <div class="evr-boost-panel hidden" id="evr-boost-panel">
+              <div class="evr-boost-head">
+                <span class="evr-boost-badge">0% Protocol Fee · Direct to Xahau L1</span>
+                <button type="button" class="uni-copy-btn" id="btn-toggle-evr-embed" aria-expanded="false">Embed</button>
+              </div>
+              <div class="evr-presets-row" id="evr-presets-row">
+                <button type="button" class="uni-small-pill evr-preset-btn" data-evr-preset="usd:25">$25</button>
+                <button type="button" class="uni-small-pill evr-preset-btn" data-evr-preset="usd:100">$100</button>
+                <button type="button" class="uni-small-pill evr-preset-btn" data-evr-preset="usd:500">$500</button>
+                <button type="button" class="uni-small-pill evr-preset-btn" data-evr-preset="evr:500">500 EVR Host Fuel</button>
+              </div>
+              <div class="evr-inline-dest-row" id="evr-inline-dest-row">
+                <div class="evr-dest-head">
+                  <span class="evr-dest-label">Receiving Xahau Address (r...)</span>
+                  <span class="evr-xah-status-pill hidden" id="evr-xah-status-pill"></span>
+                </div>
+                <input id="evr-inline-dest-input" type="text" class="evr-inline-dest-input mono" placeholder="Paste your r... Xahau address or create one below" autocomplete="off" spellcheck="false" />
+                <div class="evr-wallet-actions">
+                  <button type="button" class="uni-small-pill" id="btn-connect-crossmark">Connect Xahau/XRPL</button>
+                  <button type="button" class="uni-small-pill" id="btn-generate-xah-wallet">Create New Wallet</button>
+                </div>
+              </div>
+              <div class="xah-gen-card hidden" id="xah-generated-wallet-card">
+                <div class="xah-gen-head">
+                  <span class="xah-gen-title">New Xahau Wallet (Browser RAM Only)</span>
+                  <button type="button" class="uni-text-close" id="btn-close-xah-gen" aria-label="Hide generated wallet">Hide</button>
+                </div>
+                <div class="xah-gen-field">
+                  <span class="field-label">Address</span>
+                  <code id="xah-gen-address" class="uni-code-val mono"></code>
+                </div>
+                <div class="xah-gen-field">
+                  <div class="uni-code-head">
+                    <span>Family Seed (Back Up Now — Never Leaves Tab)</span>
+                    <div class="qr-head-actions">
+                      <button type="button" class="uni-copy-btn" id="btn-toggle-xah-seed">Reveal</button>
+                      <button type="button" class="uni-copy-btn" id="btn-copy-xah-seed">Copy Seed</button>
+                      <button type="button" class="uni-copy-btn" id="btn-download-xah-wallet">Download .json</button>
+                    </div>
+                  </div>
+                  <code id="xah-gen-seed" class="uni-code-val mono">•••••••••••••••••••••••••••••</code>
+                </div>
+                <div class="xah-gen-qr-wrap">
+                  <div id="xah-gen-qr-svg" class="qr-svg-frame"></div>
+                  <div class="qr-caption mono">Scan in Xaman (Import Family Seed) — rendered locally in RAM</div>
+                </div>
+                <label class="xah-remit-row" for="chk-xah-seed-saved">
+                  <input id="chk-xah-seed-saved" type="checkbox" class="xah-remit-check" />
+                  <span class="xah-remit-hint" style="margin-top:0;">I have safely backed up my Family Seed and understand SuperDex cannot recover it.</span>
+                </label>
+              </div>
+              <div class="evr-autotwap-banner hidden" id="evr-autotwap-banner">
+                <span id="evr-autotwap-text">Large EVR buy detected — splitting reduces price impact.</span>
+                <button type="button" class="uni-copy-btn" id="btn-apply-evr-twap">Split into 6x TWAP</button>
+              </div>
+              <div class="evr-embed-box hidden" id="evr-embed-box">
+                <div class="uni-code-head">
+                  <span>BUY EVR EMBED WIDGET</span>
+                  <button type="button" class="uni-copy-btn" data-copy-target="evr-embed-snippet">Copy</button>
+                </div>
+                <code id="evr-embed-snippet" class="uni-code-val mono"></code>
+                <div class="uni-code-head" style="margin-top:6px;">
+                  <span>DIRECT DEEP-LINK</span>
+                  <button type="button" class="uni-copy-btn" data-copy-target="evr-embed-deeplink">Copy</button>
+                </div>
+                <code id="evr-embed-deeplink" class="uni-code-val mono"></code>
+              </div>
+              <div class="evr-widget-footer hidden" id="evr-widget-footer">
+                <a href="/" target="_blank" rel="noopener noreferrer">Powered by self-hosted SuperDex</a>
+              </div>
+            </div>
+
             <!-- Morphing Uniswap Limit Price Card ABOVE Sell (exact app.uniswap.org/limit placement) -->
             <div class="morph-wrap" id="wrap-mode-limit">
               <div class="morph-inner">
@@ -295,7 +368,7 @@ wss://node-5.superdex.evernode.local:8081</textarea>
 
                   <button type="button" class="uni-token-pill" id="btn-pick-from" aria-label="Select sell token">
                     <span class="pill-avatar-slot" id="from-avatar-wrap"></span>
-                    <span class="pill-ticker" id="from-sym-label">EVR</span>
+                    <span class="pill-ticker" id="from-sym-label">XRP</span>
                     <svg class="pill-chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
                   </button>
                 </div>
@@ -327,7 +400,7 @@ wss://node-5.superdex.evernode.local:8081</textarea>
 
                   <button type="button" class="uni-token-pill" id="btn-pick-to" aria-label="Select buy token">
                     <span class="pill-avatar-slot" id="to-avatar-wrap"></span>
-                    <span class="pill-ticker" id="to-sym-label">XMR</span>
+                    <span class="pill-ticker" id="to-sym-label">EVR</span>
                     <svg class="pill-chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
                   </button>
                 </div>
@@ -504,6 +577,10 @@ wss://node-5.superdex.evernode.local:8081</textarea>
                 <div id="l1-checkout-qr-panel" class="qr-inline-panel">
                   <div id="l1-checkout-qr-svg" class="qr-svg-frame"></div>
                   <div id="l1-checkout-qr-caption" class="qr-caption mono">Client-side SVG QR · Zero third-party servers</div>
+                </div>
+                <div class="xaman-watch-bar hidden" id="xaman-watch-bar">
+                  <button type="button" class="uni-copy-btn" id="btn-xaman-pay">Pay with Xaman / Watch Ledger</button>
+                  <span id="xaman-watch-status" class="mono xaman-watch-status hidden"></span>
                 </div>
               </div>
               <div class="l1-signer-box">
@@ -1263,6 +1340,7 @@ wss://node-5.superdex.evernode.local:8081</textarea>
                 <h2 class="tok-section-h">About</h2>
                 <p class="tok-about-desc" id="tok-about-desc"></p>
                 <div class="tok-about-links" id="tok-about-links"></div>
+                <div class="evr-flywheel-card hidden" id="tok-evr-flywheel-card"></div>
               </div>
 
               <!-- Lower Tabs: Transactions (Live 1s Ages) & Pools -->

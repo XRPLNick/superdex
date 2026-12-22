@@ -1586,6 +1586,7 @@
     tokVolSold: document.getElementById('tok-vol-sold'),
     tokAboutDesc: document.getElementById('tok-about-desc'),
     tokAboutLinks: document.getElementById('tok-about-links'),
+    tokEvrFlywheelCard: document.getElementById('tok-evr-flywheel-card'),
 
     tokLowerTabs: document.getElementById('tok-lower-tabs'),
     tokTxFilter: document.getElementById('tok-tx-filter'),
@@ -1648,6 +1649,33 @@
     wrapXahRemit: document.getElementById('wrap-xah-remit'),
     chkXahRemit: document.getElementById('chk-xah-remit'),
     xahRemitHint: document.getElementById('xah-remit-hint'),
+    evrBoostPanel: document.getElementById('evr-boost-panel'),
+    btnToggleEvrEmbed: document.getElementById('btn-toggle-evr-embed'),
+    evrPresetsRow: document.getElementById('evr-presets-row'),
+    evrInlineDestRow: document.getElementById('evr-inline-dest-row'),
+    evrInlineDestInput: document.getElementById('evr-inline-dest-input'),
+    evrXahStatusPill: document.getElementById('evr-xah-status-pill'),
+    btnConnectCrossmark: document.getElementById('btn-connect-crossmark'),
+    btnGenerateXahWallet: document.getElementById('btn-generate-xah-wallet'),
+    xahGeneratedWalletCard: document.getElementById('xah-generated-wallet-card'),
+    btnCloseXahGen: document.getElementById('btn-close-xah-gen'),
+    xahGenAddress: document.getElementById('xah-gen-address'),
+    xahGenSeed: document.getElementById('xah-gen-seed'),
+    btnToggleXahSeed: document.getElementById('btn-toggle-xah-seed'),
+    btnCopyXahSeed: document.getElementById('btn-copy-xah-seed'),
+    btnDownloadXahWallet: document.getElementById('btn-download-xah-wallet'),
+    xahGenQrSvg: document.getElementById('xah-gen-qr-svg'),
+    chkXahSeedSaved: document.getElementById('chk-xah-seed-saved'),
+    evrAutotwapBanner: document.getElementById('evr-autotwap-banner'),
+    evrAutotwapText: document.getElementById('evr-autotwap-text'),
+    btnApplyEvrTwap: document.getElementById('btn-apply-evr-twap'),
+    evrEmbedBox: document.getElementById('evr-embed-box'),
+    evrEmbedSnippet: document.getElementById('evr-embed-snippet'),
+    evrEmbedDeeplink: document.getElementById('evr-embed-deeplink'),
+    evrWidgetFooter: document.getElementById('evr-widget-footer'),
+    xamanWatchBar: document.getElementById('xaman-watch-bar'),
+    btnXamanPay: document.getElementById('btn-xaman-pay'),
+    xamanWatchStatus: document.getElementById('xaman-watch-status'),
     liveL1Checkout: document.getElementById('live-l1-checkout'),
     l1CheckoutTitle: document.getElementById('l1-checkout-title'),
     l1CheckoutStatusPill: document.getElementById('l1-checkout-status-pill'),
@@ -2257,6 +2285,7 @@
       (venue.startsWith('evm_dex_aggregator+') && Boolean(ck.solverQuote?.dexQuote && ck.solverQuote?.chainedDestAddr));
     if (mode === 'passthrough_upstream' && !ck.passthroughAllocated && !hasContractExec) return false;
     if (chain === 'SOL' && window.solana && typeof window.solana.connect === 'function') return true;
+    if ((chain === 'XRP' || chain === 'XAH') && getXrplExtensionProvider()) return true;
     if (['ETH', 'AVAX', 'FLR', 'XDC', 'HBAR'].includes(chain) && window.ethereum && typeof window.ethereum.request === 'function') return true;
     if (chain === 'ATOM' && window.keplr && typeof window.keplr.enable === 'function') return true;
     if (chain === 'XLM' && window.freighterApi && typeof window.freighterApi.signTransaction === 'function') return true;
@@ -2304,6 +2333,16 @@
       }
     } else {
       el.btnL1SignBroadcast.disabled = !canSignCheckoutInBrowser(ck);
+      const chain = ck.fromMeta?.chain || '';
+      if ((chain === 'XRP' || chain === 'XAH') && getXrplExtensionProvider() && !loadedLocalSigner) {
+        el.btnL1SignBroadcast.textContent = `Sign with ${getXrplExtensionProvider().name}`;
+      } else if (chain === 'SOL' && window.solana && typeof window.solana.connect === 'function' && !loadedLocalSigner) {
+        el.btnL1SignBroadcast.textContent = 'Sign with Phantom';
+      } else if (['ETH', 'AVAX', 'FLR', 'XDC', 'HBAR'].includes(chain) && window.ethereum && !loadedLocalSigner) {
+        el.btnL1SignBroadcast.textContent = 'Sign with MetaMask';
+      } else {
+        el.btnL1SignBroadcast.textContent = 'Sign in Browser RAM & Broadcast to Mainnet';
+      }
     }
   }
 
@@ -3532,6 +3571,39 @@
     const useRfqMemo = Boolean(quote?.isJitRfq || settlementMode === 'rfq' || activeExecTab === 'rfq');
     const slices = activeExecTab === 'stream' ? Math.max(2, Number(el.swapSlices.value || 6)) : 1;
     const wantActivateXah = Boolean(el.chkXahRemit && el.chkXahRemit.checked && toAsset === 'EVR');
+    const isEvrOrXahBuy = toAsset === 'EVR' || toAsset === 'XAH';
+    if (el.evrBoostPanel) {
+      el.evrBoostPanel.classList.toggle('hidden', !isEvrOrXahBuy && !isEmbedWidget);
+      if (el.evrInlineDestRow) {
+        el.evrInlineDestRow.classList.toggle('hidden', !isEvrOrXahBuy);
+        if (isEvrOrXahBuy && el.evrInlineDestInput && document.activeElement !== el.evrInlineDestInput) {
+          el.evrInlineDestInput.value = el.depositDestAddr.dataset.userEdited ? el.depositDestAddr.value.trim() : '';
+        }
+      }
+      if (el.evrAutotwapBanner) {
+        const rawAmtNum = /^\d+(\.\d+)?$/.test(rawAmtCheck) ? Number(rawAmtCheck) : 0;
+        const usdInVal = rawAmtNum > 0 ? rawAmtNum * Number(getUsdPrice(fromAsset) || 0) : 0;
+        const impactVal = Number(quote?.impactBps ?? quote?.slippageBps ?? 0);
+        const showTwap = toAsset === 'EVR' && activeExecTab !== 'stream' && (usdInVal >= 500 || impactVal >= 150);
+        el.evrAutotwapBanner.classList.toggle('hidden', !showTwap);
+        if (showTwap && el.evrAutotwapText) {
+          el.evrAutotwapText.textContent = impactVal >= 150
+            ? `Estimated ${(impactVal / 100).toFixed(2)}% price impact — split into 6x TWAP for smoother EVR entry.`
+            : `Large ~$${Math.round(usdInVal).toLocaleString()} EVR buy — split into 6x TWAP to reduce slip.`;
+        }
+      }
+      if (el.evrEmbedSnippet || el.evrEmbedDeeplink) {
+        const baseOrigin = (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null')
+          ? window.location.origin
+          : 'https://your-superdex-node';
+        const wUrl = `${baseOrigin}/?widget=buy-evr&from=${encodeURIComponent(fromAsset)}&to=EVR`;
+        const dUrl = `${baseOrigin}/?buy=EVR&from=${encodeURIComponent(fromAsset)}&to=EVR&amount=100`;
+        if (el.evrEmbedSnippet) {
+          el.evrEmbedSnippet.textContent = `<iframe src="${wUrl}" width="440" height="580" style="border:0;border-radius:20px;overflow:hidden;" allow="clipboard-write" title="Buy Evernode (EVR) on SuperDex"></iframe>`;
+        }
+        if (el.evrEmbedDeeplink) el.evrEmbedDeeplink.textContent = dUrl;
+      }
+    }
     if (el.wrapXahRemit) {
       el.wrapXahRemit.classList.toggle('hidden', toAsset !== 'EVR');
       if (toAsset === 'EVR' && el.xahRemitHint) {
@@ -5800,6 +5872,7 @@
     renderTokenTransactions(sym);
     renderTokenPools(sym);
     renderTokenSwapWidget(sym);
+    renderTokenFlywheelCard(sym);
   }
 
   const TOK_METRIC_OPTS = [
@@ -6503,27 +6576,459 @@
       clearInterval(liveRfqPollTimer);
       liveRfqPollTimer = null;
     }
+    stopXamanLedgerWatcher();
+  }
+
+  let isEmbedWidget = false;
+  let generatedXahWallet = null;
+  let xahSeedRevealed = false;
+  let xahProbeTimer = null;
+  let xamanWatchTimer = null;
+  let flywheelCardCache = null;
+
+  function stopXamanLedgerWatcher() {
+    if (xamanWatchTimer) {
+      clearInterval(xamanWatchTimer);
+      xamanWatchTimer = null;
+    }
+  }
+
+  function getXrplExtensionProvider() {
+    if (typeof window === 'undefined') return null;
+    if (window.crossmark && (window.crossmark.methods || window.crossmark.async)) {
+      return { name: 'Crossmark', kind: 'crossmark', api: window.crossmark };
+    }
+    if (window.xrpl && typeof window.xrpl.signAndSubmit === 'function') {
+      return { name: 'Crossmark', kind: 'crossmark-xrpl', api: window.xrpl };
+    }
+    if (window.gemWallet && typeof window.gemWallet.sendPayment === 'function') {
+      return { name: 'GemWallet', kind: 'gemwallet', api: window.gemWallet };
+    }
+    return null;
+  }
+
+  async function connectXrplExtension() {
+    const prov = getXrplExtensionProvider();
+    if (!prov) {
+      showFeedback(el.swapFeedback, 'No Xahau/XRPL browser extension detected. Install Crossmark or GemWallet, or click Create New Wallet.', true);
+      return null;
+    }
+    try {
+      let addr = null;
+      if (prov.kind === 'crossmark') {
+        const res = prov.api.async?.signInAndWait ? await prov.api.async.signInAndWait() : await prov.api.methods?.signInAndWait?.();
+        addr = res?.response?.data?.address || res?.data?.address || null;
+      } else if (prov.kind === 'crossmark-xrpl') {
+        const res = await prov.api.signIn?.();
+        addr = res?.address || res?.response?.data?.address || null;
+      } else if (prov.kind === 'gemwallet') {
+        const res = await prov.api.getAddress?.();
+        addr = res?.result?.address || res?.address || null;
+      }
+      if (!addr || !/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(addr)) {
+        throw new Error(`${prov.name} did not return a valid r... address`);
+      }
+      if (el.evrInlineDestInput) el.evrInlineDestInput.value = addr;
+      el.depositDestAddr.value = addr;
+      el.depositDestAddr.dataset.userEdited = '1';
+      el.depositDestAddr.dataset.chain = 'XAH';
+      showToast(`Connected ${prov.name}: ${shortenAddr(addr, 6, 4)}`);
+      autoDetectXahauRecipientStatus(addr);
+      renderSwapPanel();
+      return addr;
+    } catch (err) {
+      showFeedback(el.swapFeedback, `${prov.name} connection cancelled: ${err?.message || err}`, true);
+      return null;
+    }
+  }
+
+  async function signAndBroadcastViaXrplExtension({ chain, destination, amountObj, memo = '', isNumericTag = false }) {
+    const prov = getXrplExtensionProvider();
+    if (!prov) throw new Error('No Xahau/XRPL browser extension connected');
+    const tx = {
+      TransactionType: 'Payment',
+      Destination: destination,
+      Amount: amountObj,
+      ...(chain === 'XAH' ? { NetworkID: 21337 } : {}),
+      ...(isNumericTag && /^\d+$/.test(String(memo || '').trim())
+        ? { DestinationTag: Number(memo) }
+        : (memo ? { Memos: [{ Memo: { MemoData: Array.from(new TextEncoder().encode(memo)).map((b) => b.toString(16).padStart(2, '0')).join('').toUpperCase() } }] } : {})),
+    };
+    if (prov.kind === 'crossmark') {
+      const fn = prov.api.async?.signAndSubmitAndWait || prov.api.methods?.signAndSubmitAndWait;
+      if (typeof fn !== 'function') throw new Error('Crossmark extension missing signAndSubmitAndWait');
+      const res = await fn(tx);
+      const hash = res?.response?.data?.resp?.result?.hash || res?.response?.data?.hash || res?.data?.hash || null;
+      if (!hash) throw new Error('Crossmark did not return a transaction hash');
+      return { ok: true, txid: String(hash).toUpperCase(), wallet: 'Crossmark' };
+    }
+    if (prov.kind === 'crossmark-xrpl') {
+      const res = await prov.api.signAndSubmit(tx);
+      const hash = res?.result?.hash || res?.hash || null;
+      if (!hash) throw new Error('Crossmark did not return a transaction hash');
+      return { ok: true, txid: String(hash).toUpperCase(), wallet: 'Crossmark' };
+    }
+    if (prov.kind === 'gemwallet') {
+      const res = await prov.api.sendPayment({
+        amount: amountObj,
+        destination,
+        ...(isNumericTag && /^\d+$/.test(String(memo || '').trim()) ? { destinationTag: Number(memo) } : {}),
+        ...(memo && !isNumericTag ? { memos: [{ memo: { memoData: Array.from(new TextEncoder().encode(memo)).map((b) => b.toString(16).padStart(2, '0')).join('').toUpperCase() } }] } : {}),
+      });
+      const hash = res?.result?.hash || res?.hash || null;
+      if (!hash) throw new Error('GemWallet did not return a transaction hash');
+      return { ok: true, txid: String(hash).toUpperCase(), wallet: 'GemWallet' };
+    }
+    throw new Error('Unsupported XRPL/Xahau extension');
+  }
+
+  async function signAndBroadcastViaBrowserExtension({ chain, asset, toAddr, amountAtomic, memo = '' }) {
+    const c = String(chain || '').trim().toUpperCase();
+    const sym = String(asset || c).trim().toUpperCase();
+    const meta = client.SUPERDEX_COMPLIANT_CATALOG[sym] || { chain: c, decimals: decOf(sym) };
+    const amtBig = BigInt(amountAtomic);
+
+    if (c === 'SOL' && typeof window !== 'undefined' && window.solana && typeof window.solana.connect === 'function') {
+      const conn = await window.solana.connect();
+      const sender = conn?.publicKey?.toString() || window.solana.publicKey?.toString();
+      if (!sender) throw new Error('Phantom did not return a Solana public key');
+      const tp = await (await fetch(`/api/l1/tx-params?chain=SOL&address=${encodeURIComponent(sender)}`, { cache: 'no-store' })).json();
+      if (!tp.ok || !tp.recentBlockhash) throw new Error(tp.error || 'Failed to fetch Solana blockhash');
+      const msgBytes = meta.mint
+        ? solana.buildSolanaSplTransferMessage({
+            fromOwnerPub32: solana.decodeSolanaBase58(sender),
+            toOwnerPub32: solana.decodeSolanaBase58(toAddr),
+            mintPub32: solana.decodeSolanaBase58(meta.mint),
+            amountAtomic: amtBig,
+            decimals: decOf(sym),
+            recentBlockhash: tp.recentBlockhash,
+            memoText: memo || '',
+          })
+        : solana.buildSolanaSolTransferMessage({
+            fromPub32: solana.decodeSolanaBase58(sender),
+            toPub32: solana.decodeSolanaBase58(toAddr),
+            lamports: amtBig,
+            recentBlockhash: tp.recentBlockhash,
+            memoText: memo || '',
+          });
+      const msgArr = msgBytes instanceof Uint8Array ? msgBytes : new Uint8Array(msgBytes);
+      const wire = new Uint8Array(1 + 64 + msgArr.length);
+      wire[0] = 1;
+      wire.set(msgArr, 65);
+      if (typeof window.solana.signAndSendTransaction !== 'function') {
+        throw new Error('Connected Solana wallet does not support signAndSendTransaction');
+      }
+      const sent = await window.solana.signAndSendTransaction({ serialize: () => wire, message: msgArr });
+      const sig = typeof sent === 'string' ? sent : sent?.signature;
+      if (!sig) throw new Error('Phantom did not return a transaction signature');
+      return { ok: true, txid: String(sig), wallet: 'Phantom', sender };
+    }
+
+    if (['ETH', 'AVAX', 'FLR', 'XDC', 'HBAR'].includes(c) && typeof window !== 'undefined' && window.ethereum && typeof window.ethereum.request === 'function') {
+      const accts = await window.ethereum.request({ method: 'eth_requestAccounts' });
+      const sender = Array.isArray(accts) ? accts[0] : null;
+      if (!sender) throw new Error('MetaMask did not return an EVM account');
+      const targetChainId = Number(evm?.EVM_CHAIN_IDS?.[c] || 1);
+      const chainHex = '0x' + targetChainId.toString(16);
+      try {
+        await window.ethereum.request({
+          method: 'wallet_switchEthereumChain',
+          params: [{ chainId: chainHex }],
+        });
+      } catch {
+        // user may already be on chain or wallet handles switch internally
+      }
+      const normTo = String(toAddr || '').replace(/^xdc/i, '0x');
+      const txParam = meta.tokenContract
+        ? {
+            from: sender,
+            to: meta.tokenContract,
+            value: '0x0',
+            data: '0xa9059cbb'
+              + normTo.replace(/^0x/i, '').toLowerCase().padStart(64, '0')
+              + amtBig.toString(16).padStart(64, '0'),
+          }
+        : {
+            from: sender,
+            to: normTo,
+            value: '0x' + amtBig.toString(16),
+          };
+      const txHash = await window.ethereum.request({
+        method: 'eth_sendTransaction',
+        params: [txParam],
+      });
+      if (!txHash) throw new Error('MetaMask did not return a transaction hash');
+      return { ok: true, txid: String(txHash), wallet: 'MetaMask', sender };
+    }
+
+    throw new Error(`No supported browser extension wallet for ${c}`);
+  }
+
+  function createClientXahauWallet() {
+    if (!txCodecs?.encodeXrplEd25519Seed || !txCodecs?.deriveXrplKeypairFromSecret) {
+      throw new Error('Xahau wallet generator unavailable in bundle');
+    }
+    const entropy = new Uint8Array(16);
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      crypto.getRandomValues(entropy);
+    } else {
+      throw new Error('Browser CSPRNG (crypto.getRandomValues) unavailable');
+    }
+    const seed = txCodecs.encodeXrplEd25519Seed(entropy);
+    const kp = txCodecs.deriveXrplKeypairFromSecret(seed);
+    generatedXahWallet = {
+      address: kp.account || kp.address,
+      seed,
+      publicKeyHex: kp.signingPubKeyHex || kp.publicKeyHex || kp.pubKeyHex || null,
+      createdAt: new Date().toISOString(),
+    };
+    xahSeedRevealed = false;
+    if (el.xahGenAddress) el.xahGenAddress.textContent = generatedXahWallet.address;
+    if (el.xahGenSeed) el.xahGenSeed.textContent = '•••••••••••••••••••••••••••••';
+    if (el.btnToggleXahSeed) el.btnToggleXahSeed.textContent = 'Reveal';
+    if (el.chkXahSeedSaved) el.chkXahSeedSaved.checked = false;
+    if (el.xahGenQrSvg && qr?.renderQrSvg) {
+      el.xahGenQrSvg.innerHTML = qr.renderQrSvg(seed, { size: 156, margin: 2, label: 'Xahau Family Seed QR for Xaman import' });
+    }
+    if (el.xahGeneratedWalletCard) el.xahGeneratedWalletCard.classList.remove('hidden');
+    if (el.evrInlineDestInput) el.evrInlineDestInput.value = generatedXahWallet.address;
+    el.depositDestAddr.value = generatedXahWallet.address;
+    el.depositDestAddr.dataset.userEdited = '1';
+    el.depositDestAddr.dataset.chain = 'XAH';
+    if (el.chkXahRemit) el.chkXahRemit.checked = true;
+    if (el.evrXahStatusPill) {
+      el.evrXahStatusPill.classList.remove('hidden', 'is-ready');
+      el.evrXahStatusPill.classList.add('is-activate');
+      el.evrXahStatusPill.textContent = 'New · Auto-Activate via Remit';
+    }
+    renderSwapPanel();
+    showToast(`Generated Xahau wallet ${shortenAddr(generatedXahWallet.address, 6, 4)} — back up your Family Seed!`);
+    return generatedXahWallet;
+  }
+
+  function autoDetectXahauRecipientStatus(addr) {
+    if (xahProbeTimer) clearTimeout(xahProbeTimer);
+    if (!/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(addr || '')) {
+      if (el.evrXahStatusPill) el.evrXahStatusPill.classList.add('hidden');
+      return;
+    }
+    xahProbeTimer = setTimeout(() => { probeXahauDestAccount(addr); }, 450);
+  }
+
+  async function renderTokenFlywheelCard(sym) {
+    const card = el.tokEvrFlywheelCard;
+    if (!card) return;
+    if (sym !== 'EVR' && sym !== 'XAH') {
+      card.classList.add('hidden');
+      return;
+    }
+    card.classList.remove('hidden');
+    if (!flywheelCardCache || Date.now() - flywheelCardCache.ts > 20_000) {
+      try {
+        const r = await fetch('/api/evr-flywheel', { cache: 'no-store' });
+        if (r.ok) {
+          const d = await r.json();
+          if (d?.ok) flywheelCardCache = { ts: Date.now(), data: d };
+        }
+      } catch {
+        // graceful offline fallback below
+      }
+    }
+    const d = flywheelCardCache?.data;
+    const bft = d?.bftStats || {};
+    const dm = d?.daemonStats || {};
+    const evrVol = Number(BigInt(bft.totalEvrVolumeOutAtomic || '0')) / 1e6;
+    const xahLocked = Number(BigInt(bft.totalXahLockedReserveDrops || '0')) / 1e6;
+    const boughtBack = Number(BigInt(bft.totalFeesConvertedToEvrAtomic || '0')) / 1e6;
+    const promoCount = Number(bft.zeroFeePromoSwapsCount || 0) + Number(dm.quotesServedForEvr || 0) + Number(dm.quotesServedForXah || 0);
+    card.innerHTML = `
+      <div class="evr-flywheel-title">
+        <span>EVR &amp; XAH Flywheel Impact</span>
+        <span class="evr-boost-badge">0% Protocol Fee</span>
+      </div>
+      <div class="evr-flywheel-grid tabular">
+        <div class="evr-flywheel-stat">
+          <span class="evr-flywheel-stat-label">EVR Settled</span>
+          <span class="evr-flywheel-stat-val">${evrVol.toLocaleString(undefined, { maximumFractionDigits: 2 })} EVR</span>
+        </div>
+        <div class="evr-flywheel-stat">
+          <span class="evr-flywheel-stat-label">XAH Reserve Locked</span>
+          <span class="evr-flywheel-stat-val">${xahLocked.toLocaleString(undefined, { maximumFractionDigits: 2 })} XAH</span>
+        </div>
+        <div class="evr-flywheel-stat">
+          <span class="evr-flywheel-stat-label">Fee Buybacks to EVR</span>
+          <span class="evr-flywheel-stat-val">${boughtBack.toLocaleString(undefined, { maximumFractionDigits: 2 })} EVR</span>
+        </div>
+        <div class="evr-flywheel-stat">
+          <span class="evr-flywheel-stat-label">0%-Fee Quotes/Swaps</span>
+          <span class="evr-flywheel-stat-val">${promoCount.toLocaleString()}</span>
+        </div>
+      </div>
+    `;
+  }
+
+  function startXamanLedgerWatcher(ck) {
+    stopXamanLedgerWatcher();
+    if (!ck || !ck.depositAddr || (ck.fromMeta?.chain !== 'XRP' && ck.fromMeta?.chain !== 'XAH')) return;
+    const chain = ck.fromMeta.chain;
+    const asset = ck.quote.fromAsset;
+    const minAmountAtomic = ck.quote.amtIn.toString();
+    const memo = ck.memo || '';
+    if (el.xamanWatchStatus) {
+      el.xamanWatchStatus.classList.remove('hidden');
+      el.xamanWatchStatus.textContent = `Watching ${chain} ledger for payment...`;
+    }
+    const deadline = Date.now() + 180_000;
+    const tick = async () => {
+      if (Date.now() > deadline || activeLiveCheckout !== ck) {
+        stopXamanLedgerWatcher();
+        if (el.xamanWatchStatus && Date.now() > deadline) {
+          el.xamanWatchStatus.textContent = 'Watcher timed out — click Watch Ledger to resume.';
+        }
+        return;
+      }
+      try {
+        const qs = new URLSearchParams({ chain, destination: ck.depositAddr, asset, minAmountAtomic });
+        if (memo) qs.set('memo', memo);
+        const r = await fetch(`/api/l1/detect-inbound-tx?${qs.toString()}`, { cache: 'no-store' });
+        if (!r.ok) return;
+        const d = await r.json();
+        if (d?.ok && d.found && d.txHash) {
+          stopXamanLedgerWatcher();
+          if (el.xamanWatchStatus) {
+            el.xamanWatchStatus.textContent = `Payment detected! ${shortenAddr(d.txHash, 8, 6)}`;
+          }
+          el.l1CheckoutStatusPill.textContent = `Payment Validated #${d.ledgerIndex || 'ok'}`;
+          el.l1CheckoutReceipt.classList.remove('hidden');
+          el.l1CheckoutReceipt.textContent = [
+            `Status    : Inbound ${chain} Payment Detected on Ledger`,
+            `TX Hash   : ${d.txHash}`,
+            `Sender    : ${d.sender || 'unknown'}`,
+            `Delivered : ${d.deliveredAtomic} atomic (${asset})`,
+            `Ledger    : #${d.ledgerIndex || 'validated'}`,
+          ].join('\n');
+          showToast(`${chain} payment detected on-ledger: ${d.txHash.slice(0, 12)}...`);
+          if (ck.executionMode === 'passthrough_upstream') {
+            startLivePassthroughPolling(ck, d.txHash);
+          } else {
+            startLiveRfqPolling(ck, d.txHash);
+          }
+        }
+      } catch {
+        // retry next interval
+      }
+    };
+    tick();
+    xamanWatchTimer = setInterval(tick, 3500);
+  }
+
+  function applyUrlDeepLinkParams() {
+    if (typeof window === 'undefined' || !window.location?.search) return;
+    const params = new URLSearchParams(window.location.search);
+    const widgetParam = String(params.get('widget') || '').trim().toLowerCase();
+    const embedParam = String(params.get('embed') || '').trim().toLowerCase();
+    isEmbedWidget = widgetParam === 'buy-evr' || widgetParam === 'evr' || embedParam === '1' || embedParam === 'true';
+    document.body.classList.toggle('is-embed-widget', isEmbedWidget);
+
+    const rawBuy = String(params.get('buy') || '').trim().toUpperCase();
+    const rawFrom = String(params.get('from') || '').trim().toUpperCase();
+    const rawTo = String(params.get('to') || (rawBuy || '')).trim().toUpperCase();
+    const rawAmt = String(params.get('amount') || '').trim();
+    const rawDest = String(params.get('dest') || '').trim();
+
+    if (rawFrom && client.SUPERDEX_COMPLIANT_CATALOG[rawFrom]) {
+      el.swapFromAsset.value = rawFrom;
+    }
+    if (rawTo && client.SUPERDEX_COMPLIANT_CATALOG[rawTo]) {
+      el.swapToAsset.value = rawTo;
+    }
+    if (el.swapFromAsset.value === el.swapToAsset.value) {
+      el.swapFromAsset.value = el.swapToAsset.value === 'XRP' ? 'SOL' : 'XRP';
+    }
+    if (rawAmt && /^\d+(?:\.\d+)?$/.test(rawAmt)) {
+      el.swapAmountIn.value = rawAmt;
+    }
+    if (rawDest) {
+      el.depositDestAddr.value = rawDest;
+      el.depositDestAddr.dataset.userEdited = '1';
+      const toMeta = client.SUPERDEX_COMPLIANT_CATALOG[el.swapToAsset.value];
+      if (toMeta) el.depositDestAddr.dataset.chain = toMeta.chain;
+      if (el.evrInlineDestInput && (el.swapToAsset.value === 'EVR' || el.swapToAsset.value === 'XAH')) {
+        el.evrInlineDestInput.value = rawDest;
+        autoDetectXahauRecipientStatus(rawDest);
+      }
+    }
+    if (isEmbedWidget && el.evrWidgetFooter) {
+      el.evrWidgetFooter.classList.remove('hidden');
+    }
   }
 
   async function probeXahauDestAccount(addr) {
     if (!el.xahRemitHint || el.swapToAsset.value !== 'EVR') return;
     if (!/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(addr || '')) return;
-    if (currentMode !== 'live') return;
     try {
-      const r = await fetch(`/api/l1/xahau-account?address=${encodeURIComponent(addr)}`, { cache: 'no-store' });
-      if (!r.ok) return;
-      const d = await r.json();
-      if (!d.ok) return;
+      let d = null;
+      const r = await fetch(`/api/l1/xahau-account?address=${encodeURIComponent(addr)}`, { cache: 'no-store' }).catch(() => null);
+      if (r && r.ok) {
+        d = await r.json().catch(() => null);
+      } else {
+        // Direct public Xahau JSON-RPC fallback for standalone/sandbox usage
+        const infoResp = await fetch('https://xahau.network', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ method: 'account_info', params: [{ account: addr, ledger_index: 'validated' }] }),
+        }).catch(() => null);
+        if (infoResp && infoResp.ok) {
+          const j = await infoResp.json().catch(() => null);
+          const res = j?.result;
+          if (res?.status === 'error' || !res?.account_data) {
+            d = { ok: true, exists: false, balanceXah: '0', hasEvrTrustline: false, evrBalance: '0' };
+          } else {
+            const linesResp = await fetch('https://xahau.network', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ method: 'account_lines', params: [{ account: addr, peer: 'rEvernodee8dJLaFsujS6q1EiXvZYmHXr8', ledger_index: 'validated' }] }),
+            }).catch(() => null);
+            const lj = linesResp && linesResp.ok ? await linesResp.json().catch(() => null) : null;
+            const evrLine = (lj?.result?.lines || []).find((l) => String(l.currency || '').toUpperCase() === 'EVR');
+            d = {
+              ok: true,
+              exists: true,
+              balanceXah: (Number(BigInt(res.account_data.Balance || '0')) / 1e6).toFixed(6),
+              hasEvrTrustline: Boolean(evrLine),
+              evrBalance: evrLine ? String(evrLine.balance || '0') : '0',
+            };
+          }
+        }
+      }
+      if (!d || !d.ok) return;
       el.xahRemitHint.dataset.liveChecked = addr;
       if (!d.exists) {
         if (el.chkXahRemit) el.chkXahRemit.checked = true;
         el.xahRemitHint.textContent = `Brand-new 0 XAH account detected (${shortenAddr(addr, 6, 4)}) — XLS-55d Remit auto-enabled to activate account + EVR trustline in 1 tx.`;
+        if (el.evrXahStatusPill) {
+          el.evrXahStatusPill.classList.remove('hidden', 'is-ready');
+          el.evrXahStatusPill.classList.add('is-activate');
+          el.evrXahStatusPill.textContent = 'New · Auto-Activate';
+        }
       } else if (!d.hasEvrTrustline) {
         if (el.chkXahRemit) el.chkXahRemit.checked = true;
         el.xahRemitHint.textContent = `Active Xahau account (${d.balanceXah} XAH, no EVR trustline) — XLS-55d Remit will auto-create your EVR trustline + deliver EVR.`;
+        if (el.evrXahStatusPill) {
+          el.evrXahStatusPill.classList.remove('hidden', 'is-ready');
+          el.evrXahStatusPill.classList.add('is-activate');
+          el.evrXahStatusPill.textContent = 'No EVR Line · Remit Auto-On';
+        }
       } else {
-        el.xahRemitHint.textContent = `Active Xahau account (${d.balanceXah} XAH, ${d.evrBalance} EVR) — XLS-55d Remit bundles XAH + EVR atomically in 1 tx.`;
+        if (el.chkXahRemit) el.chkXahRemit.checked = false;
+        el.xahRemitHint.textContent = `Active Xahau account (${d.balanceXah} XAH, ${d.evrBalance} EVR) — ready for direct EVR delivery.`;
+        if (el.evrXahStatusPill) {
+          el.evrXahStatusPill.classList.remove('hidden', 'is-activate');
+          el.evrXahStatusPill.classList.add('is-ready');
+          el.evrXahStatusPill.textContent = 'EVR Ready';
+        }
       }
+      renderSwapPanel();
     } catch {
       // ignore offline probe failure
     }
@@ -7566,6 +8071,12 @@
       showFeedback(el.swapFeedback, `Enter your real ${toMeta.chain} receiving address in Recipient L1 address before broadcasting on Mainnet.`, true);
       return;
     }
+    if (generatedXahWallet && destAddr === generatedXahWallet.address && el.chkXahSeedSaved && !el.chkXahSeedSaved.checked) {
+      if (el.xahGeneratedWalletCard) el.xahGeneratedWalletCard.classList.remove('hidden');
+      el.chkXahSeedSaved.focus();
+      showFeedback(el.swapFeedback, 'Back up your newly generated Xahau Family Seed and check the confirmation box before swapping.', true);
+      return;
+    }
     const wantActivateXah = Boolean(el.chkXahRemit && el.chkXahRemit.checked && quote.toAsset === 'EVR');
     const quoteCheck = quote.isExecutableSolverQuote && quote.solverQuote
       ? verifySolverQuoteInRam(quote.solverQuote, {
@@ -7603,6 +8114,8 @@
     el.l1CheckoutReceipt.textContent = '';
     if (el.l1CheckoutRefundBox) el.l1CheckoutRefundBox.classList.add('hidden');
     if (el.l1CheckoutQrBox) el.l1CheckoutQrBox.classList.remove('hidden');
+    if (el.xamanWatchBar) el.xamanWatchBar.classList.toggle('hidden', fromMeta.chain !== 'XRP' && fromMeta.chain !== 'XAH');
+    if (el.xamanWatchStatus) { el.xamanWatchStatus.classList.add('hidden'); el.xamanWatchStatus.textContent = ''; }
     if (el.l1CheckoutMemoLabel) el.l1CheckoutMemoLabel.textContent = 'SDEX1 MEMO';
     const modeTag = executionMode === 'native_l1_dex'
       ? ' (Atomic L1 DEX)'
@@ -7652,7 +8165,12 @@
 
     // Branch B: 0-Float Direct Cross-Chain Pass-Through (1-Hop OR Single-Tx Chained Multi-Hop)
     if (executionMode === 'passthrough_upstream') {
-      const autoRefund = signerAddressForChain(loadedLocalSigner, fromMeta.chain) || '';
+      let autoRefund = signerAddressForChain(loadedLocalSigner, fromMeta.chain) || '';
+      if (!autoRefund && fromMeta.chain === 'SOL' && window.solana?.publicKey?.toString) {
+        autoRefund = window.solana.publicKey.toString();
+      } else if (!autoRefund && ['ETH', 'AVAX', 'FLR', 'XDC', 'HBAR'].includes(fromMeta.chain) && window.ethereum?.selectedAddress) {
+        autoRefund = String(window.ethereum.selectedAddress);
+      }
       const firstLegVenue = Array.isArray(quote.solverQuote.legs) && quote.solverQuote.legs[0]?.venue
         ? quote.solverQuote.legs[0].venue
         : quote.solverQuote.venue;
@@ -9144,14 +9662,6 @@
       if (ck.fromMeta.chain === 'XAH' || ck.fromMeta.chain === 'XRP') {
         const isXah = ck.fromMeta.chain === 'XAH';
         const w = isXah ? loadedLocalSigner?.xah : (loadedLocalSigner?.xrp || loadedLocalSigner?.XRP);
-        if (!w?.address || !w?.seed) {
-          throw new Error(`Loaded signer JSON missing ${isXah ? 'xah' : 'xrp'}.address / seed`);
-        }
-        const acctEndpoint = isXah ? '/api/l1/xahau-account' : '/api/l1/xrpl-account';
-        const bcEndpoint = isXah ? '/api/l1/xahau-broadcast' : '/api/l1/xrpl-broadcast';
-        const accRes = await fetch(`${acctEndpoint}?address=${encodeURIComponent(w.address)}`, { cache: 'no-store' });
-        const acc = await accRes.json();
-        if (!acc.ok || !acc.exists) throw new Error(`${ck.fromMeta.chain} sender ${w.address} not funded`);
         const amountObj = ck.fromMeta.issuer
           ? {
               currency: encodeXrplCurrencyCodeBrowser(ck.fromMeta.onChainCode || ck.quote.fromAsset),
@@ -9160,6 +9670,35 @@
             }
           : ck.quote.amtIn.toString();
         const isNumericTag = execMode === 'passthrough_upstream' && /^\d+$/.test(String(ck.memo || '').trim());
+        if ((!w?.address || !w?.seed) && getXrplExtensionProvider()) {
+          el.l1CheckoutStatusPill.textContent = `Approve in ${getXrplExtensionProvider().name}...`;
+          const extRes = await signAndBroadcastViaXrplExtension({
+            chain: ck.fromMeta.chain,
+            destination: ck.depositAddr,
+            amountObj,
+            memo: ck.memo,
+            isNumericTag,
+          });
+          el.l1CheckoutStatusPill.textContent = `Sent via ${extRes.wallet}`;
+          el.l1CheckoutReceipt.textContent = [
+            `Wallet    : ${extRes.wallet}`,
+            `Pair      : ${ck.quote.fromAsset} -> ${ck.quote.toAsset}`,
+            `TX Hash   : ${extRes.txid}`,
+            `Dest      : ${ck.depositAddr}`,
+          ].join('\n');
+          showToast(`${ck.fromMeta.chain} payment broadcast via ${extRes.wallet}: ${extRes.txid.slice(0, 12)}...`);
+          if (execMode === 'passthrough_upstream') startLivePassthroughPolling(ck, extRes.txid);
+          else startLiveRfqPolling(ck, extRes.txid);
+          return;
+        }
+        if (!w?.address || !w?.seed) {
+          throw new Error(`Loaded signer JSON missing ${isXah ? 'xah' : 'xrp'}.address / seed (or connect Crossmark/GemWallet)`);
+        }
+        const acctEndpoint = isXah ? '/api/l1/xahau-account' : '/api/l1/xrpl-account';
+        const bcEndpoint = isXah ? '/api/l1/xahau-broadcast' : '/api/l1/xrpl-broadcast';
+        const accRes = await fetch(`${acctEndpoint}?address=${encodeURIComponent(w.address)}`, { cache: 'no-store' });
+        const acc = await accRes.json();
+        if (!acc.ok || !acc.exists) throw new Error(`${ck.fromMeta.chain} sender ${w.address} not funded`);
         const txFields = txCodecs.buildXrplPayment({
           account: w.address,
           destination: ck.depositAddr,
@@ -9250,6 +9789,40 @@
 
       // C. Universal Non-Custodial L1 Origin Transfer for ALL remaining 25 chains (BTC, LTC, DOGE, ZEC, DASH, SOL, ADA, NIGHT, ALGO, NEAR, ATOM, SUI, IOTA, KAS, DOT, ETH, AVAX, FLR, XDC, HBAR, VET, XLM, XPR, CC)
       const originWallet = getSignerWalletForChain(ck.fromMeta.chain);
+      if (!originWallet && (
+        (ck.fromMeta.chain === 'SOL' && window.solana && typeof window.solana.connect === 'function') ||
+        (['ETH', 'AVAX', 'FLR', 'XDC', 'HBAR'].includes(ck.fromMeta.chain) && window.ethereum && typeof window.ethereum.request === 'function')
+      )) {
+        el.l1CheckoutStatusPill.textContent = `Approve in ${ck.fromMeta.chain === 'SOL' ? 'Phantom' : 'MetaMask'}...`;
+        const extSent = await signAndBroadcastViaBrowserExtension({
+          chain: ck.fromMeta.chain,
+          asset: ck.quote.fromAsset,
+          toAddr: ck.depositAddr,
+          amountAtomic: ck.quote.amtIn,
+          memo: ck.memo || '',
+        });
+        el.l1CheckoutStatusPill.textContent = `Sent via ${extSent.wallet}`;
+        el.l1CheckoutReceipt.textContent = [
+          `Wallet    : ${extSent.wallet} (${extSent.sender})`,
+          `Pair      : ${ck.quote.fromAsset} -> ${ck.quote.toAsset}`,
+          `TX Hash   : ${extSent.txid}`,
+          `Dest      : ${ck.depositAddr}`,
+        ].join('\n');
+        showToast(`${ck.fromMeta.chain} payment broadcast via ${extSent.wallet}: ${String(extSent.txid).slice(0, 12)}...`);
+        if (execMode === 'passthrough_upstream') {
+          if (ck.solverQuote?.venue === 'near_intents_1click') {
+            await fetch('/api/federation/passthrough-notify', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ venue: 'near_intents_1click', txHash: extSent.txid, depositAddress: ck.depositAddr }),
+            }).catch(() => {});
+          }
+          startLivePassthroughPolling(ck, extSent.txid);
+        } else {
+          startLiveRfqPolling(ck, extSent.txid);
+        }
+        return;
+      }
       if (!originWallet) {
         throw new Error(`Load local signer JSON with ${ck.fromMeta.chain.toLowerCase()} credentials or scan Wallet URI to deposit ${ck.quote.fromAsset}`);
       }
@@ -9538,8 +10111,8 @@
       .join('');
     el.swapFromAsset.innerHTML = assetOptions;
     el.swapToAsset.innerHTML = assetOptions;
-    el.swapFromAsset.value = 'EVR';
-    el.swapToAsset.value = 'XMR';
+    el.swapFromAsset.value = 'XRP';
+    el.swapToAsset.value = 'EVR';
 
     el.bookPairSelect.innerHTML = SANDBOX_CONFIG.pairs
       .map((p) => {
@@ -9780,6 +10353,111 @@
 
     if (el.chkXahRemit) {
       el.chkXahRemit.addEventListener('change', () => renderSwapPanel());
+    }
+    if (el.btnToggleEvrEmbed && el.evrEmbedBox) {
+      el.btnToggleEvrEmbed.addEventListener('click', () => {
+        const opening = el.evrEmbedBox.classList.contains('hidden');
+        el.evrEmbedBox.classList.toggle('hidden', !opening);
+        el.btnToggleEvrEmbed.setAttribute('aria-expanded', opening ? 'true' : 'false');
+      });
+    }
+    if (el.evrPresetsRow) {
+      el.evrPresetsRow.addEventListener('click', (evt) => {
+        const btn = evt.target.closest('[data-evr-preset]');
+        if (!btn) return;
+        const spec = String(btn.dataset.evrPreset || '');
+        const fromAsset = el.swapFromAsset.value;
+        const fromPx = Number(getUsdPrice(fromAsset) || 0);
+        const evrPx = Number(getUsdPrice('EVR') || 0.14);
+        let targetUsd = 0;
+        if (spec.startsWith('usd:')) targetUsd = Number(spec.slice(4));
+        else if (spec.startsWith('evr:')) targetUsd = Number(spec.slice(4)) * (evrPx > 0 ? evrPx : 0.14);
+        if (targetUsd > 0 && fromPx > 0) {
+          const rawQty = targetUsd / fromPx;
+          el.swapAmountIn.value = rawQty >= 100 ? rawQty.toFixed(2) : (rawQty >= 1 ? rawQty.toFixed(4) : rawQty.toFixed(6));
+        } else if (targetUsd > 0) {
+          el.swapAmountIn.value = '100';
+        }
+        for (const b of el.evrPresetsRow.querySelectorAll('.evr-preset-btn')) b.classList.remove('active');
+        btn.classList.add('active');
+        renderSwapPanel();
+      });
+    }
+    if (el.evrInlineDestInput) {
+      el.evrInlineDestInput.addEventListener('input', () => {
+        const val = el.evrInlineDestInput.value.trim();
+        el.depositDestAddr.value = val;
+        el.depositDestAddr.dataset.userEdited = val ? '1' : '';
+        el.depositDestAddr.dataset.chain = 'XAH';
+        autoDetectXahauRecipientStatus(val);
+        renderSwapPanel();
+      });
+    }
+    if (el.btnConnectCrossmark) {
+      el.btnConnectCrossmark.addEventListener('click', () => { connectXrplExtension(); });
+    }
+    if (el.btnGenerateXahWallet) {
+      el.btnGenerateXahWallet.addEventListener('click', () => {
+        try {
+          createClientXahauWallet();
+        } catch (err) {
+          showFeedback(el.swapFeedback, err?.message || 'Failed to generate Xahau wallet', true);
+        }
+      });
+    }
+    if (el.btnCloseXahGen && el.xahGeneratedWalletCard) {
+      el.btnCloseXahGen.addEventListener('click', () => {
+        el.xahGeneratedWalletCard.classList.add('hidden');
+      });
+    }
+    if (el.btnToggleXahSeed && el.xahGenSeed) {
+      el.btnToggleXahSeed.addEventListener('click', () => {
+        if (!generatedXahWallet) return;
+        xahSeedRevealed = !xahSeedRevealed;
+        el.xahGenSeed.textContent = xahSeedRevealed ? generatedXahWallet.seed : '•••••••••••••••••••••••••••••';
+        el.btnToggleXahSeed.textContent = xahSeedRevealed ? 'Hide' : 'Reveal';
+      });
+    }
+    if (el.btnCopyXahSeed) {
+      el.btnCopyXahSeed.addEventListener('click', async () => {
+        if (!generatedXahWallet?.seed) return;
+        try {
+          await navigator.clipboard.writeText(generatedXahWallet.seed);
+          showToast('Family Seed copied to clipboard — store it offline.');
+        } catch {
+          showFeedback(el.swapFeedback, 'Copy failed — click Reveal and copy manually.', true);
+        }
+      });
+    }
+    if (el.btnDownloadXahWallet) {
+      el.btnDownloadXahWallet.addEventListener('click', () => {
+        if (!generatedXahWallet) return;
+        const blob = new Blob([JSON.stringify({ xah: generatedXahWallet }, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `superdex-xahau-${generatedXahWallet.address.slice(0, 8)}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        showToast('Downloaded Xahau wallet backup JSON.');
+      });
+    }
+    if (el.btnApplyEvrTwap) {
+      el.btnApplyEvrTwap.addEventListener('click', () => {
+        setExecTab('stream');
+        if (el.swapSlices) el.swapSlices.value = '6';
+        renderSwapPanel();
+        showToast('Switched to 6x Streaming TWAP to minimize EVR price impact.');
+      });
+    }
+    if (el.btnXamanPay) {
+      el.btnXamanPay.addEventListener('click', () => {
+        if (!activeLiveCheckout) return;
+        startXamanLedgerWatcher(activeLiveCheckout);
+        showToast('Scan QR in Xaman — watching ledger for your payment.');
+      });
     }
     if (el.btnCloseL1Checkout) {
       el.btnCloseL1Checkout.addEventListener('click', () => {
@@ -10995,6 +11673,7 @@
   renderBentoVisuals();
   renderFloatingOrbs();
   populateSelectors();
+  applyUrlDeepLinkParams();
   renderMainnetReceipts();
   wireEvents();
   renderAll();

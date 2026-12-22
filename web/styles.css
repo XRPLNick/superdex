@@ -7955,3 +7955,249 @@ html.theme-switching *::after {
   cursor: not-allowed;
   opacity: 0.72;
 }
+
+/* ============================================================================
+   Zero-to-EVR Onboarding, Client-Side Wallet Generator & Embed Widget Mode
+   ============================================================================ */
+.evr-boost-panel {
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  border-radius: 16px;
+  background: var(--bg-surface2);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.evr-boost-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.evr-boost-badge {
+  font-size: 11px;
+  font-weight: 600;
+  color: #10b981;
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(16, 185, 129, 0.3);
+  padding: 3px 9px;
+  border-radius: 999px;
+  letter-spacing: 0.01em;
+}
+.evr-presets-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.evr-preset-btn.active {
+  background: var(--accent-tint);
+  color: var(--accent);
+  border-color: var(--accent-border);
+}
+.evr-inline-dest-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+}
+.evr-dest-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.evr-dest-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+.evr-xah-status-pill {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  color: var(--ink-secondary);
+}
+.evr-xah-status-pill.is-ready {
+  color: #10b981;
+  background: rgba(16, 185, 129, 0.12);
+  border-color: rgba(16, 185, 129, 0.32);
+}
+.evr-xah-status-pill.is-activate {
+  color: #f59e0b;
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.34);
+}
+.evr-inline-dest-input {
+  width: 100%;
+  background: var(--bg-surface1);
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  padding: 8px 10px;
+  font-size: 12px;
+  color: var(--ink-primary);
+  outline: none;
+}
+.evr-inline-dest-input:focus {
+  border-color: var(--accent);
+}
+.evr-wallet-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.xah-gen-card {
+  padding: 12px;
+  border-radius: 14px;
+  background: var(--bg-surface1);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.xah-gen-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.xah-gen-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #f59e0b;
+}
+.xah-gen-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.xah-gen-qr-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 12px;
+  background: var(--bg-surface2);
+}
+.evr-autotwap-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(16, 185, 129, 0.1);
+  border: 1px solid rgba(16, 185, 129, 0.28);
+  font-size: 11px;
+  color: var(--ink-primary);
+}
+.evr-embed-box {
+  padding: 10px;
+  border-radius: 12px;
+  background: var(--bg-surface1);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.evr-widget-footer {
+  text-align: center;
+  font-size: 11px;
+  padding-top: 4px;
+}
+.evr-widget-footer a {
+  color: var(--ink-secondary);
+  text-decoration: none;
+}
+.evr-widget-footer a:hover {
+  color: var(--ink-primary);
+  text-decoration: underline;
+}
+.xaman-watch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+}
+.xaman-watch-status {
+  font-size: 11px;
+  color: #10b981;
+}
+.evr-flywheel-card {
+  margin-top: 16px;
+  padding: 14px 16px;
+  border-radius: 16px;
+  background: var(--bg-surface2);
+  border: 1px solid rgba(16, 185, 129, 0.26);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.evr-flywheel-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #10b981;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.evr-flywheel-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 10px;
+}
+.evr-flywheel-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.evr-flywheel-stat-label {
+  font-size: 11px;
+  color: var(--ink-secondary);
+}
+.evr-flywheel-stat-val {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+/* Compact Embed Widget Mode (?widget=buy-evr / ?embed=1) */
+body.is-embed-widget .uni-topbar,
+body.is-embed-widget .hero-bg-layer,
+body.is-embed-widget .hero-headline,
+body.is-embed-widget .hero-subhead,
+body.is-embed-widget .home-bento-section,
+body.is-embed-widget .home-stats-section,
+body.is-embed-widget .home-selfhost-section,
+body.is-embed-widget .hero-trust-strip,
+body.is-embed-widget .home-overview-section,
+body.is-embed-widget #hero-quick-pairs,
+body.is-embed-widget .uni-mode-tools,
+body.is-embed-widget #btn-toggle-rails,
+body.is-embed-widget .trade-rails-drawer {
+  display: none !important;
+}
+body.is-embed-widget {
+  padding: 8px !important;
+  min-height: 100vh;
+}
+body.is-embed-widget .uni-shell,
+body.is-embed-widget #view-trade,
+body.is-embed-widget #trade-stage,
+body.is-embed-widget #panel-swap {
+  max-width: 440px !important;
+  margin: 0 auto !important;
+  padding-top: 0 !important;
+}
+body.is-embed-widget .evr-widget-footer {
+  display: block !important;
+}

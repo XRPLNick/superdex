@@ -11,6 +11,10 @@
   "requireExecutableSolverQuote": true,
   "maxExecutableQuoteSlippageBps": 500,
   "rfqProtocolFeeBps": 25,
+  "zeroFeeEvrXahAcquisition": true,
+  "continuousEvrBuyback": true,
+  "evrTreasuryReserveTargetAtomic": "5000000000",
+  "evrBuybackMaxPerRoundAtomic": "25000000",
   "rfqSolverBondAtomic": "0",
   "rfqDefaultTtlRounds": 350,
   "rfqDefaultTtlRoundsByChain": {

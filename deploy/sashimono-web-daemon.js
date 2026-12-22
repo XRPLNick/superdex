@@ -4151,6 +4151,12 @@ function createSashimonoWebServer({
   );
   const pendingQuoteRequests = new Map();
   const quotePollWaiters = new Set();
+  const daemonEvrFlywheel = {
+    quotesServedForEvr: 0,
+    quotesServedForXah: 0,
+    remitActivationQuotesServed: 0,
+    passthroughEvrNotifications: 0,
+  };
   let livePricesCache = { fetchedAtMs: 0, payload: null };
   let liveLeaseStateCache = {
     fetchedAtMs: 0,
@@ -4716,6 +4722,8 @@ function createSashimonoWebServer({
           const slippageBps = Math.max(10, Math.min(2000, Number(body?.slippageBps || 100)));
           const preferredExecutionMode = body?.preferredExecutionMode ? String(body.preferredExecutionMode).trim() : null;
           const pubMeta = buildPublicMeta();
+          const zeroFeeEvrPromo = outputAsset === 'EVR' || outputAsset === 'XAH';
+          const effectiveFeeBps = zeroFeeEvrPromo ? 0 : Number(pubMeta.feeBps ?? 25);
           const requestId = `qreq_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`;
 
           // Fast path: Live dry=false pass-through deposit allocation (1-hop OR backward-chained multi-hop)
@@ -4823,6 +4831,16 @@ function createSashimonoWebServer({
                 ttlMs: 90_000,
               }));
             const signedPt = signedAllPt[0];
+            if (outputAsset === 'EVR') {
+              daemonEvrFlywheel.quotesServedForEvr += 1;
+              daemonEvrFlywheel.passthroughEvrNotifications += 1;
+            } else if (outputAsset === 'XAH') {
+              daemonEvrFlywheel.quotesServedForXah += 1;
+              daemonEvrFlywheel.passthroughEvrNotifications += 1;
+            }
+            if (activateXahAccount && outputAsset === 'EVR') {
+              daemonEvrFlywheel.remitActivationQuotesServed += 1;
+            }
             sendJson(res, 200, {
               ok: true,
               requestId,
@@ -4833,6 +4851,8 @@ function createSashimonoWebServer({
               solverQuotesCount: signedAllPt.length,
               activeSolversCount: 0,
               liveMarketQuote: null,
+              protocolFeeBpsApplied: effectiveFeeBps,
+              zeroFeeEvrPromo,
               reason: null,
             }, corsHeaders);
             return;
@@ -4891,7 +4911,7 @@ function createSashimonoWebServer({
             inputAsset,
             outputAsset,
             amountInAtomic: amtInBig.toString(),
-            feeBps: pubMeta.feeBps ?? 25,
+            feeBps: effectiveFeeBps,
             activateXahAccount,
             httpClient,
             xahauRpcUrls,
@@ -5365,6 +5385,11 @@ function createSashimonoWebServer({
             return bRfq - aRfq;
           });
           const bestSolverQuote = combinedQuotes[0] || null;
+          if (bestSolverQuote) {
+            if (outputAsset === 'EVR') daemonEvrFlywheel.quotesServedForEvr += 1;
+            else if (outputAsset === 'XAH') daemonEvrFlywheel.quotesServedForXah += 1;
+            if (activateXahAccount && outputAsset === 'EVR') daemonEvrFlywheel.remitActivationQuotesServed += 1;
+          }
 
           sendJson(res, 200, {
             ok: true,
@@ -5376,6 +5401,8 @@ function createSashimonoWebServer({
             solverQuotesCount: combinedQuotes.length,
             activeSolversCount: Math.max(activeSolvers.length, pollingSolverIds.size),
             liveMarketQuote: liveMarketQuote && liveMarketQuote.ok ? liveMarketQuote : null,
+            protocolFeeBpsApplied: effectiveFeeBps,
+            zeroFeeEvrPromo,
             reason: bestSolverQuote ? null : 'no_active_solver_quote',
           }, corsHeaders);
           return;
@@ -5656,6 +5683,181 @@ function createSashimonoWebServer({
           livePricesCache = { fetchedAtMs: now, payload: livePx };
         }
         sendJson(res, 200, livePx, corsHeaders);
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/evr-flywheel') {
+        const publicCors = { 'Access-Control-Allow-Origin': '*' };
+        const liveState = readJsonSafe(stateFile, null);
+        const pubMeta = buildPublicMeta();
+        const hostHdr = String(req.headers.host || '127.0.0.1:8420').trim();
+        const proto = req.socket?.encrypted ? 'https' : (String(req.headers['x-forwarded-proto'] || 'http').split(',')[0].trim() || 'http');
+        const origin = `${proto}://${hostHdr}`;
+        const widgetUrl = `${origin}/?widget=buy-evr&from=XRP&to=EVR`;
+        const deepLinkUrl = `${origin}/?buy=EVR&from=XRP&to=EVR&amount=100`;
+        const bftStats = liveState?.evrFlywheelStats || {
+          totalEvrVolumeOutAtomic: '0',
+          totalXahVolumeOutAtomic: '0',
+          totalXahActivatedAccounts: 0,
+          totalXahLockedReserveDrops: '0',
+          totalFeesConvertedToEvrAtomic: '0',
+          totalEvrLeaseMomentsFundedAtomic: '0',
+          zeroFeePromoSwapsCount: 0,
+        };
+        sendJson(res, 200, {
+          ok: true,
+          clusterId: pubMeta.clusterId || null,
+          zeroFeeEvrXahPromo: true,
+          treasuryEvrAtomic: String(liveState?.treasuryBalances?.EVR || '0'),
+          treasuryXahAtomic: String(liveState?.treasuryBalances?.XAH || '0'),
+          bftStats,
+          daemonStats: { ...daemonEvrFlywheel },
+          widgetUrl,
+          deepLinkUrl,
+          iframeSnippet: `<iframe src="${widgetUrl}" width="440" height="580" style="border:0;border-radius:20px;overflow:hidden;" allow="clipboard-write" title="Buy Evernode (EVR) on SuperDex"></iframe>`,
+        }, publicCors);
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/l1/detect-inbound-tx') {
+        const publicCors = { 'Access-Control-Allow-Origin': '*' };
+        const chain = String(parsedUrl.searchParams.get('chain') || '').trim().toUpperCase();
+        const destination = String(parsedUrl.searchParams.get('destination') || '').trim();
+        const asset = String(parsedUrl.searchParams.get('asset') || '').trim().toUpperCase();
+        const minAmountRaw = String(parsedUrl.searchParams.get('minAmountAtomic') || '0').trim();
+        const memoFilter = String(parsedUrl.searchParams.get('memo') || '').trim();
+        const senderFilter = String(parsedUrl.searchParams.get('sender') || '').trim();
+        if (chain !== 'XRP' && chain !== 'XAH') {
+          sendJson(res, 400, { ok: false, error: 'unsupported_chain' }, publicCors);
+          return;
+        }
+        if (!/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(destination)) {
+          sendJson(res, 400, { ok: false, error: 'invalid_destination_address' }, publicCors);
+          return;
+        }
+        let minAmtBig = 0n;
+        try {
+          minAmtBig = BigInt(minAmountRaw || '0');
+          if (minAmtBig < 0n) minAmtBig = 0n;
+        } catch {
+          sendJson(res, 400, { ok: false, error: 'invalid_min_amount_atomic' }, publicCors);
+          return;
+        }
+        const rpcUrls = chain === 'XAH' ? xahauRpcUrls : xrplRpcUrls;
+        const knownIssuers = {
+          EVR: EVR_ISSUER,
+          RLUSD: RLUSD_ISSUER,
+        };
+        const decodeXrplCurr = (cur) => {
+          const s = String(cur || '').trim();
+          if (/^[0-9A-Fa-f]{40}$/.test(s)) {
+            try {
+              return Buffer.from(s, 'hex').toString('ascii').replace(/\0+$/g, '').trim().toUpperCase();
+            } catch {
+              return s.toUpperCase();
+            }
+          }
+          return s.toUpperCase();
+        };
+        const decimalToAtomic = (valStr, decimals = 6) => {
+          const raw = String(valStr || '0').trim();
+          if (!raw) return 0n;
+          const m = /^(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(raw);
+          if (!m) return 0n;
+          let digits = m[1] + (m[2] || '');
+          let fracLen = (m[2] || '').length;
+          const exp = m[3] ? Number(m[3]) : 0;
+          const shift = decimals + exp - fracLen;
+          if (shift >= 0) {
+            return BigInt(digits) * (10n ** BigInt(shift));
+          }
+          const cut = -shift;
+          if (cut >= digits.length) return 0n;
+          return BigInt(digits.slice(0, digits.length - cut));
+        };
+        const txResp = await rpcJsonWithClient(
+          rpcUrls,
+          'account_tx',
+          { account: destination, ledger_index_min: -1, ledger_index_max: -1, limit: 25, forward: false },
+          httpClient,
+          10000
+        ).catch((err) => ({ status: 'error', error_message: err?.message || 'account_tx_failed' }));
+        if (txResp?.status === 'error' || !Array.isArray(txResp?.transactions)) {
+          sendJson(res, 200, {
+            ok: true,
+            found: false,
+            chain,
+            destination,
+            asset,
+            txHash: null,
+            error: txResp?.error_message || txResp?.error || null,
+          }, publicCors);
+          return;
+        }
+        const memoNeedle = memoFilter.toLowerCase();
+        const isNativeTarget = asset === chain || (chain === 'XRP' && !asset) || (chain === 'XAH' && !asset);
+        const wantIssuer = knownIssuers[asset] || null;
+        let matched = null;
+        for (const entry of txResp.transactions) {
+          const tx = entry?.tx || entry?.tx_json || entry;
+          const meta = entry?.meta || entry?.metaData || {};
+          if (!tx || typeof tx !== 'object') continue;
+          if (entry?.validated === false) continue;
+          if (String(tx.TransactionType || '') !== 'Payment') continue;
+          const engRes = String(meta.TransactionResult || '');
+          if (engRes && engRes !== 'tesSUCCESS') continue;
+          if (String(tx.Destination || '') !== destination) continue;
+          if (senderFilter && String(tx.Account || '') !== senderFilter) continue;
+
+          if (memoNeedle) {
+            let memoOk = false;
+            if (tx.DestinationTag !== undefined && tx.DestinationTag !== null && String(tx.DestinationTag) === memoFilter) {
+              memoOk = true;
+            }
+            if (!memoOk && Array.isArray(tx.Memos)) {
+              for (const mw of tx.Memos) {
+                const mdHex = String(mw?.Memo?.MemoData || '').trim();
+                if (!mdHex || !/^[0-9A-Fa-f]+$/.test(mdHex)) continue;
+                const decoded = Buffer.from(mdHex, 'hex').toString('utf8');
+                if (decoded === memoFilter || decoded.toLowerCase().includes(memoNeedle)) {
+                  memoOk = true;
+                  break;
+                }
+              }
+            }
+            if (!memoOk) continue;
+          }
+
+          const delivered = meta.delivered_amount ?? meta.DeliveredAmount ?? tx.Amount;
+          let deliveredAtomic = 0n;
+          if (isNativeTarget) {
+            if (typeof delivered !== 'string' || !/^\d+$/.test(delivered)) continue;
+            deliveredAtomic = BigInt(delivered);
+          } else {
+            if (!delivered || typeof delivered !== 'object') continue;
+            const curCode = decodeXrplCurr(delivered.currency);
+            if (asset && curCode !== asset) continue;
+            if (wantIssuer && String(delivered.issuer || '') !== wantIssuer) continue;
+            deliveredAtomic = decimalToAtomic(delivered.value, 6);
+          }
+          if (deliveredAtomic < minAmtBig) continue;
+          matched = {
+            txHash: String(tx.hash || entry?.hash || '').toUpperCase() || null,
+            sender: String(tx.Account || ''),
+            destination: String(tx.Destination || ''),
+            deliveredAtomic: deliveredAtomic.toString(),
+            ledgerIndex: Number(tx.ledger_index || entry?.ledger_index || 0),
+          };
+          break;
+        }
+        sendJson(res, 200, {
+          ok: true,
+          found: Boolean(matched),
+          chain,
+          destination,
+          asset: asset || chain,
+          ...(matched || { txHash: null }),
+        }, publicCors);
         return;
       }
 

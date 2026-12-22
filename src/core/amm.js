@@ -69,8 +69,11 @@ function quoteAmmSwap(pool, inputAsset, amountIn, config = {}) {
     };
   }
 
+  const isEvrXahOut = outAsset === 'EVR' || outAsset === 'XAH';
   const baseFeeBps = BigInt(config.ammBaseFeeBps ?? 15);
-  const treasuryShareBps = BigInt(config.protocolTreasuryShareBps ?? 2000);
+  const treasuryShareBps = (config.zeroFeeEvrXahAcquisition === true && isEvrXahOut)
+    ? 0n
+    : BigInt(config.protocolTreasuryShareBps ?? 2000);
 
   const denom = X + dx;
   const yRaw = (dx * Y) / denom;

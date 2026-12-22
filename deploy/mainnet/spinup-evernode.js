@@ -1913,11 +1913,14 @@ async function runStandaloneFederatedSolver({
   minEdgeBps = 15,
   minRemoteQuorumThreshold = 3,
   solverIntervalMs = 10_000,
+  preset = null,
 } = {}) {
+  const isEvrBoost = String(preset || '').trim().toLowerCase() === 'evr-boost';
+  const effectiveMinEdgeBps = isEvrBoost ? Math.min(Number(minEdgeBps ?? 15), 5) : Number(minEdgeBps ?? 15);
   const { wallets } = await ensureAllChainWallets();
   const mainnetCfg = JSON.parse(fs.readFileSync(MAINNET_CONFIG_PATH, 'utf8'));
   const solverWallets = resolveSolverWallets(wallets);
-  const router = buildAllVenuesRouter(mainnetCfg, { protocolFeeBps: 25, solverSpreadBps: Number(minEdgeBps || 15) });
+  const router = buildAllVenuesRouter(mainnetCfg, { protocolFeeBps: isEvrBoost ? 0 : 25, solverSpreadBps: effectiveMinEdgeBps });
   const xmrCacheFiles = [
     path.join(OUT_DIR, 'solver-xmr-cache.json'),
     path.join(OUT_DIR, 'trader-xmr-cache.json'),
@@ -1944,11 +1947,17 @@ async function runStandaloneFederatedSolver({
   });
 
   console.log('========================================================================');
-  console.log('  SUPERDEX — Global Federated Solver Network Node (`npm run solver`)');
+  console.log(isEvrBoost
+    ? '  SUPERDEX — EVR BOOST ANCHOR SOLVER (`npm run solver:evr-boost`)'
+    : '  SUPERDEX — Global Federated Solver Network Node (`npm run solver`)');
   console.log('========================================================================');
   console.log(`  Xahau Auto-Discovery : ${enableXahauDiscovery ? `ENABLED (${XAHAU_DISCOVERY_BEACON_ACCOUNT}, tag=${XAHAU_DISCOVERY_DEST_TAG})` : 'disabled'}`);
   console.log(`  Static Peer Clusters : ${peerUrls.length > 0 ? peerUrls.join(', ') : '(none — relying on Xahau on-chain discovery)'}`);
-  console.log(`  Min Remote Quorum    : >= ${minRemoteQuorumThreshold} BFT validators | Min Edge: ${minEdgeBps} bps`);
+  console.log(`  Min Remote Quorum    : >= ${minRemoteQuorumThreshold} BFT validators | Min Edge: ${effectiveMinEdgeBps} bps${isEvrBoost ? ' (EVR/XAH boost cap)' : ''}`);
+  if (isEvrBoost) {
+    console.log('  EVR Boost Mode       : ACTIVE (0 bps protocol fee on -> EVR/XAH, bonded inbound, XAH JIT funding)');
+    console.log(`  Anchor Funding Addrs : XAH=${solverWallets.XAH?.address || 'unconfigured'} | XRP=${solverWallets.XRP?.address || 'unconfigured'} | SOL=${solverWallets.SOL?.address || 'unconfigured'}`);
+  }
   console.log(`  Funded Solver Assets : ${floatInfo.fundedAssets.length > 0 ? floatInfo.fundedAssets.join(', ') : 'NONE YET (fund any wallet below to start quoting)'}`);
   for (const chain of ['XAH', 'XMR', 'BTC', 'SOL', 'XRP', 'LTC', 'ZEC', 'DASH', 'ADA', 'XLM', 'ALGO', 'NEAR']) {
     const addr = solverWallets[chain]?.address || solverWallets[chain]?.account;
@@ -1997,7 +2006,12 @@ async function runStandaloneFederatedSolver({
     peerUrls,
     enableXahauDiscovery,
     minRemoteQuorumThreshold,
-    minEdgeBps,
+    minEdgeBps: effectiveMinEdgeBps,
+    evrBoostMode: isEvrBoost,
+    evrBoostEdgeBps: 5,
+    allowBondedInbound: isEvrBoost ? true : true,
+    allowJitSourcingQuote: isEvrBoost ? true : false,
+    jitFundingAssets: isEvrBoost ? ['XAH', 'XRP', 'USDC_SOL', 'SOL', 'ETH', 'BTC'] : undefined,
     autoSourceOnShortfall: true,
     autoRebalanceAfterFill: Boolean(process.env.KRAKEN_API_KEY || process.env.BITRUE_API_KEY),
     pollUpstreamSettlement: true,

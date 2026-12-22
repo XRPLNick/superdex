@@ -31,6 +31,7 @@ const READ_QUERY_TYPES = new Set([
   'rfq_intents',
   'rfq_intent',
   'solver_federation',
+  'evr_flywheel',
 ]);
 
 function sanitizePublicRfqIntent(intent) {
@@ -251,6 +252,28 @@ function handleReadRequest(state, config, req, codeHash = null, extra = {}) {
       solvers,
     };
   }
+  if (type === 'evr_flywheel') {
+    return {
+      ok: true,
+      type: 'evr_flywheel',
+      zeroFeeEvrXahAcquisition: config.zeroFeeEvrXahAcquisition === true,
+      continuousEvrBuyback: config.continuousEvrBuyback === true,
+      evrTreasuryReserveTargetAtomic: String(config.evrTreasuryReserveTargetAtomic || '5000000000'),
+      evrBuybackMaxPerRoundAtomic: String(config.evrBuybackMaxPerRoundAtomic || '25000000'),
+      treasuryEvrAtomic: String(state.treasuryBalances?.EVR || '0'),
+      treasuryXahAtomic: String(state.treasuryBalances?.XAH || '0'),
+      evrFlywheelStats: state.evrFlywheelStats || {
+        totalEvrVolumeOutAtomic: '0',
+        totalXahVolumeOutAtomic: '0',
+        totalXahActivatedAccounts: 0,
+        totalXahLockedReserveDrops: '0',
+        totalFeesConvertedToEvrAtomic: '0',
+        totalEvrLeaseMomentsFundedAtomic: '0',
+        zeroFeePromoSwapsCount: 0,
+      },
+      lastRound: state.lastRound,
+    };
+  }
   if (type === 'status') {
     return {
       ok: true,
@@ -271,6 +294,7 @@ function handleReadRequest(state, config, req, codeHash = null, extra = {}) {
       signerList: state.signerList || null,
       vaultTotals: state.vaultTotals,
       treasuryBalances: state.treasuryBalances || {},
+      evrFlywheelStats: state.evrFlywheelStats || null,
       quarantinedSigners: state.quarantinedUntilRound,
       heir: state.heir,
       lastWillActive: state.lastWillActive,

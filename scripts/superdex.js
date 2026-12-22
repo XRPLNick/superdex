@@ -60,7 +60,7 @@ function printHelp() {
     '  node scripts/superdex.js extend-lease [--days 14 | --moments 336]',
     '  node scripts/superdex.js operator [--port 8420] [--host 127.0.0.1]',
     '  node scripts/superdex.js operator-token [--json]',
-    '  node scripts/superdex.js solver [--peers URL1,URL2,...] [--no-xahau-discovery] [--min-edge-bps 15] [--min-quorum 3]',
+    '  node scripts/superdex.js solver [--peers URL1,URL2,...] [--preset evr-boost] [--no-xahau-discovery] [--min-edge-bps 15] [--min-quorum 3]',
     '  node scripts/superdex.js check-update [--repo XRPLNick/superdex] [--branch main]',
     '                                        [--webhook <URL>] [--watch-sec <N>] [--json]',
     '  node scripts/superdex.js update [--dry-run]',
@@ -73,6 +73,7 @@ function printHelp() {
     '  npm run up -- --mode evernode --teardown Terminate active Evernode Mainnet leases & reclaim XAH reserves',
     '  npm run lease:extend                   Extend all active Evernode validator leases in-place (+14 days default)',
     '  npm run solver                         Join the global Federated Solver Network (auto-discovers clusters via Xahau)',
+    '  npm run solver:evr-boost               Start turnkey EVR Boost Anchor Solver (5 bps spread, XAH JIT funding)',
     '  npm run operator                       Launch Private Operator Dashboard (/operator) with 256-bit token',
     '  npm run operator:token                 Display your Operator Dashboard login token & active /operator URLs',
     '  npm run check-update                   Check if XRPLNick/superdex has new commits or releases',
@@ -110,6 +111,8 @@ function parseSuperdexCli(argv) {
     enableXahauDiscovery: true,
     minEdgeBps: 15,
     minQuorum: 3,
+    preset: null,
+    evrBoost: false,
     intervalMs: 10000,
     deployOnly: false,
     solverOnly: false,
@@ -141,6 +144,11 @@ function parseSuperdexCli(argv) {
     else if (a === '--solo-solver') opts.soloSolver = true;
     else if (a === '--min-edge-bps' && args[i + 1]) opts.minEdgeBps = Math.max(0, Number(args[++i]));
     else if (a === '--min-quorum' && args[i + 1]) opts.minQuorum = Math.max(1, Number(args[++i]));
+    else if (a === '--preset' && args[i + 1]) opts.preset = String(args[++i]).trim().toLowerCase();
+    else if (a === '--evr-boost') {
+      opts.preset = 'evr-boost';
+      opts.evrBoost = true;
+    }
     else if (a === '--interval-ms' && args[i + 1]) opts.intervalMs = Math.max(3000, Number(args[++i]));
     else if (a === '--days' && args[i + 1]) opts.days = Number(args[++i]);
     else if (a === '--moments' && args[i + 1]) {
@@ -648,6 +656,7 @@ async function main() {
       minEdgeBps: opts.minEdgeBps,
       minRemoteQuorumThreshold: opts.minQuorum,
       solverIntervalMs: opts.intervalMs,
+      preset: opts.preset || (opts.evrBoost ? 'evr-boost' : null),
     });
   } else {
     await runUp(opts);

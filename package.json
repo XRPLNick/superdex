@@ -9,6 +9,7 @@
     "up": "node scripts/superdex.js up",
     "lease:extend": "node scripts/superdex.js extend-lease",
     "solver": "node scripts/superdex.js solver",
+    "solver:evr-boost": "node scripts/superdex.js solver --preset evr-boost",
     "operator": "node scripts/superdex.js operator",
     "operator:token": "node scripts/superdex.js operator-token",
     "check-update": "node scripts/superdex.js check-update",

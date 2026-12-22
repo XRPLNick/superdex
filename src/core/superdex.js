@@ -113,6 +113,15 @@ function createInitialState(config = {}, {
     balances: {},
     lockedBalances: {},
     treasuryBalances: {},
+    evrFlywheelStats: {
+      totalEvrVolumeOutAtomic: '0',
+      totalXahVolumeOutAtomic: '0',
+      totalXahActivatedAccounts: 0,
+      totalXahLockedReserveDrops: '0',
+      totalFeesConvertedToEvrAtomic: '0',
+      totalEvrLeaseMomentsFundedAtomic: '0',
+      zeroFeePromoSwapsCount: 0,
+    },
     orderbooks: {},
     pools: {},
     streamingSwaps: [],
@@ -1533,6 +1542,12 @@ function handleConfirmedDeposit(state, config, intents, outputs, dep, round) {
       trader: depositTrader,
       alreadyAccountedInVault: true,
     });
+    recordEvrFlywheelOutput(state, config, {
+      outputAsset: parsed.outAsset,
+      amountOutAtomic: swapRes.amountOut,
+      activateXahAccount: Boolean(parsed.activateXahAccount),
+      zeroFeeApplied: config.zeroFeeEvrXahAcquisition === true && (parsed.outAsset === 'EVR' || parsed.outAsset === 'XAH'),
+    });
 
     outputs.push({
       type: 'cross_chain_swap_executed',
@@ -1622,17 +1637,72 @@ function trySafeTreasurySwapToEvr(state, config, assetKey, availBal, evrNeeded, 
   return bestPlan.swap;
 }
 
+function ensureEvrFlywheelStats(state) {
+  if (!state.evrFlywheelStats || typeof state.evrFlywheelStats !== 'object') {
+    state.evrFlywheelStats = {
+      totalEvrVolumeOutAtomic: '0',
+      totalXahVolumeOutAtomic: '0',
+      totalXahActivatedAccounts: 0,
+      totalXahLockedReserveDrops: '0',
+      totalFeesConvertedToEvrAtomic: '0',
+      totalEvrLeaseMomentsFundedAtomic: '0',
+      zeroFeePromoSwapsCount: 0,
+    };
+  }
+  return state.evrFlywheelStats;
+}
+
+function recordEvrFlywheelOutput(state, config, {
+  outputAsset,
+  amountOutAtomic,
+  activateXahAccount = false,
+  zeroFeeApplied = false,
+} = {}) {
+  const out = String(outputAsset || '').trim().toUpperCase();
+  if (out !== 'EVR' && out !== 'XAH') return;
+  const amt = toBigInt(amountOutAtomic || '0', 'flywheelAmountOut');
+  const stats = ensureEvrFlywheelStats(state);
+  if (amt > 0n) {
+    if (out === 'EVR') {
+      stats.totalEvrVolumeOutAtomic = (BigInt(stats.totalEvrVolumeOutAtomic || '0') + amt).toString();
+    } else {
+      stats.totalXahVolumeOutAtomic = (BigInt(stats.totalXahVolumeOutAtomic || '0') + amt).toString();
+    }
+  }
+  if (activateXahAccount && out === 'EVR') {
+    const reserveDrops = BigInt(config?.xahAccountActivationReserveDrops ?? 1200000);
+    stats.totalXahActivatedAccounts = Number(stats.totalXahActivatedAccounts || 0) + 1;
+    stats.totalXahLockedReserveDrops = (BigInt(stats.totalXahLockedReserveDrops || '0') + reserveDrops).toString();
+  }
+  if (zeroFeeApplied) {
+    stats.zeroFeePromoSwapsCount = Number(stats.zeroFeePromoSwapsCount || 0) + 1;
+  }
+}
+
 function runEvrSelfFunding(state, config, intents, outputs) {
+  const stats = ensureEvrFlywheelStats(state);
   const renewalThreshold = Number(config.leaseRenewalThresholdLedgers ?? 7200);
   const costEvr = toBigInt(config.leaseRenewalCostEvrAtomic || '5000000', 'leaseRenewalCostEvrAtomic');
   const leases = Object.values(state.nodeLeases || {})
     .filter((l) => Number(l.remainingLedgers) < renewalThreshold)
     .sort((a, b) => Number(a.remainingLedgers) - Number(b.remainingLedgers) || (a.nodeId < b.nodeId ? -1 : 1));
 
-  if (leases.length === 0) return;
+  const continuousBuyback = config.continuousEvrBuyback === true;
+  if (leases.length === 0 && !continuousBuyback) return;
 
   // Convert non-EVR treasury fees into EVR strictly via deep, configured pools with bounded slip
-  const targetEvr = costEvr * BigInt(leases.length);
+  const leaseTargetEvr = costEvr * BigInt(leases.length);
+  const curEvrStart = BigInt(state.treasuryBalances.EVR || '0');
+  let targetEvr = leaseTargetEvr;
+  if (continuousBuyback) {
+    const reserveTarget = toBigInt(config.evrTreasuryReserveTargetAtomic || '5000000000', 'evrTreasuryReserveTargetAtomic');
+    const maxPerRound = toBigInt(config.evrBuybackMaxPerRoundAtomic || '25000000', 'evrBuybackMaxPerRoundAtomic');
+    const desiredReserve = reserveTarget > leaseTargetEvr ? reserveTarget : leaseTargetEvr;
+    const roundCapTarget = maxPerRound > 0n ? curEvrStart + maxPerRound : desiredReserve;
+    const boundedBuybackTarget = desiredReserve < roundCapTarget ? desiredReserve : roundCapTarget;
+    if (boundedBuybackTarget > targetEvr) targetEvr = boundedBuybackTarget;
+  }
+
   const convertAssets = ['XAH', ...Object.keys(state.treasuryBalances || {}).filter((k) => k !== 'EVR' && k !== 'XAH').sort()];
   for (const assetKey of convertAssets) {
     const curEvr = BigInt(state.treasuryBalances.EVR || '0');
@@ -1643,6 +1713,9 @@ function runEvrSelfFunding(state, config, intents, outputs) {
     if (swap && swap.ok && swap.amountOut > 0n) {
       state.treasuryBalances[assetKey] = (bal - swap.amountInUsed).toString();
       state.treasuryBalances.EVR = (BigInt(state.treasuryBalances.EVR || '0') + swap.amountOut).toString();
+      // Re-acquire reference because trySafeTreasurySwapToEvr swaps state properties from simState
+      const freshStats = ensureEvrFlywheelStats(state);
+      freshStats.totalFeesConvertedToEvrAtomic = (BigInt(freshStats.totalFeesConvertedToEvrAtomic || '0') + swap.amountOut).toString();
       outputs.push({
         type: 'treasury_converted_to_evr',
         assetSpent: assetKey,
@@ -1650,6 +1723,7 @@ function runEvrSelfFunding(state, config, intents, outputs) {
         amountSpent: swap.amountInUsed.toString(),
         evrAcquired: swap.amountOut.toString(),
         route: swap.route,
+        continuousBuyback: leases.length === 0 && continuousBuyback,
       });
     }
   }
@@ -1659,6 +1733,8 @@ function runEvrSelfFunding(state, config, intents, outputs) {
     if (availEvr < costEvr) break;
     state.treasuryBalances.EVR = (availEvr - costEvr).toString();
     adjustVaultTotal(state, 'EVR', -costEvr);
+    const leaseStats = ensureEvrFlywheelStats(state);
+    leaseStats.totalEvrLeaseMomentsFundedAtomic = (BigInt(leaseStats.totalEvrLeaseMomentsFundedAtomic || '0') + costEvr).toString();
     const intent = {
       id: makeIntentId(state, 'lease-extend'),
       type: 'xahau_lease_extend',
@@ -1925,6 +2001,7 @@ function processRound(prevState, config, round) {
   if (!state.processedDirectFills) state.processedDirectFills = [];
   if (!state.ilpStreams) state.ilpStreams = {};
   if (!state.everlinkPeers) state.everlinkPeers = {};
+  ensureEvrFlywheelStats(state);
   state.lastRound = Number(round.lclSeqNo);
   state.lastTimestampMs = Number(round.timestampMs);
 
@@ -2132,7 +2209,9 @@ function processRound(prevState, config, round) {
       // Deduct protocol fee into treasury (feeding EVR self-funding) & pay net inputAsset to solver
       // (Skipped for `fundedFromSolverInbound` intents where solver already received inputAsset directly on L1.)
       const totalIn = BigInt(intent.amountIn);
-      const feeBps = BigInt(config.rfqProtocolFeeBps ?? config.ammBaseFeeBps ?? 20);
+      const isEvrXahZeroFee = config.zeroFeeEvrXahAcquisition === true
+        && (intent.outputAsset === 'EVR' || intent.outputAsset === 'XAH');
+      const feeBps = isEvrXahZeroFee ? 0n : BigInt(config.rfqProtocolFeeBps ?? config.ammBaseFeeBps ?? 20);
       const feeIn = intent.fundedFromSolverInbound ? 0n : (totalIn * feeBps) / 10000n;
       const solverNetIn = intent.fundedFromSolverInbound ? 0n : (totalIn - feeIn);
       if (feeIn > 0n) {
@@ -2140,6 +2219,12 @@ function processRound(prevState, config, round) {
           BigInt(state.treasuryBalances[intent.inputAsset] || '0') + feeIn
         ).toString();
       }
+      recordEvrFlywheelOutput(state, config, {
+        outputAsset: intent.outputAsset,
+        amountOutAtomic: deliveredOut,
+        activateXahAccount: Boolean(intent.activateXahAccount),
+        zeroFeeApplied: isEvrXahZeroFee,
+      });
       if (solverNetIn > 0n) {
         if (intent.solverPayoutMode === 'l1' && intent.solverPayoutAddr) {
           emitOutboundPayoutOrDelay(state, config, intents, outputs, {
@@ -2855,6 +2940,15 @@ function processRound(prevState, config, round) {
               continue;
             }
           }
+          if (res.ok) {
+            recordEvrFlywheelOutput(state, config, {
+              outputAsset: input.outputAsset,
+              amountOutAtomic: res.amountOut || 0n,
+              activateXahAccount: Boolean(input.activateXahAccount),
+              zeroFeeApplied: config.zeroFeeEvrXahAcquisition === true
+                && (String(input.outputAsset || '').toUpperCase() === 'EVR' || String(input.outputAsset || '').toUpperCase() === 'XAH'),
+            });
+          }
           outputs.push({
             type: res.ok ? 'swap_executed' : 'action_rejected',
             action: 'swap',
@@ -3206,7 +3300,9 @@ function processRound(prevState, config, round) {
         });
 
         const totalIn = BigInt(intent.amountIn);
-        const feeBps = BigInt(config.rfqProtocolFeeBps ?? config.ammBaseFeeBps ?? 20);
+        const isEvrXahZeroFee = config.zeroFeeEvrXahAcquisition === true
+          && (intent.outputAsset === 'EVR' || intent.outputAsset === 'XAH');
+        const feeBps = isEvrXahZeroFee ? 0n : BigInt(config.rfqProtocolFeeBps ?? config.ammBaseFeeBps ?? 20);
         const feeIn = (totalIn * feeBps) / 10000n;
         const solverNetIn = totalIn - feeIn;
         if (feeIn > 0n) {
@@ -3214,6 +3310,12 @@ function processRound(prevState, config, round) {
             BigInt(state.treasuryBalances[intent.inputAsset] || '0') + feeIn
           ).toString();
         }
+        recordEvrFlywheelOutput(state, config, {
+          outputAsset: intent.outputAsset,
+          amountOutAtomic: fillOut,
+          activateXahAccount: Boolean(intent.activateXahAccount),
+          zeroFeeApplied: isEvrXahZeroFee,
+        });
         if (solverNetIn > 0n) {
           const payoutMode = input.solverPayoutMode === 'l1' ? 'l1' : intent.solverPayoutMode;
           const payoutAddr = input.solverPayoutAddr || intent.solverPayoutAddr;
@@ -3500,6 +3602,13 @@ function processRound(prevState, config, round) {
     const totalOut = BigInt(s.totalOut);
     const remIn = BigInt(s.remainingIn);
     if (totalOut > 0n) {
+      recordEvrFlywheelOutput(state, config, {
+        outputAsset: s.outputAsset,
+        amountOutAtomic: totalOut,
+        activateXahAccount: Boolean(s.activateXahAccount),
+        zeroFeeApplied: config.zeroFeeEvrXahAcquisition === true
+          && (s.outputAsset === 'EVR' || s.outputAsset === 'XAH'),
+      });
       if (s.destAddr) {
         try {
           emitOutboundPayoutOrDelay(state, config, intents, outputs, {

@@ -1414,6 +1414,11 @@ class FederatedSolverMesh {
     maxProtocolFeeBps = 100,
     maxIntentAtomicByAsset = {},
     minEdgeBps = 15,
+    evrBoostMode = false,
+    evrBoostEdgeBps = 5,
+    allowBondedInbound = true,
+    allowJitSourcingQuote = false,
+    jitFundingAssets = null,
     minOutbidBps = 10,
     localSolverPayoutMode = 'balance',
     solverPayoutAddresses = {},
@@ -1468,6 +1473,8 @@ class FederatedSolverMesh {
     this.maxProtocolFeeBps = Math.max(0, Number(maxProtocolFeeBps ?? 100));
     this.maxIntentAtomicByAsset = { ...maxIntentAtomicByAsset };
     this.minEdgeBps = BigInt(Math.max(0, Number(minEdgeBps ?? 15)));
+    this.evrBoostMode = Boolean(evrBoostMode);
+    this.evrBoostEdgeBps = Math.max(0, Math.min(500, Number(evrBoostEdgeBps ?? 5)));
     this.minOutbidBps = BigInt(Math.max(1, Number(minOutbidBps ?? 10)));
     this.localSolverPayoutMode = localSolverPayoutMode === 'l1' ? 'l1' : 'balance';
     this.solverPayoutAddresses = { ...solverPayoutAddresses };
@@ -1508,6 +1515,13 @@ class FederatedSolverMesh {
       config: this.router?.config || null,
       deliveryFeeBufferByAsset: this.deliveryFeeBufferByAsset,
       minEdgeBps: Number(this.minEdgeBps),
+      evrBoostMode: this.evrBoostMode,
+      evrBoostEdgeBps: this.evrBoostEdgeBps,
+      allowBondedInbound: this.evrBoostMode ? true : allowBondedInbound,
+      allowJitSourcingQuote: this.evrBoostMode ? true : allowJitSourcingQuote,
+      jitFundingAssets: Array.isArray(jitFundingAssets) && jitFundingAssets.length > 0
+        ? jitFundingAssets
+        : undefined,
       maxIntentAtomicByAsset: this.maxIntentAtomicByAsset,
       reservationStore,
       reservationFilePath,
@@ -2057,6 +2071,8 @@ class SolverQuoteResponder {
     requireSpendableInventory = undefined,
     quoteTtlMs = 45_000,
     minEdgeBps = 15,
+    evrBoostMode = false,
+    evrBoostEdgeBps = 5,
     maxIntentAtomicByAsset = {},
     waitMs = 3500,
     maxIssuedQuotes = 256,
@@ -2096,17 +2112,20 @@ class SolverQuoteResponder {
       : Boolean(this.chainStateProvider || this.inventoryProvider);
     this.quoteTtlMs = Math.max(5_000, Math.min(300_000, Number(quoteTtlMs || 45_000)));
     this.minEdgeBps = Math.max(0, Math.min(5000, Number(minEdgeBps ?? 15)));
+    this.evrBoostMode = Boolean(evrBoostMode);
+    this.evrBoostEdgeBps = Math.max(0, Math.min(500, Number(evrBoostEdgeBps ?? 5)));
     this.maxIntentAtomicByAsset = { ...maxIntentAtomicByAsset };
     this.waitMs = Math.max(250, Math.min(5000, Number(waitMs || 3500)));
     this.maxIssuedQuotes = Math.max(16, Number(maxIssuedQuotes || 256));
     this.routeCacheTtlMs = Math.max(0, Number(routeCacheTtlMs ?? 2000));
     this.lockedSwapHoldMs = Math.max(60_000, Number(lockedSwapHoldMs || 15 * 60 * 1000));
     this.slowChainLockedHoldMs = Math.max(this.lockedSwapHoldMs, Number(slowChainLockedHoldMs || 30 * 60 * 1000));
-    this.allowBondedInbound = allowBondedInbound !== false;
-    this.allowJitSourcingQuote = Boolean(allowJitSourcingQuote);
+    this.allowBondedInbound = this.evrBoostMode ? true : (allowBondedInbound !== false);
+    this.allowJitSourcingQuote = this.evrBoostMode ? true : Boolean(allowJitSourcingQuote);
+    const defaultJitAssets = ['USDC_SOL', 'SOL', 'XRP', 'ETH', 'BTC', 'XAH'];
     this.jitFundingAssets = Array.isArray(jitFundingAssets) && jitFundingAssets.length > 0
-      ? jitFundingAssets.map((a) => String(a || '').trim().toUpperCase()).filter(Boolean)
-      : ['USDC_SOL', 'SOL', 'XRP', 'ETH', 'BTC', 'XAH'];
+      ? [...new Set([...jitFundingAssets.map((a) => String(a || '').trim().toUpperCase()).filter(Boolean), ...(this.evrBoostMode ? ['XAH'] : [])])]
+      : defaultJitAssets;
     this.nowFn = typeof nowFn === 'function' ? nowFn : () => Date.now();
     this.logger = logger;
 
@@ -2910,8 +2929,11 @@ class SolverQuoteResponder {
       if (!quoteRes?.ok || !quoteRes.best) return null;
       let netOut = BigInt(quoteRes.best.netSolverOutAtomic ?? quoteRes.best.amountOutAtomic ?? '0');
       if (netOut <= 0n) return null;
-      if (this.minEdgeBps > 0) {
-        netOut = (netOut * (BPS_DENOM - BigInt(this.minEdgeBps))) / BPS_DENOM;
+      const effectiveEdgeBps = (this.evrBoostMode && (outputAsset === 'EVR' || outputAsset === 'XAH'))
+        ? Math.min(this.minEdgeBps, this.evrBoostEdgeBps)
+        : this.minEdgeBps;
+      if (effectiveEdgeBps > 0) {
+        netOut = (netOut * (BPS_DENOM - BigInt(effectiveEdgeBps))) / BPS_DENOM;
       }
       if (netOut <= 0n) return null;
 
